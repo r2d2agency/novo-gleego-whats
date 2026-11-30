@@ -1387,6 +1387,7 @@ router.get('/conversations/:id', authenticate, async (req, res) => {
         conv.*,
         conn.name as connection_name,
         conn.phone_number as connection_phone,
+        conn.provider as connection_provider,
         conn.instance_name,
         conn.api_url,
         conn.api_key,

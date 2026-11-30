@@ -269,10 +269,10 @@ export function ChatArea({
     (d) => (d as any)?.status && String((d as any).status).toLowerCase() === 'open'
   );
 
-  // Detect current connection provider
-  const isMetaConnection = connections.some(
-    (c) => c.id === conversation?.connection_id && c.provider === 'meta'
-  );
+  // Detect current connection provider (works even before connections list loads)
+  const conversationProvider = conversation?.connection_provider
+    || connections.find((c) => c.id === conversation?.connection_id)?.provider;
+  const isMetaConnection = conversationProvider === 'meta';
 
   const isUazapiConnection = connections.some(
     (c) => c.id === conversation?.connection_id && (c.provider === 'uazapi' || (c as any).uazapi_url)
