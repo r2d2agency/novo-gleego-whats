@@ -1288,6 +1288,7 @@ router.get('/conversations/by-phone/:phone', authenticate, async (req, res) => {
         conv.*,
         conn.name as connection_name,
         conn.phone_number as connection_phone,
+        conn.provider as connection_provider,
         u.name as assigned_name,
         COALESCE(
           (SELECT json_agg(json_build_object('id', t.id, 'name', t.name, 'color', t.color))
@@ -1360,6 +1361,7 @@ router.get('/conversations/by-phone/:phone', authenticate, async (req, res) => {
         conv.*,
         conn.name as connection_name,
         conn.phone_number as connection_phone,
+        conn.provider as connection_provider,
         u.name as assigned_name,
         '[]'::json as tags
       FROM conversations conv
