@@ -4134,6 +4134,52 @@ CREATE INDEX IF NOT EXISTS idx_call_logs_deal ON call_logs(deal_id);
 CREATE INDEX IF NOT EXISTS idx_call_logs_prospect ON call_logs(prospect_id);
 `;
 
+// Ajuste de dados que roda UMA única vez (marcador em data_fixes): a conexão
+// Thi-Gleego estava em outra organização e o CRM da Geral não conseguia enviar.
+// O marcador guarda a organização anterior, caso seja preciso desfazer.
+const dataFixMoveThiGleego = `
+CREATE TABLE IF NOT EXISTS data_fixes (
+  name TEXT PRIMARY KEY,
+  details JSONB,
+  applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+DO $$
+DECLARE
+  v_geral UUID := '36425bdd-babb-4f73-878f-0529cec2e1a7';
+  v_conn  UUID;
+  v_old   UUID;
+  v_user  UUID;
+BEGIN
+  IF EXISTS (SELECT 1 FROM data_fixes WHERE name = 'move_thi_gleego_para_geral')
+     OR NOT EXISTS (SELECT 1 FROM organizations WHERE id = v_geral AND name = 'Geral') THEN
+    RETURN;
+  END IF;
+  IF (SELECT COUNT(*) FROM organization_members WHERE organization_id = v_geral AND role = 'owner') <> 1 THEN
+    RAISE EXCEPTION 'Esperava exatamente um proprietário na Geral';
+  END IF;
+  SELECT user_id INTO v_user FROM organization_members WHERE organization_id = v_geral AND role = 'owner';
+
+  -- Só a conexão a que o proprietário da Geral já tem acesso direto
+  IF (SELECT COUNT(*) FROM connections c JOIN connection_members cm ON cm.connection_id = c.id
+       WHERE c.name = 'Thi-Gleego' AND cm.user_id = v_user) <> 1 THEN
+    RAISE EXCEPTION 'Esperava exatamente uma conexão Thi-Gleego do proprietário da Geral';
+  END IF;
+  SELECT c.id, c.organization_id INTO v_conn, v_old
+    FROM connections c JOIN connection_members cm ON cm.connection_id = c.id
+   WHERE c.name = 'Thi-Gleego' AND cm.user_id = v_user;
+
+  UPDATE connections SET organization_id = v_geral, updated_at = NOW() WHERE id = v_conn;
+  -- Só pode existir uma conexão padrão por usuário
+  UPDATE connection_members SET is_default = false WHERE user_id = v_user AND is_default = true;
+  UPDATE connection_members SET can_view = true, can_send = true, is_default = true
+   WHERE connection_id = v_conn AND user_id = v_user;
+
+  INSERT INTO data_fixes (name, details)
+  VALUES ('move_thi_gleego_para_geral',
+          jsonb_build_object('connection_id', v_conn, 'previous_organization_id', v_old));
+END $$;
+`;
+
 const migrationSteps = [
   { name: 'Call Logs', sql: step44CallLogs, critical: false },
   { name: 'CRM Catalog & Proposals', sql: step43CRMCatalog, critical: false },
@@ -4281,6 +4327,7 @@ const migrationSteps = [
         UNIQUE (access_group_id, connection_id)
     );
   `, critical: false },
+  { name: 'Data fix: Thi-Gleego na Geral', sql: dataFixMoveThiGleego, critical: false },
 ];
 
 
