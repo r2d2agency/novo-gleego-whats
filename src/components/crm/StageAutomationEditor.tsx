@@ -12,7 +12,8 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { toast } from "sonner";
 import { useFlows, Flow } from "@/hooks/use-flows";
 import { useStageAutomation, useStageAutomationMutations, CardActionRule, ConditionRules, StageNotification } from "@/hooks/use-crm-automation";
-import { StageCardActionItem } from "./StageCardActions";
+import { StageCardActionItem, getCardActionError } from "./StageCardActions";
+import { StageOwnerSelect, getOwnerError, getOwnerSummary } from "./StageOwnerSelect";
 import { StageAutomationItem } from "./StageAutomationItem";
 import { StageConditionRules, DEFAULT_OUTCOME, getConditionRulesError, newConditionRule } from "./StageConditionRules";
 import { StageNotificationItem, getNotificationError } from "./StageNotificationItem";
@@ -80,6 +81,7 @@ export function StageAutomationEditor({ stage, allStages, funnelId, savers }: St
     card_actions: [],
     condition_rules: NO_RULES,
     notifications: [],
+    no_reply_owner: null,
   });
   const setLocalConfig: typeof setConfig = (value) => {
     setConfig(value);
@@ -174,6 +176,7 @@ export function StageAutomationEditor({ stage, allStages, funnelId, savers }: St
         // undefined = servidor ainda sem este campo: não envia, para não apagar nada
         condition_rules: existingAutomation.condition_rules,
         notifications: existingAutomation.notifications,
+        no_reply_owner: existingAutomation.no_reply_owner,
       });
     }
   }, [existingAutomation]);
@@ -206,6 +209,7 @@ export function StageAutomationEditor({ stage, allStages, funnelId, savers }: St
       card_actions: [],
       condition_rules: NO_RULES,
       notifications: [],
+      no_reply_owner: null,
     });
   };
 
@@ -232,10 +236,11 @@ export function StageAutomationEditor({ stage, allStages, funnelId, savers }: St
   const conditionsError = hasConditions ? getConditionRulesError(conditionRules) : null;
   const notificationError = notifications.map(getNotificationError).find(Boolean) || null;
   const noReplyError = hasNoReply && !localConfig.next_stage_id && !localConfig.fallback_stage_id
-    ? 'Escolha a etapa de destino' : null;
-  const firstError = cardActions.some(r => !r.funnel_id || !r.stage_id)
-    ? 'Escolha o funil e a etapa de destino do card'
-    : welcomeError || flowError || conditionsError || noReplyError || notificationError;
+    ? 'Escolha a etapa de destino'
+    : hasNoReply && getOwnerError(localConfig.no_reply_owner)
+    ? `Responsável: ${getOwnerError(localConfig.no_reply_owner)}` : null;
+  const firstError = cardActions.map(getCardActionError).find(Boolean)
+    || welcomeError || flowError || conditionsError || noReplyError || notificationError;
   const movesOnEnter = cardActions.some(r => r.action === 'move' && r.trigger === 'stage_enter');
 
   const flowName = (id?: string | null) => flows.find(f => f.id === id)?.name || 'Fluxo';
@@ -462,12 +467,12 @@ export function StageAutomationEditor({ stage, allStages, funnelId, savers }: St
                 <StageAutomationItem
                   icon={Clock}
                   title="Mover se não responder"
-                  summary={`Sem resposta no prazo → ${noReplyTarget || ''}`}
+                  summary={`Sem resposta no prazo → ${noReplyTarget || ''}${getOwnerSummary(localConfig.no_reply_owner)}`}
                   error={noReplyError}
                   open={openItem === 'no_reply'}
                   onToggle={() => toggleItem('no_reply')}
                   onRemove={() => removeItem('no_reply', {
-                    next_stage_id: null, fallback_funnel_id: null, fallback_stage_id: null,
+                    next_stage_id: null, fallback_funnel_id: null, fallback_stage_id: null, no_reply_owner: null,
                   })}
                 >
               <div className="space-y-1">
@@ -593,6 +598,8 @@ export function StageAutomationEditor({ stage, allStages, funnelId, savers }: St
                   )}
                 </div>
               )}
+
+              <StageOwnerSelect value={localConfig.no_reply_owner} onChange={(no_reply_owner) => patch({ no_reply_owner })} />
                 </StageAutomationItem>
               )}
 

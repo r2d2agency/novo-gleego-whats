@@ -8,6 +8,7 @@ import { CRMFunnel } from "@/hooks/use-crm";
 import { ConditionOutcome, ConditionRules, ConditionRule, RuleCondition } from "@/hooks/use-crm-automation";
 import { ArrowDown, ArrowUp, Plus, Trash2 } from "lucide-react";
 import { FunnelStageSelect } from "./StageCardActions";
+import { StageOwnerSelect, getOwnerError } from "./StageOwnerSelect";
 
 const STANDARD_FIELDS = [
   { field_name: "deal_title", label: "Título" },
@@ -39,7 +40,7 @@ let lastId = 0;
 const newId = (prefix: string) => `${prefix}_${Date.now()}_${++lastId}`;
 const newCondition = (): RuleCondition => ({ id: newId("c"), join: "and", variable: "", operator: "equals", value: "" });
 
-export const DEFAULT_OUTCOME: ConditionOutcome = { action: "default", flow_id: null, funnel_id: null, stage_id: null };
+export const DEFAULT_OUTCOME: ConditionOutcome = { action: "default", flow_id: null, funnel_id: null, stage_id: null, owner: null };
 export const newConditionRule = (): ConditionRule => ({
   ...DEFAULT_OUTCOME, id: newId("r"), action: "move", conditions: [newCondition()],
 });
@@ -50,6 +51,7 @@ export function getConditionRulesError({ rules, else: otherwise }: ConditionRule
   const outcomeError = (o: ConditionOutcome) =>
     o.action === "flow" && !o.flow_id ? "escolha o fluxo"
     : o.action === "move" && !o.stage_id ? "escolha o funil e a etapa de destino"
+    : o.action === "move" ? getOwnerError(o.owner)
     : null;
   for (const [i, rule] of rules.entries()) {
     const error = rule.conditions.some((c) => !c.variable.trim()) ? "escolha o campo da condição" : outcomeError(rule);
@@ -229,7 +231,10 @@ function Outcome({ label, value, onChange, stageId, funnels, flows }: OutcomePro
         </Select>
       )}
       {value.action === "move" && (
-        <FunnelStageSelect stageId={stageId} funnels={funnels} funnelId={value.funnel_id} targetId={value.stage_id} onChange={onChange} />
+        <>
+          <FunnelStageSelect stageId={stageId} funnels={funnels} funnelId={value.funnel_id} targetId={value.stage_id} onChange={onChange} />
+          <StageOwnerSelect value={value.owner} onChange={(owner) => onChange({ owner })} />
+        </>
       )}
     </div>
   );

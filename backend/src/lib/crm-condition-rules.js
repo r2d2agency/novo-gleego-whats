@@ -4,13 +4,14 @@
 // Formato de crm_stage_automations.condition_rules:
 //   { rules: [{ id, conditions: [{ id, join, variable, operator, value }], ...ação }],
 //     else: { ...ação } }
-//   ação: { action: 'default' | 'flow' | 'move' | 'none', flow_id, funnel_id, stage_id }
+//   ação: { action: 'default' | 'flow' | 'move' | 'none', flow_id, funnel_id, stage_id, owner }
 //
 // Vale a primeira regra atendida, de cima para baixo. Dentro da regra, "join"
 // liga a condição à anterior, e o E é avaliado antes do OU.
 // ============================================
 
 import { query } from '../db.js';
+import { validateOwner } from './crm-owner-assignment.js';
 
 const RULE_ACTIONS = ['default', 'flow', 'move', 'none'];
 
@@ -110,6 +111,8 @@ export async function validateConditionRules(value, { stageId, organizationId, u
         [rule.stage_id, organizationId]
       );
       if (!stage?.rows[0]) return `${label}: escolha o funil e a etapa de destino`;
+      const ownerError = await validateOwner(rule.owner, organizationId);
+      if (ownerError) return `${label}: ${ownerError}`;
     }
   }
   return null;

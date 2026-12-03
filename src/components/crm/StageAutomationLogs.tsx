@@ -66,7 +66,8 @@ export function StageAutomationLogs({ stageId, enabled }: { stageId: string; ena
         {logs?.map((log) => {
           const details = log.details || {};
           const warnings = Array.isArray(details.warnings) ? `Não copiado: ${details.warnings.join("; ")}` : null;
-          const info = [details.target, REASON_LABELS[String(details.reason)] || details.reason, details.error, warnings].filter(Boolean).join(" · ");
+          const owner = details.owner_name ? `Responsável: ${details.owner_name}` : details.owner_warning;
+          const info = [details.target, owner, REASON_LABELS[String(details.reason)] || details.reason, details.error, warnings].filter(Boolean).join(" · ");
           return (
             <div key={log.id} className="text-[10px] p-1.5 bg-background rounded border">
               <div className="flex justify-between gap-2">

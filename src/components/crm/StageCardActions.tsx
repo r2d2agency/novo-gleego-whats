@@ -4,6 +4,7 @@ import { CRMFunnel, useCRMFunnel } from "@/hooks/use-crm";
 import { CardActionRule } from "@/hooks/use-crm-automation";
 import { ArrowRightLeft, Copy } from "lucide-react";
 import { StageAutomationItem } from "./StageAutomationItem";
+import { StageOwnerSelect, getOwnerError, getOwnerSummary } from "./StageOwnerSelect";
 
 interface FunnelStageSelectProps {
   /** Etapa atual, que não pode ser o destino */
@@ -47,6 +48,13 @@ export function FunnelStageSelect({ stageId, funnels, funnelId, targetId, onChan
   );
 }
 
+/** Primeiro problema que impede salvar, ou null. */
+export function getCardActionError(rule: CardActionRule) {
+  if (!rule.funnel_id || !rule.stage_id) return "Escolha o funil e a etapa de destino do card";
+  const ownerError = getOwnerError(rule.owner);
+  return ownerError && `Responsável: ${ownerError}`;
+}
+
 interface StageCardActionItemProps {
   stageId: string;
   rule: CardActionRule;
@@ -72,8 +80,8 @@ export function StageCardActionItem({
     <StageAutomationItem
       icon={isMove ? ArrowRightLeft : Copy}
       title={isMove ? "Mover card" : "Copiar card"}
-      summary={`${when} → ${funnelName} / ${stageName}`}
-      error={!rule.funnel_id || !rule.stage_id ? "Escolha o funil e a etapa de destino" : null}
+      summary={`${when} → ${funnelName} / ${stageName}${getOwnerSummary(rule.owner)}`}
+      error={getCardActionError(rule)}
       open={open}
       onToggle={onToggle}
       onRemove={onRemove}
@@ -95,6 +103,8 @@ export function StageCardActionItem({
         targetId={rule.stage_id}
         onChange={onChange}
       />
+
+      <StageOwnerSelect value={rule.owner} onChange={(owner) => onChange({ owner })} />
 
       <p className="text-[10px] text-muted-foreground">
         {isMove

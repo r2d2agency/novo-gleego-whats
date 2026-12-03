@@ -3,7 +3,8 @@
 // ============================================
 // Regras configuradas por etapa em crm_stage_automations.card_actions:
 //   [{ id, trigger: 'stage_enter' | 'deal_won',
-//      action: 'copy' | 'move', funnel_id, stage_id }]
+//      action: 'copy' | 'move', funnel_id, stage_id,
+//      owner }]   responsável no destino (ver crm-owner-assignment.js)
 //
 // Toda execução (sucesso, ignorada ou erro) é gravada em crm_automation_logs,
 // que alimenta o painel "Últimas execuções" do editor de etapa.
@@ -11,6 +12,7 @@
 
 import { pool, query } from '../db.js';
 import { logInfo, logError } from '../logger.js';
+import { assignOwner } from './crm-owner-assignment.js';
 
 export const CARD_TRIGGERS = ['stage_enter', 'deal_won'];
 export const CARD_ACTIONS = ['copy', 'move'];
@@ -25,6 +27,14 @@ export function ensureCardActionsSchema() {
       await query(`ALTER TABLE crm_stage_automations ADD COLUMN IF NOT EXISTS welcome_meta_template JSONB`);
       await query(`ALTER TABLE crm_stage_automations ADD COLUMN IF NOT EXISTS condition_rules JSONB`);
       await query(`ALTER TABLE crm_stage_automations ADD COLUMN IF NOT EXISTS notifications JSONB DEFAULT '[]'::jsonb`);
+      await query(`ALTER TABLE crm_stage_automations ADD COLUMN IF NOT EXISTS no_reply_owner JSONB`);
+      await query(`CREATE TABLE IF NOT EXISTS crm_owner_rotations (
+        stage_id UUID NOT NULL REFERENCES crm_stages(id) ON DELETE CASCADE,
+        rule_key TEXT NOT NULL,
+        last_user_id UUID,
+        PRIMARY KEY (stage_id, rule_key)
+      )`);
+      await query(`ALTER TABLE organization_members ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT true`);
       await query(`ALTER TABLE crm_deals ADD COLUMN IF NOT EXISTS copied_from_deal_id UUID REFERENCES crm_deals(id) ON DELETE SET NULL`);
       await query(`ALTER TABLE crm_deals ADD COLUMN IF NOT EXISTS copied_to_stage_id UUID`);
       await query(`CREATE INDEX IF NOT EXISTS idx_crm_deals_copied_from ON crm_deals(copied_from_deal_id) WHERE copied_from_deal_id IS NOT NULL`);
@@ -69,7 +79,8 @@ function addHistory(client, dealId, action, fromValue, toValue, notes) {
 }
 
 /**
- * Executa uma regra dentro de uma transação. Retorna { target, skipped?, newDealId? }.
+ * Executa uma regra dentro de uma transação. Retorna { target, skipped?, newDealId?, owner }.
+ * "owner" traz os dados da troca de responsável para o log.
  * O lock na linha do card evita cópia duplicada quando duas chamadas chegam juntas.
  */
 export async function applyRule(rule, dealId, stageId, organizationId) {
@@ -106,6 +117,10 @@ export async function applyRule(rule, dealId, stageId, organizationId) {
       [stage.id, organizationId]
     )).rows[0].pos);
 
+    const ownerFor = (id) => assignOwner(client, {
+      owner: rule.owner, dealId: id, stageId, ruleKey: String(rule.id || 'else'), organizationId,
+    });
+
     if (rule.action === 'move') {
       await client.query(
         `UPDATE crm_deals
@@ -115,8 +130,9 @@ export async function applyRule(rule, dealId, stageId, organizationId) {
       );
       const from = (await client.query(`SELECT name FROM crm_stages WHERE id = $1`, [stageId])).rows[0];
       await addHistory(client, dealId, 'stage_changed', from?.name || null, target, 'Movido pela automação da etapa');
+      const owner = await ownerFor(dealId);
       await client.query('COMMIT');
-      return { target };
+      return { target, owner };
     }
 
     const existing = await client.query(
@@ -146,9 +162,10 @@ export async function applyRule(rule, dealId, stageId, organizationId) {
     );
     await addHistory(client, copy.id, 'created', null, deal.title, 'Cópia criada pela automação da etapa');
     await addHistory(client, dealId, 'automation_copied', null, target, null);
+    const owner = await ownerFor(copy.id);
     await client.query('COMMIT');
 
-    return { target, newDealId: copy.id };
+    return { target, newDealId: copy.id, owner };
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
     throw err;
@@ -236,10 +253,11 @@ export async function runCardActions(dealId, stageId, organizationId, trigger, c
           ...details,
           target: result.target,
           new_deal_id: result.newDealId,
+          ...result.owner,
           ...(warnings.length ? { warnings } : {}),
         });
       } else {
-        await logAutomation(dealId, 'card_moved', { ...details, target: result.target });
+        await logAutomation(dealId, 'card_moved', { ...details, target: result.target, ...result.owner });
       }
       logInfo(`[card-actions] ${rule.action} deal=${dealId} -> ${result.target}`);
 

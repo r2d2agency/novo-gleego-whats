@@ -2,12 +2,19 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { useToast } from "@/hooks/use-toast";
 
+/** Responsável do card no destino; null = mantém o atual */
+export interface OwnerAssignment {
+  mode: "fixed" | "round_robin";
+  user_ids: string[];
+}
+
 export interface CardActionRule {
   id: string;
   trigger: "stage_enter" | "deal_won";
   action: "copy" | "move";
   funnel_id: string | null;
   stage_id: string | null;
+  owner?: OwnerAssignment | null;
 }
 
 export interface RuleCondition {
@@ -25,6 +32,7 @@ export interface ConditionOutcome {
   flow_id: string | null;
   funnel_id: string | null;
   stage_id: string | null;
+  owner?: OwnerAssignment | null;
 }
 
 export interface ConditionRule extends ConditionOutcome {
@@ -81,6 +89,7 @@ export interface StageAutomation {
   card_actions?: CardActionRule[];
   condition_rules?: ConditionRules;
   notifications?: StageNotification[];
+  no_reply_owner?: OwnerAssignment | null;
   welcome_meta_template?: WelcomeMetaTemplate | null;
   created_at: string;
   updated_at: string;

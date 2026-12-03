@@ -4,6 +4,7 @@ import { authenticate } from '../middleware/auth.js';
 import { logInfo, logError } from '../logger.js';
 import { ensureCardActionsSchema, CARD_TRIGGERS, CARD_ACTIONS } from '../lib/crm-card-actions.js';
 import { getConditionRulesWithFunnels, validateConditionRules } from '../lib/crm-condition-rules.js';
+import { validateOwner } from '../lib/crm-owner-assignment.js';
 import { validateNotifications } from '../lib/crm-notifications.js';
 
 const router = express.Router();
@@ -100,6 +101,8 @@ router.put('/stages/:stageId/automation', async (req, res) => {
       // "Se... então..." rules and e-mail / external WhatsApp notifications
       condition_rules,
       notifications,
+      // New owner when the card is moved for lack of reply
+      no_reply_owner,
     } = req.body;
 
     if (card_actions !== undefined) {
@@ -124,6 +127,8 @@ router.put('/stages/:stageId/automation', async (req, res) => {
         if (!target.rows[0]) {
           return res.status(400).json({ error: 'Etapa de destino não encontrada no funil escolhido' });
         }
+        const ownerError = await validateOwner(rule.owner, org.organization_id);
+        if (ownerError) return res.status(400).json({ error: `Ação de card: ${ownerError}` });
       }
     }
     if (welcome_meta_template != null && (typeof welcome_meta_template !== 'object' || !welcome_meta_template.name)) {
@@ -135,13 +140,15 @@ router.put('/stages/:stageId/automation', async (req, res) => {
       })) ||
       (notifications !== undefined && await validateNotifications(notifications, org.organization_id));
     if (extraError) return res.status(400).json({ error: extraError });
+    const noReplyOwnerError = await validateOwner(no_reply_owner, org.organization_id);
+    if (noReplyOwnerError) return res.status(400).json({ error: `Mover se não responder: ${noReplyOwnerError}` });
     await ensureCardActionsSchema();
 
     // Upsert automation
     const result = await query(
       `INSERT INTO crm_stage_automations 
-       (stage_id, flow_id, wait_hours, next_stage_id, fallback_funnel_id, fallback_stage_id, is_active, execute_immediately, schedule_days, schedule_start_time, schedule_end_time, conditions, condition_logic, condition_true_flow_id, condition_true_stage_id, condition_false_flow_id, condition_false_stage_id, follow_up_minutes, follow_up_flow_id, timeout_hours, next_stage_on_timeout, outside_hours_flow_id, welcome_message_enabled, welcome_message_text, welcome_message_delay_seconds, card_actions, welcome_meta_template, condition_rules, notifications)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, COALESCE($26::jsonb, '[]'::jsonb), $27::jsonb, $29::jsonb, COALESCE($30::jsonb, '[]'::jsonb))
+       (stage_id, flow_id, wait_hours, next_stage_id, fallback_funnel_id, fallback_stage_id, is_active, execute_immediately, schedule_days, schedule_start_time, schedule_end_time, conditions, condition_logic, condition_true_flow_id, condition_true_stage_id, condition_false_flow_id, condition_false_stage_id, follow_up_minutes, follow_up_flow_id, timeout_hours, next_stage_on_timeout, outside_hours_flow_id, welcome_message_enabled, welcome_message_text, welcome_message_delay_seconds, card_actions, welcome_meta_template, condition_rules, notifications, no_reply_owner)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, COALESCE($26::jsonb, '[]'::jsonb), $27::jsonb, $29::jsonb, COALESCE($30::jsonb, '[]'::jsonb), $31::jsonb)
        ON CONFLICT (stage_id) 
        DO UPDATE SET
          flow_id = EXCLUDED.flow_id,
@@ -172,6 +179,7 @@ router.put('/stages/:stageId/automation', async (req, res) => {
          welcome_meta_template = CASE WHEN $28::boolean THEN $27::jsonb ELSE crm_stage_automations.welcome_meta_template END,
          condition_rules = COALESCE($29::jsonb, crm_stage_automations.condition_rules),
          notifications = COALESCE($30::jsonb, crm_stage_automations.notifications),
+         no_reply_owner = CASE WHEN $32::boolean THEN $31::jsonb ELSE crm_stage_automations.no_reply_owner END,
          updated_at = NOW()
        RETURNING *`,
       [
@@ -205,6 +213,8 @@ router.put('/stages/:stageId/automation', async (req, res) => {
         welcome_meta_template !== undefined, // ausente no body = mantém o que está salvo
         condition_rules === undefined ? null : JSON.stringify(condition_rules),
         notifications === undefined ? null : JSON.stringify(notifications),
+        no_reply_owner ? JSON.stringify(no_reply_owner) : null,
+        no_reply_owner !== undefined, // ausente no body = mantém o que está salvo
       ]
     );
 

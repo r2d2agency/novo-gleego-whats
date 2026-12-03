@@ -1,9 +1,10 @@
-import { query } from './db.js';
+import { pool, query } from './db.js';
 import { logInfo, logError } from './logger.js';
 import { emitLeadEvent, processPendingLeadEvents } from './lib/event-bus.js';
 import { sendStageWelcomeMessage } from './lib/crm-welcome-message.js';
 import { runCardActions, applyRule, logAutomation } from './lib/crm-card-actions.js';
 import { pickConditionRule } from './lib/crm-condition-rules.js';
+import { assignOwner } from './lib/crm-owner-assignment.js';
 import { runStageNotifications } from './lib/crm-notifications.js';
 import { ensureContactConversation, findReplySince } from './lib/crm-conversation.js';
 import { executeFlow } from './lib/flow-executor.js';
@@ -471,6 +472,26 @@ async function cancelStaleAutomations() {
   );
 }
 
+/** Troca o responsável no "mover se não responder". Uma falha aqui não impede a movimentação. */
+async function assignNoReplyOwner(owner, automation, organizationId) {
+  if (!owner) return {};
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await assignOwner(client, {
+      owner, dealId: automation.deal_id, stageId: automation.stage_id, ruleKey: 'no_reply', organizationId,
+    });
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    logError('[CRM-Auto] falha ao trocar o responsável', err);
+    return { owner_warning: `Responsável não alterado: ${err.message}` };
+  } finally {
+    client.release();
+  }
+}
+
 // Move deal to next stage (timeout) — now emits no_reply_timeout event
 async function moveDealToNextStage(automation) {
   try {
@@ -519,13 +540,17 @@ async function moveDealToNextStage(automation) {
     );
     if (!claim.rows[0]) return false;
 
+    // Antes de mover: as mensagens da etapa de destino já saem pelo novo responsável
+    const ownerResult = await assignNoReplyOwner(config?.no_reply_owner, automation, organizationId);
+
     await query(
       `INSERT INTO crm_automation_logs (deal_automation_id, deal_id, action, details)
        VALUES ($1, $2, 'timeout_move', $3)`,
       [automation.id, automation.deal_id, JSON.stringify({
         from_stage_id: automation.stage_id,
         to_stage_id: nextStageId,
-        to_funnel_id: nextFunnelId
+        to_funnel_id: nextFunnelId,
+        ...ownerResult,
       })]
     );
 
@@ -1027,6 +1052,7 @@ export async function onDealStageChanged(dealId, newStageId, organizationId, ctx
           ...details,
           target: result.target,
           reason: result.skipped || rule.label,
+          ...result.owner,
         });
         if (result.skipped) return;
         return onDealStageChanged(dealId, rule.stage_id, organizationId, { ...ctx, visited });
