@@ -17,6 +17,8 @@ export interface SegmentRow {
   /** "" = falta escolher */
   choice: "" | "link" | "create" | "ignore";
   segmentId: string | null;
+  /** Cadastrado parecido: só sugestão, não é vinculado sem a pessoa escolher */
+  suggestedId: string | null;
   newName: string;
 }
 
@@ -31,13 +33,14 @@ export function buildSegmentRows(values: string[], segments: CRMSegment[]): Segm
     const row = rows.get(key);
     if (row) { row.count++; continue; }
     const found = findSegment(value, segments);
-    const sibling = found ? null : findSegment(value, newSegments);
-    if (!found && !sibling) newSegments.push({ id: value, name: value });
+    const sibling = found?.exact ? null : findSegment(value, newSegments);
+    if (!found?.exact && !sibling) newSegments.push({ id: value, name: value });
     rows.set(key, {
       key, label: value, count: 1,
       match: !found ? "none" : found.exact ? "exact" : "similar",
-      choice: found ? "link" : "",
-      segmentId: found?.id || null,
+      choice: found?.exact ? "link" : "",
+      segmentId: found?.exact ? found.id : null,
+      suggestedId: found && !found.exact ? found.id : null,
       newName: (sibling?.id || value).slice(0, 100),
     });
   }
@@ -47,7 +50,7 @@ export function buildSegmentRows(values: string[], segments: CRMSegment[]): Segm
 
 export const isSegmentRowPending = (r: SegmentRow) => !r.choice || (r.choice === "create" && !segmentKey(r.newName));
 
-const MATCH_LABELS = { exact: "Encontrado", similar: "Parecido, confira", none: "Não cadastrado" };
+const MATCH_LABELS = { exact: "Já cadastrado", similar: "Não cadastrado, há um parecido", none: "Não cadastrado" };
 
 interface Props {
   rows: SegmentRow[];
@@ -60,6 +63,8 @@ export function CompanyImportSegments({ rows, segments, canCreate, onChange }: P
   const setRow = (key: string, patch: Partial<SegmentRow>) =>
     onChange(rows.map((r) => (r.key === key ? { ...r, ...patch } : r)));
   const pending = rows.filter((r) => !r.choice).length;
+  const pendingSuggestions = rows.filter((r) => !r.choice && r.suggestedId).length;
+  const segmentName = (id: string | null) => segments.find((s) => s.id === id)?.name || "";
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3">
@@ -70,7 +75,13 @@ export function CompanyImportSegments({ rows, segments, canCreate, onChange }: P
             : "Todos os segmentos estão definidos. Confira e continue."}
         </p>
         {pending > 0 && (
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
+            {pendingSuggestions > 0 && (
+              <Button size="sm" variant="outline"
+                onClick={() => onChange(rows.map((r) => (r.choice || !r.suggestedId ? r : { ...r, choice: "link", segmentId: r.suggestedId })))}>
+                Vincular {pendingSuggestions} aos parecidos
+              </Button>
+            )}
             {canCreate && (
               <Button size="sm" variant="outline"
                 onClick={() => onChange(rows.map((r) => (r.choice ? r : { ...r, choice: "create" })))}>
@@ -114,6 +125,20 @@ export function CompanyImportSegments({ rows, segments, canCreate, onChange }: P
                   ))}
                 </SelectContent>
               </Select>
+              {!row.choice && row.suggestedId && (
+                <div className="flex flex-wrap gap-1">
+                  <Button size="sm" variant="secondary" className="h-7 text-xs"
+                    onClick={() => setRow(row.key, { choice: "link", segmentId: row.suggestedId })}>
+                    Vincular a {segmentName(row.suggestedId)}
+                  </Button>
+                  {canCreate && (
+                    <Button size="sm" variant="outline" className="h-7 text-xs"
+                      onClick={() => setRow(row.key, { choice: "create", segmentId: null })}>
+                      <Plus className="mr-1 h-3 w-3" />Cadastrar "{row.label}"
+                    </Button>
+                  )}
+                </div>
+              )}
               {row.choice === "create" && (
                 <Input value={row.newName} maxLength={100} aria-label={`Nome do novo segmento para ${row.label}`}
                   onChange={(e) => setRow(row.key, { newName: e.target.value })} className="h-8" />
@@ -130,7 +155,7 @@ export function CompanyImportSegments({ rows, segments, canCreate, onChange }: P
       </div>
       <p className="text-xs text-muted-foreground">
         Maiúsculas, acentos e plural já são tratados como o mesmo segmento. Para juntar dois novos, use o mesmo nome nos dois.
-        {!canCreate && " Para cadastrar segmentos novos, peça a um admin ou gerente."}
+        {!canCreate && " Seu perfil não cadastra segmentos novos: vincule a um existente ou peça a um admin ou gerente."}
       </p>
     </div>
   );
