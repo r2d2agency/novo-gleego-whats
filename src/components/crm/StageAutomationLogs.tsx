@@ -20,6 +20,12 @@ const ACTION_LABELS: Record<string, string> = {
   message_received: "Lead respondeu",
   timeout_move: "Movido por falta de resposta",
   manual_cancel: "Automação cancelada",
+  condition_matched: "Condição atendida",
+  notification_queued: "E-mail na fila de envio",
+  notification_email_sent: "E-mail de notificação enviado",
+  notification_sent: "Notificação enviada no WhatsApp",
+  notification_skipped: "Notificação não enviada",
+  notification_failed: "Erro na notificação",
   welcome_message_sent: "Boas-vindas enviada",
   welcome_message_skipped: "Boas-vindas não enviada",
   welcome_message_failed: "Erro na mensagem de boas-vindas",
@@ -31,6 +37,8 @@ const REASON_LABELS: Record<string, string> = {
   no_default_connection: "Vendedor sem conexão padrão conectada (UAZAPI ou Meta)",
   meta_template_missing: "Conexão Meta: escolha um template na mensagem de boas-vindas",
   welcome_text_missing: "Conexão UAZAPI: escreva o texto da mensagem de boas-vindas",
+  notification_template_missing: "Conexão Meta: escolha um template na notificação",
+  notification_text_missing: "Conexão UAZAPI: escreva a mensagem da notificação",
   no_default_uazapi_connection: "Vendedor sem conexão UAZAPI padrão conectada",
 };
 

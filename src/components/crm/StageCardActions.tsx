@@ -5,6 +5,48 @@ import { CardActionRule } from "@/hooks/use-crm-automation";
 import { ArrowRightLeft, Copy } from "lucide-react";
 import { StageAutomationItem } from "./StageAutomationItem";
 
+interface FunnelStageSelectProps {
+  /** Etapa atual, que não pode ser o destino */
+  stageId: string;
+  funnels: CRMFunnel[];
+  funnelId: string | null;
+  targetId: string | null;
+  onChange: (patch: { funnel_id?: string; stage_id: string | null }) => void;
+}
+
+/** Destino do card: funil e, dentro dele, a etapa. */
+export function FunnelStageSelect({ stageId, funnels, funnelId, targetId, onChange }: FunnelStageSelectProps) {
+  const { data: funnel, isLoading } = useCRMFunnel(funnelId);
+  const stages = (funnel?.stages || []).filter((s) => s.id && s.id !== stageId);
+
+  return (
+    <div className="grid grid-cols-2 gap-1">
+      <Select value={funnelId || ""} onValueChange={(v) => onChange({ funnel_id: v, stage_id: null })}>
+        <SelectTrigger className="h-8 text-xs"><SelectValue placeholder="Funil" /></SelectTrigger>
+        <SelectContent>
+          {funnels.map((f) => (
+            <SelectItem key={f.id} value={f.id}>{f.name}</SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      <Select
+        value={targetId || ""}
+        onValueChange={(v) => onChange({ stage_id: v })}
+        disabled={!funnelId || isLoading}
+      >
+        <SelectTrigger className="h-8 text-xs">
+          <SelectValue placeholder={funnelId && isLoading ? "Carregando..." : "Etapa"} />
+        </SelectTrigger>
+        <SelectContent>
+          {stages.map((s) => (
+            <SelectItem key={s.id} value={s.id!}>{s.name}</SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </div>
+  );
+}
+
 interface StageCardActionItemProps {
   stageId: string;
   rule: CardActionRule;
@@ -19,13 +61,12 @@ interface StageCardActionItemProps {
 export function StageCardActionItem({
   stageId, rule, funnels, open, onToggle, onChange, onRemove,
 }: StageCardActionItemProps) {
-  const { data: funnel, isLoading } = useCRMFunnel(rule.funnel_id);
-  const stages = (funnel?.stages || []).filter((s) => s.id && s.id !== stageId);
+  const { data: funnel } = useCRMFunnel(rule.funnel_id);
   const isMove = rule.action === "move";
 
   const when = rule.trigger === "deal_won" ? "Ao marcar como Ganho" : "Ao entrar na coluna";
   const funnelName = funnels.find((f) => f.id === rule.funnel_id)?.name || "";
-  const stageName = stages.find((s) => s.id === rule.stage_id)?.name || "";
+  const stageName = funnel?.stages?.find((s) => s.id === rule.stage_id)?.name || "";
 
   return (
     <StageAutomationItem
@@ -47,30 +88,13 @@ export function StageCardActionItem({
       </Select>
 
       <Label className="text-[10px] text-muted-foreground">{isMove ? "Mover para" : "Criar uma cópia em"}</Label>
-      <div className="grid grid-cols-2 gap-1">
-        <Select value={rule.funnel_id || ""} onValueChange={(v) => onChange({ funnel_id: v, stage_id: null })}>
-          <SelectTrigger className="h-8 text-xs"><SelectValue placeholder="Funil" /></SelectTrigger>
-          <SelectContent>
-            {funnels.map((f) => (
-              <SelectItem key={f.id} value={f.id}>{f.name}</SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        <Select
-          value={rule.stage_id || ""}
-          onValueChange={(v) => onChange({ stage_id: v })}
-          disabled={!rule.funnel_id || isLoading}
-        >
-          <SelectTrigger className="h-8 text-xs">
-            <SelectValue placeholder={rule.funnel_id && isLoading ? "Carregando..." : "Etapa"} />
-          </SelectTrigger>
-          <SelectContent>
-            {stages.map((s) => (
-              <SelectItem key={s.id} value={s.id!}>{s.name}</SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </div>
+      <FunnelStageSelect
+        stageId={stageId}
+        funnels={funnels}
+        funnelId={rule.funnel_id}
+        targetId={rule.stage_id}
+        onChange={onChange}
+      />
 
       <p className="text-[10px] text-muted-foreground">
         {isMove

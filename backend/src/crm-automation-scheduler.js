@@ -2,7 +2,9 @@ import { query } from './db.js';
 import { logInfo, logError } from './logger.js';
 import { emitLeadEvent, processPendingLeadEvents } from './lib/event-bus.js';
 import { sendStageWelcomeMessage } from './lib/crm-welcome-message.js';
-import { runCardActions, logAutomation } from './lib/crm-card-actions.js';
+import { runCardActions, applyRule, logAutomation } from './lib/crm-card-actions.js';
+import { pickConditionRule } from './lib/crm-condition-rules.js';
+import { runStageNotifications } from './lib/crm-notifications.js';
 import { ensureContactConversation, findReplySince } from './lib/crm-conversation.js';
 import { executeFlow } from './lib/flow-executor.js';
 
@@ -927,27 +929,6 @@ function evaluateConditionRule(dealData, rule) {
   return result;
 }
 
-// Evaluate all conditions for a stage automation against deal data
-function evaluateConditions(conditions, conditionLogic, dealData) {
-  if (!conditions || !Array.isArray(conditions) || conditions.length === 0) {
-    return null; // No conditions = skip conditional logic, use default flow
-  }
-
-  const logic = conditionLogic || 'and';
-  let result = logic === 'and';
-
-  for (const rule of conditions) {
-    const ruleResult = evaluateConditionRule(dealData, rule);
-    if (logic === 'and') {
-      result = result && ruleResult;
-    } else {
-      result = result || ruleResult;
-    }
-  }
-
-  return result;
-}
-
 // Trigger automation when a deal enters a new stage
 // ctx é usado internamente para encadear etapas (ver lib/crm-card-actions.js)
 export async function onDealStageChanged(dealId, newStageId, organizationId, ctx = {}) {
@@ -958,6 +939,9 @@ export async function onDealStageChanged(dealId, newStageId, organizationId, ctx
 
      // Cópias primeiro: não dependem de mensagem, fluxo ou conexão de WhatsApp.
      await runCardActions(dealId, newStageId, organizationId, 'stage_enter', { ...ctx, only: 'copy' });
+
+     // Avisos por e-mail/WhatsApp externo. Sem await: um envio lento não segura o card.
+     runStageNotifications(dealId, newStageId, organizationId, 'stage_enter');
 
      // Welcome message on stage entry (independent of flow_id).
      // Fired BEFORE the conditional routing logic so that even stages
@@ -1020,56 +1004,43 @@ export async function onDealStageChanged(dealId, newStageId, organizationId, ctx
       ...customFields,
     };
 
-    // Evaluate conditions
-    const conditions = typeof config.conditions === 'string'
-      ? JSON.parse(config.conditions || '[]')
-      : (config.conditions || []);
-    const conditionResult = evaluateConditions(conditions, config.condition_logic, dealData);
-
-    // Determine which flow and stage to use based on condition result
     let effectiveFlowId = config.flow_id;
-    let effectiveNextStageId = config.next_stage_id;
+    const effectiveNextStageId = config.next_stage_id;
 
-    if (conditionResult !== null) {
-      // Conditions exist - use conditional paths
-      if (conditionResult === true) {
-        effectiveFlowId = config.condition_true_flow_id || config.flow_id;
-        effectiveNextStageId = config.condition_true_stage_id || config.next_stage_id;
-      } else {
-        effectiveFlowId = config.condition_false_flow_id || config.flow_id;
-        effectiveNextStageId = config.condition_false_stage_id || config.next_stage_id;
+    // Regras "se... então...": vale a primeira atendida; sem nenhuma, vale o "senão"
+    const rule = pickConditionRule(config, (c) => evaluateConditionRule(dealData, c));
+    if (rule) {
+      const details = { stage_id: newStageId, rule: rule.label, rule_action: rule.action };
+
+      if (rule.action === 'move') {
+        const visited = [...(ctx.visited || []), newStageId];
+        if (visited.includes(rule.stage_id)) {
+          await logAutomation(dealId, 'card_action_skipped', {
+            ...details,
+            reason: `${rule.label}: destino já percorrido nesta sequência (evita loop entre etapas)`,
+          });
+          return;
+        }
+        // Move na hora: a nova etapa processa as próprias automações (ex.: boas-vindas)
+        const result = await applyRule(rule, dealId, newStageId, organizationId);
+        await logAutomation(dealId, result.skipped ? 'card_action_skipped' : 'card_moved', {
+          ...details,
+          target: result.target,
+          reason: result.skipped || rule.label,
+        });
+        if (result.skipped) return;
+        return onDealStageChanged(dealId, rule.stage_id, organizationId, { ...ctx, visited });
       }
 
-      // If condition result has a stage to move to immediately (and no flow), move directly
-      const moveStageId = conditionResult ? config.condition_true_stage_id : config.condition_false_stage_id;
-      const moveFlowId = conditionResult ? config.condition_true_flow_id : config.condition_false_flow_id;
-
-      if (moveStageId) {
-        // Se houver um destino de etapa condicional, movemos IMEDIATAMENTE.
-        // Isso permite que a nova etapa processe suas próprias automações (ex: Boas vindas).
-        if (moveStageId !== newStageId) {
-          await query(
-            `UPDATE crm_deals 
-             SET stage_id = $1, 
-                 funnel_id = COALESCE((SELECT funnel_id FROM crm_stages WHERE id = $1), funnel_id), 
-                 last_activity_at = NOW(), 
-                 updated_at = NOW() 
-             WHERE id = $2`,
-            [moveStageId, dealId]
-          );
-          await query(
-            `INSERT INTO crm_deal_history (deal_id, action, from_value, to_value, notes)
-             VALUES ($1, 'stage_changed', $2, $3, 'Movido automaticamente por condição da automação')`,
-            [dealId, newStageId, moveStageId]
-          );
-          logInfo(`[CRM-Auto] Condição ${conditionResult ? 'VERDADEIRA' : 'FALSA'}: Lead ${dealId} movido para etapa ${moveStageId}`);
-          
-          // Disparar automação da NOVA etapa recursivamente
-          return onDealStageChanged(dealId, moveStageId, organizationId, {
-            ...ctx,
-            visited: [...(ctx.visited || []), newStageId],
-          });
-        }
+      await logAutomation(dealId, 'condition_matched', { ...details, reason: rule.label });
+      if (rule.action === 'flow') effectiveFlowId = rule.flow_id;
+      if (rule.action === 'none') {
+        await query(
+          `UPDATE crm_deal_automations SET status = 'cancelled', updated_at = NOW()
+            WHERE deal_id = $1 AND status IN ('pending', 'flow_sent', 'waiting')`,
+          [dealId]
+        );
+        return;
       }
     }
 

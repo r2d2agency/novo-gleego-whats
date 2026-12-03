@@ -20,7 +20,7 @@ const inFlight = new Set();
 /**
  * Replace {variable} / {{variable}} tokens in a template string.
  */
-function renderTemplate(template, vars) {
+export function renderTemplate(template, vars) {
   if (!template) return '';
   return String(template).replace(/\{\{?\s*([\w.]+)\s*\}?\}/g, (_m, path) => {
     const parts = String(path).split('.');
@@ -42,7 +42,7 @@ function renderTemplate(template, vars) {
  *   - SEM fallback para funil/organização — se o vendedor não tiver
  *     conexão padrão ativa, a mensagem NÃO é enviada.
  */
-async function resolveConnection(deal, organizationId) {
+export async function resolveConnection(deal, organizationId) {
   const assignedTo = deal.owner_id || null;
   if (!assignedTo) {
     logError('[welcome-msg] deal sem vendedor responsável (owner_id) — não enviado');
@@ -75,6 +75,86 @@ async function resolveConnection(deal, organizationId) {
     `[welcome-msg] vendedor ${assignedTo} não possui conexão PADRÃO ativa (UAZAPI ou Meta) — mensagem não enviada (sem fallback).`
   );
   return { connection: null, source: null, reason: 'no_default_connection' };
+}
+
+/** Card, contato principal e variáveis disponíveis nos textos das automações da etapa. */
+export async function loadDealMessageContext(dealId, stageId) {
+  const dealRes = await query(
+    `SELECT d.*, co.name AS company_name, s.name AS stage_name,
+            f.name AS funnel_name, u.name AS seller_name, u.email AS seller_email
+       FROM crm_deals d
+       LEFT JOIN crm_companies co ON co.id = d.company_id
+       LEFT JOIN crm_stages s    ON s.id  = $2
+       LEFT JOIN crm_funnels f   ON f.id  = s.funnel_id
+       LEFT JOIN users u         ON u.id  = d.owner_id
+      WHERE d.id = $1`,
+    [dealId, stageId]
+  );
+  const deal = dealRes.rows[0];
+  if (!deal) return null;
+
+  const contactRes = await query(
+    `SELECT c.name, c.phone, c.email
+       FROM contacts c
+       JOIN crm_deal_contacts dc ON dc.contact_id = c.id
+      WHERE dc.deal_id = $1 AND dc.is_primary = true
+      ORDER BY dc.created_at ASC
+      LIMIT 1`,
+    [dealId]
+  );
+  const contact = contactRes.rows[0] || {};
+
+  let customFields = {};
+  try {
+    customFields = typeof deal.custom_fields === 'string'
+      ? JSON.parse(deal.custom_fields || '{}')
+      : (deal.custom_fields || {});
+  } catch (e) { customFields = {}; }
+
+  const firstName = (contact.name || '').split(' ')[0] || '';
+  const vars = {
+    nome: contact.name || '',
+    name: contact.name || '',
+    first_name: firstName,
+    primeiro_nome: firstName,
+    telefone: contact.phone || '',
+    phone: contact.phone || '',
+    email: contact.email || '',
+    deal_title: deal.title || '',
+    deal_value: deal.value || 0,
+    deal_stage_name: deal.stage_name || '',
+    deal_funnel_name: deal.funnel_name || '',
+    company_name: deal.company_name || '',
+    empresa: deal.company_name || '',
+    vendedor: deal.seller_name || '',
+    seller_name: deal.seller_name || '',
+    vendedor_email: deal.seller_email || '',
+    ...customFields,
+  };
+  return { deal, contact, vars };
+}
+
+/** Só dígitos, com 55 nos números brasileiros digitados sem DDI. */
+export function toWhatsAppNumber(value) {
+  const digits = String(value).replace(/\D/g, '');
+  const hasCountryCode = String(value).trim().startsWith('+');
+  return !hasCountryCode && (digits.length === 10 || digits.length === 11) ? `55${digits}` : digits;
+}
+
+/** Envia um template aprovado da Meta com as variáveis do card. */
+export function sendCrmTemplate({ connection, phone, template, vars, contact, company }) {
+  return sendMetaTemplate({
+    metaToken: connection.meta_token,
+    metaPhoneNumberId: connection.meta_phone_number_id,
+    toPhone: toWhatsAppNumber(phone),
+    templateName: template.name,
+    language: template.language,
+    components: template.components,
+    paramValues: Object.fromEntries(
+      Object.entries(template.params || {}).map(([k, v]) => [k, renderTemplate(v, vars)])
+    ),
+    contact: { name: contact.name, phone: contact.phone || phone, email: contact.email, company },
+  });
 }
 
 /**
@@ -142,30 +222,9 @@ export async function sendStageWelcomeMessage(dealId, stageId, organizationId) {
     }
 
     // 3) Load deal + contact
-    const dealRes = await query(
-      `SELECT d.*, co.name AS company_name, s.name AS stage_name,
-              f.name AS funnel_name, u.name AS seller_name
-         FROM crm_deals d
-         LEFT JOIN crm_companies co ON co.id = d.company_id
-         LEFT JOIN crm_stages s    ON s.id  = d.stage_id
-         LEFT JOIN crm_funnels f   ON f.id  = d.funnel_id
-         LEFT JOIN users u         ON u.id  = d.owner_id
-        WHERE d.id = $1`,
-      [dealId]
-    );
-    const deal = dealRes.rows[0];
-    if (!deal) return false;
-
-    const contactRes = await query(
-      `SELECT c.name, c.phone, c.email
-         FROM contacts c
-         JOIN crm_deal_contacts dc ON dc.contact_id = c.id
-        WHERE dc.deal_id = $1 AND dc.is_primary = true
-        ORDER BY dc.created_at ASC
-        LIMIT 1`,
-      [dealId]
-    );
-    const contact = contactRes.rows[0] || {};
+    const context = await loadDealMessageContext(dealId, stageId);
+    if (!context) return false;
+    const { deal, contact, vars } = context;
     const phone = contact.phone;
     if (!phone) {
       logInfo(`[welcome-msg] deal ${dealId} sem telefone — nada a enviar.`);
@@ -206,31 +265,6 @@ export async function sendStageWelcomeMessage(dealId, stageId, organizationId) {
     }
 
     // 5) Render template
-    let customFields = {};
-    try {
-      customFields = typeof deal.custom_fields === 'string'
-        ? JSON.parse(deal.custom_fields || '{}')
-        : (deal.custom_fields || {});
-    } catch (e) { customFields = {}; }
-
-    const vars = {
-      nome: contact.name || '',
-      name: contact.name || '',
-      first_name: (contact.name || '').split(' ')[0] || '',
-      primeiro_nome: (contact.name || '').split(' ')[0] || '',
-      telefone: contact.phone || phone,
-      phone: contact.phone || phone,
-      email: contact.email || '',
-      deal_title: deal.title || '',
-      deal_value: deal.value || 0,
-      deal_stage_name: deal.stage_name || '',
-      deal_funnel_name: deal.funnel_name || '',
-      company_name: deal.company_name || '',
-      empresa: deal.company_name || '',
-      vendedor: deal.seller_name || '',
-      seller_name: deal.seller_name || '',
-      ...customFields,
-    };
     let rendered = renderTemplate(text, vars);
 
     // 6) Optional delay (small, bounded — runs inline)
@@ -242,19 +276,8 @@ export async function sendStageWelcomeMessage(dealId, stageId, organizationId) {
     // 7) Send
     let sendResult;
     if (isMeta) {
-      const digits = String(phone).replace(/\D/g, '');
-      const params = Object.fromEntries(
-        Object.entries(template.params || {}).map(([k, v]) => [k, renderTemplate(v, vars)])
-      );
-      const { metaMessageId, readable } = await sendMetaTemplate({
-        metaToken: connection.meta_token,
-        metaPhoneNumberId: connection.meta_phone_number_id,
-        toPhone: digits.length === 10 || digits.length === 11 ? `55${digits}` : digits,
-        templateName: template.name,
-        language: template.language,
-        components: template.components,
-        paramValues: params,
-        contact: { name: contact.name, phone, email: contact.email, company: deal.company_name },
+      const { metaMessageId, readable } = await sendCrmTemplate({
+        connection, phone, template, vars, contact, company: deal.company_name,
       });
       rendered = `📋 ${readable}`;
       sendResult = { success: true, messageId: metaMessageId };

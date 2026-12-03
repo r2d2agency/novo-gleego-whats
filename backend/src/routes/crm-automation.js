@@ -3,6 +3,8 @@ import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
 import { logInfo, logError } from '../logger.js';
 import { ensureCardActionsSchema, CARD_TRIGGERS, CARD_ACTIONS } from '../lib/crm-card-actions.js';
+import { getConditionRulesWithFunnels, validateConditionRules } from '../lib/crm-condition-rules.js';
+import { validateNotifications } from '../lib/crm-notifications.js';
 
 const router = express.Router();
 router.use(authenticate);
@@ -48,7 +50,9 @@ router.get('/stages/:stageId/automation', async (req, res) => {
       [req.params.stageId]
     );
 
-    res.json(result.rows[0] || null);
+    const config = result.rows[0];
+    if (!config) return res.json(null);
+    res.json({ ...config, condition_rules: await getConditionRulesWithFunnels(config) });
   } catch (error) {
     logError('Error fetching stage automation:', error);
     res.status(500).json({ error: error.message });
@@ -93,6 +97,9 @@ router.put('/stages/:stageId/automation', async (req, res) => {
       welcome_meta_template,
       // Copy / move card rules
       card_actions,
+      // "Se... então..." rules and e-mail / external WhatsApp notifications
+      condition_rules,
+      notifications,
     } = req.body;
 
     if (card_actions !== undefined) {
@@ -122,13 +129,19 @@ router.put('/stages/:stageId/automation', async (req, res) => {
     if (welcome_meta_template != null && (typeof welcome_meta_template !== 'object' || !welcome_meta_template.name)) {
       return res.status(400).json({ error: 'Template de boas-vindas inválido' });
     }
+    const extraError =
+      (condition_rules !== undefined && await validateConditionRules(condition_rules, {
+        stageId: req.params.stageId, organizationId: org.organization_id, userId: req.userId,
+      })) ||
+      (notifications !== undefined && await validateNotifications(notifications, org.organization_id));
+    if (extraError) return res.status(400).json({ error: extraError });
     await ensureCardActionsSchema();
 
     // Upsert automation
     const result = await query(
       `INSERT INTO crm_stage_automations 
-       (stage_id, flow_id, wait_hours, next_stage_id, fallback_funnel_id, fallback_stage_id, is_active, execute_immediately, schedule_days, schedule_start_time, schedule_end_time, conditions, condition_logic, condition_true_flow_id, condition_true_stage_id, condition_false_flow_id, condition_false_stage_id, follow_up_minutes, follow_up_flow_id, timeout_hours, next_stage_on_timeout, outside_hours_flow_id, welcome_message_enabled, welcome_message_text, welcome_message_delay_seconds, card_actions, welcome_meta_template)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, COALESCE($26::jsonb, '[]'::jsonb), $27::jsonb)
+       (stage_id, flow_id, wait_hours, next_stage_id, fallback_funnel_id, fallback_stage_id, is_active, execute_immediately, schedule_days, schedule_start_time, schedule_end_time, conditions, condition_logic, condition_true_flow_id, condition_true_stage_id, condition_false_flow_id, condition_false_stage_id, follow_up_minutes, follow_up_flow_id, timeout_hours, next_stage_on_timeout, outside_hours_flow_id, welcome_message_enabled, welcome_message_text, welcome_message_delay_seconds, card_actions, welcome_meta_template, condition_rules, notifications)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, COALESCE($26::jsonb, '[]'::jsonb), $27::jsonb, $29::jsonb, COALESCE($30::jsonb, '[]'::jsonb))
        ON CONFLICT (stage_id) 
        DO UPDATE SET
          flow_id = EXCLUDED.flow_id,
@@ -157,6 +170,8 @@ router.put('/stages/:stageId/automation', async (req, res) => {
          welcome_message_delay_seconds = EXCLUDED.welcome_message_delay_seconds,
          card_actions = COALESCE($26::jsonb, crm_stage_automations.card_actions),
          welcome_meta_template = CASE WHEN $28::boolean THEN $27::jsonb ELSE crm_stage_automations.welcome_meta_template END,
+         condition_rules = COALESCE($29::jsonb, crm_stage_automations.condition_rules),
+         notifications = COALESCE($30::jsonb, crm_stage_automations.notifications),
          updated_at = NOW()
        RETURNING *`,
       [
@@ -188,6 +203,8 @@ router.put('/stages/:stageId/automation', async (req, res) => {
         card_actions === undefined ? null : JSON.stringify(card_actions),
         welcome_meta_template ? JSON.stringify(welcome_meta_template) : null,
         welcome_meta_template !== undefined, // ausente no body = mantém o que está salvo
+        condition_rules === undefined ? null : JSON.stringify(condition_rules),
+        notifications === undefined ? null : JSON.stringify(notifications),
       ]
     );
 

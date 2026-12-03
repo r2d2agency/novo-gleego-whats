@@ -11,16 +11,18 @@ import { Badge } from "@/components/ui/badge";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { toast } from "sonner";
 import { useFlows, Flow } from "@/hooks/use-flows";
-import { useStageAutomation, useStageAutomationMutations, CardActionRule } from "@/hooks/use-crm-automation";
+import { useStageAutomation, useStageAutomationMutations, CardActionRule, ConditionRules, StageNotification } from "@/hooks/use-crm-automation";
 import { StageCardActionItem } from "./StageCardActions";
 import { StageAutomationItem } from "./StageAutomationItem";
+import { StageConditionRules, DEFAULT_OUTCOME, getConditionRulesError, newConditionRule } from "./StageConditionRules";
+import { StageNotificationItem, getNotificationError } from "./StageNotificationItem";
 import { StageWelcomeTemplate, isWelcomeTemplateIncomplete } from "./StageWelcomeTemplate";
 import { StageAutomationLogs } from "./StageAutomationLogs";
 import { useCRMFunnels, useCRMFunnel, CRMStage } from "@/hooks/use-crm";
 import { api } from "@/lib/api";
 import { 
   Zap, ChevronDown, ChevronUp, Clock, ArrowRight, Loader2, Trash2, Calendar, 
-  GitBranch, Plus, ThumbsUp, ThumbsDown, MessageCircle, Copy, ArrowRightLeft, Workflow 
+  GitBranch, Plus, MessageCircle, Mail, BellRing, Copy, ArrowRightLeft, Workflow 
 } from "lucide-react";
 
 const DAYS_OF_WEEK = [
@@ -33,34 +35,7 @@ const DAYS_OF_WEEK = [
   { value: 6, label: "Sáb" },
 ];
 
-const DEAL_STANDARD_FIELDS = [
-  { variable: 'deal_title', label: 'Título' },
-  { variable: 'deal_value', label: 'Valor' },
-  { variable: 'deal_status', label: 'Status' },
-  { variable: 'deal_stage_name', label: 'Etapa' },
-  { variable: 'deal_funnel_name', label: 'Funil' },
-  { variable: 'deal_company_name', label: 'Empresa' },
-  { variable: 'deal_source', label: 'Origem' },
-  { variable: 'deal_probability', label: 'Probabilidade' },
-];
-
-const OPERATORS = [
-  { value: 'equals', label: 'Igual a' },
-  { value: 'not_equals', label: 'Diferente de' },
-  { value: 'contains', label: 'Contém' },
-  { value: 'not_contains', label: 'Não contém' },
-  { value: 'greater_than', label: 'Maior que' },
-  { value: 'less_than', label: 'Menor que' },
-  { value: 'is_empty', label: 'Está vazio' },
-  { value: 'is_not_empty', label: 'Não está vazio' },
-];
-
-interface ConditionRule {
-  id: string;
-  variable: string;
-  operator: string;
-  value: string;
-}
+const NO_RULES: ConditionRules = { rules: [], else: DEFAULT_OUTCOME };
 
 /** Automações com alteração pendente: o Salvar do funil também as grava. Retorna false se não pôde salvar. */
 export type AutomationSavers = MutableRefObject<Map<string, () => Promise<boolean>>>;
@@ -103,6 +78,8 @@ export function StageAutomationEditor({ stage, allStages, funnelId, savers }: St
     welcome_message_delay_seconds: 0,
     welcome_meta_template: null,
     card_actions: [],
+    condition_rules: NO_RULES,
+    notifications: [],
   });
   const setLocalConfig: typeof setConfig = (value) => {
     setConfig(value);
@@ -194,6 +171,9 @@ export function StageAutomationEditor({ stage, allStages, funnelId, savers }: St
         welcome_message_delay_seconds: Number(ea.welcome_message_delay_seconds) || 0,
         welcome_meta_template: existingAutomation.welcome_meta_template || null,
         card_actions: existingAutomation.card_actions || [],
+        // undefined = servidor ainda sem este campo: não envia, para não apagar nada
+        condition_rules: existingAutomation.condition_rules,
+        notifications: existingAutomation.notifications,
       });
     }
   }, [existingAutomation]);
@@ -211,30 +191,6 @@ export function StageAutomationEditor({ stage, allStages, funnelId, savers }: St
     }));
   };
 
-  // Conditions management
-  const conditions: ConditionRule[] = localConfig.conditions || [];
-
-  const addCondition = () => {
-    setLocalConfig(prev => ({
-      ...prev,
-      conditions: [...(prev.conditions || []), { id: `c_${Date.now()}`, variable: '', operator: 'equals', value: '' }]
-    }));
-  };
-
-  const updateCondition = (id: string, field: string, value: string) => {
-    setLocalConfig(prev => ({
-      ...prev,
-      conditions: (prev.conditions || []).map((c: ConditionRule) => c.id === id ? { ...c, [field]: value } : c)
-    }));
-  };
-
-  const removeCondition = (id: string) => {
-    setLocalConfig(prev => ({
-      ...prev,
-      conditions: (prev.conditions || []).filter((c: ConditionRule) => c.id !== id)
-    }));
-  };
-
   const handleDelete = () => {
     if (!stage.id) return;
     deleteAutomation.mutate(stage.id);
@@ -245,16 +201,17 @@ export function StageAutomationEditor({ stage, allStages, funnelId, savers }: St
       fallback_funnel_id: null, fallback_stage_id: null,
       is_active: true, execute_immediately: true,
       schedule_days: [1, 2, 3, 4, 5], schedule_start_time: '08:00', schedule_end_time: '18:00',
-      conditions: [], condition_logic: 'and',
-      condition_true_flow_id: null, condition_true_stage_id: null,
-      condition_false_flow_id: null, condition_false_stage_id: null,
       welcome_message_enabled: false, welcome_message_text: '', welcome_message_delay_seconds: 0,
       welcome_meta_template: null,
       card_actions: [],
+      condition_rules: NO_RULES,
+      notifications: [],
     });
   };
 
   const cardActions: CardActionRule[] = localConfig.card_actions || [];
+  const conditionRules: ConditionRules = localConfig.condition_rules || NO_RULES;
+  const notifications: StageNotification[] = localConfig.notifications || [];
   const patch = (values: Record<string, any>) => setLocalConfig(prev => ({ ...prev, ...values }));
   const toggleItem = (key: string) => setOpenItem(prev => (prev === key ? null : key));
 
@@ -262,22 +219,23 @@ export function StageAutomationEditor({ stage, allStages, funnelId, savers }: St
   const canMessage = !stage.is_final;
   const hasWelcome = canMessage && !!localConfig.welcome_message_enabled;
   const hasFlow = canMessage && (!!localConfig.flow_id || added.includes('flow'));
-  const hasConditions = canMessage && conditions.length > 0;
+  const hasConditions = canMessage && conditionRules.rules.length > 0;
   const hasNoReply = canMessage &&
     (!!localConfig.next_stage_id || !!localConfig.fallback_funnel_id || added.includes('no_reply'));
-  const itemCount = cardActions.length + [hasWelcome, hasFlow, hasConditions, hasNoReply].filter(Boolean).length;
+  const itemCount = cardActions.length + notifications.length + [hasWelcome, hasFlow, hasConditions, hasNoReply].filter(Boolean).length;
 
   const welcomeError = !hasWelcome ? null
     : isWelcomeTemplateIncomplete(localConfig.welcome_meta_template) ? 'Preencha os campos do template'
     : !localConfig.welcome_message_text?.trim() && !localConfig.welcome_meta_template ? 'Escreva o texto ou escolha um template'
     : null;
   const flowError = hasFlow && !localConfig.flow_id ? 'Escolha o fluxo' : null;
-  const conditionsError = hasConditions && conditions.some(c => !c.variable.trim()) ? 'Há regra sem campo: preencha ou remova' : null;
+  const conditionsError = hasConditions ? getConditionRulesError(conditionRules) : null;
+  const notificationError = notifications.map(getNotificationError).find(Boolean) || null;
   const noReplyError = hasNoReply && !localConfig.next_stage_id && !localConfig.fallback_stage_id
     ? 'Escolha a etapa de destino' : null;
   const firstError = cardActions.some(r => !r.funnel_id || !r.stage_id)
     ? 'Escolha o funil e a etapa de destino do card'
-    : welcomeError || flowError || conditionsError || noReplyError;
+    : welcomeError || flowError || conditionsError || noReplyError || notificationError;
   const movesOnEnter = cardActions.some(r => r.action === 'move' && r.trigger === 'stage_enter');
 
   const flowName = (id?: string | null) => flows.find(f => f.id === id)?.name || 'Fluxo';
@@ -290,6 +248,15 @@ export function StageAutomationEditor({ stage, allStages, funnelId, savers }: St
     const id = `a_${Date.now()}`;
     patch({ card_actions: [...cardActions, { id, trigger: 'stage_enter', action, funnel_id: null, stage_id: null }] });
     setOpenItem(`card-${id}`);
+  };
+  const addNotification = (channel: StageNotification['channel']) => {
+    const id = `n_${Date.now()}`;
+    patch({
+      notifications: [...notifications, {
+        id, channel, trigger: 'stage_enter', to: '', subject: '', message: '', connection_id: null, meta_template: null,
+      }],
+    });
+    setOpenItem(`notification-${id}`);
   };
   const addItem = (item: OptionalItem) => {
     setAdded(prev => [...prev, item]);
@@ -472,198 +439,22 @@ export function StageAutomationEditor({ stage, allStages, funnelId, savers }: St
               {hasConditions && (
                 <StageAutomationItem
                   icon={GitBranch}
-                  title="Condição do card"
-                  summary={conditions.map(c => c.variable).join(', ')}
+                  title="Regras de condição"
+                  summary={`${conditionRules.rules.length} ${conditionRules.rules.length === 1 ? 'regra' : 'regras'} + senão`}
                   error={conditionsError}
                   open={openItem === 'conditions'}
                   onToggle={() => toggleItem('conditions')}
-                  onRemove={() => patch({
-                    conditions: [], condition_true_flow_id: null, condition_true_stage_id: null,
-                    condition_false_flow_id: null, condition_false_stage_id: null,
-                  })}
+                  onRemove={() => patch({ condition_rules: NO_RULES })}
                 >
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <Label className="text-xs flex items-center gap-1 font-medium">
-                    <GitBranch className="h-3 w-3" />
-                    Regras
-                  </Label>
-                  <Button variant="outline" size="sm" className="h-6 text-[10px] px-2" onClick={addCondition}>
-                    <Plus className="h-2.5 w-2.5 mr-0.5" />
-                    Condição
-                  </Button>
-                </div>
-
-                {conditions.length > 0 && (
-                  <>
-                    <Select
-                      value={localConfig.condition_logic || 'and'}
-                      onValueChange={(v) => setLocalConfig(prev => ({ ...prev, condition_logic: v }))}
-                    >
-                      <SelectTrigger className="h-7 text-[10px]">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="and">E (todas verdadeiras)</SelectItem>
-                        <SelectItem value="or">OU (pelo menos uma)</SelectItem>
-                      </SelectContent>
-                    </Select>
-
-                    <div className="space-y-2">
-                      {conditions.map((rule, idx) => (
-                        <div key={rule.id} className="space-y-1 p-2 bg-muted/50 rounded border">
-                          <div className="flex items-center justify-between">
-                            <span className="text-[10px] font-medium text-muted-foreground">Regra {idx + 1}</span>
-                            <Button variant="ghost" size="icon" className="h-5 w-5" onClick={() => removeCondition(rule.id)}>
-                              <Trash2 className="h-2.5 w-2.5" />
-                            </Button>
-                          </div>
-                          
-                          <Input
-                            value={rule.variable}
-                            onChange={(e) => updateCondition(rule.id, 'variable', e.target.value)}
-                            placeholder="Campo (ex: deal_value)"
-                            className="h-7 text-[10px]"
-                          />
-
-                          {/* Deal field badges */}
-                          <div className="flex flex-wrap gap-0.5">
-                            {DEAL_STANDARD_FIELDS.map(f => (
-                              <Badge
-                                key={f.variable}
-                                variant="secondary"
-                                className="cursor-pointer hover:bg-primary hover:text-primary-foreground text-[9px] h-4 px-1"
-                                onClick={() => updateCondition(rule.id, 'variable', f.variable)}
-                              >
-                                {f.label}
-                              </Badge>
-                            ))}
-                            {customFields.map(f => (
-                              <Badge
-                                key={`cf-${f.field_name}`}
-                                variant="outline"
-                                className="cursor-pointer hover:bg-accent text-[9px] h-4 px-1"
-                                onClick={() => updateCondition(rule.id, 'variable', f.field_name)}
-                              >
-                                {f.label || f.field_name}
-                              </Badge>
-                            ))}
-                            {webhookVars.filter(w => !customFields.some(c => c.field_name === w.field_name)).map(f => (
-                              <Badge
-                                key={`wh-${f.field_name}`}
-                                variant="outline"
-                                className="cursor-pointer hover:bg-accent text-[9px] h-4 px-1 border-blue-500/50 text-blue-600 dark:text-blue-400"
-                                onClick={() => updateCondition(rule.id, 'variable', f.field_name)}
-                              >
-                                🔗 {f.label}
-                              </Badge>
-                            ))}
-                          </div>
-
-                          <Select
-                            value={rule.operator}
-                            onValueChange={(v) => updateCondition(rule.id, 'operator', v)}
-                          >
-                            <SelectTrigger className="h-7 text-[10px]">
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              {OPERATORS.map(op => (
-                                <SelectItem key={op.value} value={op.value}>{op.label}</SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
-
-                          {!['is_empty', 'is_not_empty'].includes(rule.operator) && (
-                            <Input
-                              value={rule.value}
-                              onChange={(e) => updateCondition(rule.id, 'value', e.target.value)}
-                              placeholder="Valor"
-                              className="h-7 text-[10px]"
-                            />
-                          )}
-                        </div>
-                      ))}
-                    </div>
-
-                    {/* Condition TRUE path */}
-                    <div className="p-2 bg-emerald-500/10 rounded border border-emerald-500/30 space-y-1">
-                      <Label className="text-[10px] font-medium flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
-                        <ThumbsUp className="h-3 w-3" />
-                        Se VERDADEIRO
-                      </Label>
-                      <Select
-                        value={localConfig.condition_true_flow_id || "none"}
-                        onValueChange={(v) => setLocalConfig(prev => ({ ...prev, condition_true_flow_id: v === "none" ? null : v }))}
-                      >
-                        <SelectTrigger className="h-7 text-[10px]">
-                          <SelectValue placeholder="Executar fluxo..." />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="none">Nenhum fluxo</SelectItem>
-                          {flows.map(flow => (
-                            <SelectItem key={flow.id} value={flow.id}>{flow.name}</SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                      <Select
-                        value={localConfig.condition_true_stage_id || "none"}
-                        onValueChange={(v) => setLocalConfig(prev => ({ ...prev, condition_true_stage_id: v === "none" ? null : v }))}
-                      >
-                        <SelectTrigger className="h-7 text-[10px]">
-                          <SelectValue placeholder="Mover card para..." />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="none">Não mover</SelectItem>
-                          {allStages.filter(s => s.id && s.id !== stage.id).map(s => (
-                            <SelectItem key={s.id} value={s.id!}>{s.name}</SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
-
-                    {/* Condition FALSE path */}
-                    <div className="p-2 bg-destructive/10 rounded border border-destructive/30 space-y-1">
-                      <Label className="text-[10px] font-medium flex items-center gap-1 text-destructive">
-                        <ThumbsDown className="h-3 w-3" />
-                        Se FALSO
-                      </Label>
-                      <Select
-                        value={localConfig.condition_false_flow_id || "none"}
-                        onValueChange={(v) => setLocalConfig(prev => ({ ...prev, condition_false_flow_id: v === "none" ? null : v }))}
-                      >
-                        <SelectTrigger className="h-7 text-[10px]">
-                          <SelectValue placeholder="Executar fluxo..." />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="none">Nenhum fluxo</SelectItem>
-                          {flows.map(flow => (
-                            <SelectItem key={flow.id} value={flow.id}>{flow.name}</SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                      <Select
-                        value={localConfig.condition_false_stage_id || "none"}
-                        onValueChange={(v) => setLocalConfig(prev => ({ ...prev, condition_false_stage_id: v === "none" ? null : v }))}
-                      >
-                        <SelectTrigger className="h-7 text-[10px]">
-                          <SelectValue placeholder="Mover card para..." />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="none">Não mover</SelectItem>
-                          {allStages.filter(s => s.id && s.id !== stage.id).map(s => (
-                            <SelectItem key={s.id} value={s.id!}>{s.name}</SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
-
-                    <p className="text-[9px] text-muted-foreground">
-                      💡 Se a condição for verdadeira, executa o fluxo/move do caminho verde. Senão, usa o vermelho.
-                    </p>
-                  </>
-                )}
-              </div>
+                  <StageConditionRules
+                    stageId={stage.id!}
+                    value={conditionRules}
+                    onChange={(condition_rules) => patch({ condition_rules })}
+                    funnels={funnels || []}
+                    flows={flows}
+                    customFields={customFields}
+                    webhookFields={webhookVars}
+                  />
                 </StageAutomationItem>
               )}
 
@@ -881,6 +672,18 @@ export function StageAutomationEditor({ stage, allStages, funnelId, savers }: St
                 </StageAutomationItem>
               )}
 
+              {notifications.map(n => (
+                <StageNotificationItem
+                  key={n.id}
+                  notification={n}
+                  customFields={customFields}
+                  open={openItem === `notification-${n.id}`}
+                  onToggle={() => toggleItem(`notification-${n.id}`)}
+                  onChange={(values) => patch({ notifications: notifications.map(x => x.id === n.id ? { ...x, ...values } : x) })}
+                  onRemove={() => patch({ notifications: notifications.filter(x => x.id !== n.id) })}
+                />
+              ))}
+
               {movesOnEnter && (hasFlow || hasConditions || hasNoReply) && (
                 <p className="text-[10px] text-destructive">
                   "Mover card" ao entrar tira o card desta coluna na hora, então o fluxo, a condição e o "se não responder" daqui não serão executados.
@@ -917,10 +720,16 @@ export function StageAutomationEditor({ stage, allStages, funnelId, savers }: St
                     </DropdownMenuItem>
                   )}
                   {canMessage && !hasConditions && (
-                    <DropdownMenuItem onSelect={() => { addCondition(); setOpenItem('conditions'); }}>
-                      <GitBranch className="h-4 w-4 mr-2" />Condição do card (se... então...)
+                    <DropdownMenuItem onSelect={() => { patch({ condition_rules: { ...NO_RULES, rules: [newConditionRule()] } }); setOpenItem('conditions'); }}>
+                      <GitBranch className="h-4 w-4 mr-2" />Regras de condição (se... então... senão)
                     </DropdownMenuItem>
                   )}
+                  <DropdownMenuItem onSelect={() => addNotification('whatsapp')}>
+                    <BellRing className="h-4 w-4 mr-2" />Notificar um número no WhatsApp
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => addNotification('email')}>
+                    <Mail className="h-4 w-4 mr-2" />Notificar por e-mail
+                  </DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
 

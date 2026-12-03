@@ -23,6 +23,8 @@ export function ensureCardActionsSchema() {
     schemaPromise = (async () => {
       await query(`ALTER TABLE crm_stage_automations ADD COLUMN IF NOT EXISTS card_actions JSONB DEFAULT '[]'::jsonb`);
       await query(`ALTER TABLE crm_stage_automations ADD COLUMN IF NOT EXISTS welcome_meta_template JSONB`);
+      await query(`ALTER TABLE crm_stage_automations ADD COLUMN IF NOT EXISTS condition_rules JSONB`);
+      await query(`ALTER TABLE crm_stage_automations ADD COLUMN IF NOT EXISTS notifications JSONB DEFAULT '[]'::jsonb`);
       await query(`ALTER TABLE crm_deals ADD COLUMN IF NOT EXISTS copied_from_deal_id UUID REFERENCES crm_deals(id) ON DELETE SET NULL`);
       await query(`ALTER TABLE crm_deals ADD COLUMN IF NOT EXISTS copied_to_stage_id UUID`);
       await query(`CREATE INDEX IF NOT EXISTS idx_crm_deals_copied_from ON crm_deals(copied_from_deal_id) WHERE copied_from_deal_id IS NOT NULL`);
@@ -70,7 +72,7 @@ function addHistory(client, dealId, action, fromValue, toValue, notes) {
  * Executa uma regra dentro de uma transação. Retorna { target, skipped?, newDealId? }.
  * O lock na linha do card evita cópia duplicada quando duas chamadas chegam juntas.
  */
-async function applyRule(rule, dealId, stageId, organizationId) {
+export async function applyRule(rule, dealId, stageId, organizationId) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');

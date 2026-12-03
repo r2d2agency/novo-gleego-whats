@@ -10,6 +10,45 @@ export interface CardActionRule {
   stage_id: string | null;
 }
 
+export interface RuleCondition {
+  id: string;
+  /** Liga à condição anterior (ignorado na primeira) */
+  join: "and" | "or";
+  variable: string;
+  operator: string;
+  value: string;
+}
+
+export interface ConditionOutcome {
+  /** default = segue as outras automações da etapa */
+  action: "default" | "flow" | "move" | "none";
+  flow_id: string | null;
+  funnel_id: string | null;
+  stage_id: string | null;
+}
+
+export interface ConditionRule extends ConditionOutcome {
+  id: string;
+  conditions: RuleCondition[];
+}
+
+export interface ConditionRules {
+  rules: ConditionRule[];
+  else: ConditionOutcome;
+}
+
+export interface StageNotification {
+  id: string;
+  channel: "email" | "whatsapp";
+  trigger: "stage_enter" | "deal_won";
+  to: string;
+  subject: string;
+  message: string;
+  /** null = conexão padrão do vendedor do card */
+  connection_id: string | null;
+  meta_template: WelcomeMetaTemplate | null;
+}
+
 export interface WelcomeMetaTemplate {
   id: string;
   name: string;
@@ -40,6 +79,8 @@ export interface StageAutomation {
   condition_false_stage_id?: string | null;
   outside_hours_flow_id?: string | null;
   card_actions?: CardActionRule[];
+  condition_rules?: ConditionRules;
+  notifications?: StageNotification[];
   welcome_meta_template?: WelcomeMetaTemplate | null;
   created_at: string;
   updated_at: string;

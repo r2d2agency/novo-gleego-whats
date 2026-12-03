@@ -4,6 +4,7 @@ import { authenticate } from '../middleware/auth.js';
 import { onDealStageChanged } from '../crm-automation-scheduler.js';
 import { emitLeadEvent } from '../lib/event-bus.js';
 import { runCardActions } from '../lib/crm-card-actions.js';
+import { runStageNotifications } from '../lib/crm-notifications.js';
 import { logInfo, logError } from '../logger.js';
 import { normalizeBrazilDateTime } from '../lib/timezone.js';
 
@@ -1428,6 +1429,7 @@ router.put('/deals/:id', async (req, res) => {
         moved = await runCardActions(updated.id, updated.stage_id, org.organization_id, 'stage_enter', { cardsOnly: true });
       }
       if (!moved && status === 'won' && current.rows[0].status !== 'won') {
+        runStageNotifications(updated.id, updated.stage_id, org.organization_id, 'deal_won'); // sem await: não trava a tela
         await runCardActions(updated.id, updated.stage_id, org.organization_id, 'deal_won', { cardsOnly: true });
       }
     }
