@@ -101,7 +101,7 @@ function SortableStageItem({ stage, index, allStages, funnelId, showAutomation, 
           </div>
 
           {/* Automation Editor - only for saved stages */}
-          {showAutomation && stage.id && !stage.is_final && (
+          {showAutomation && stage.id && (
             <StageAutomationEditor 
               stage={stage} 
               allStages={allStages}

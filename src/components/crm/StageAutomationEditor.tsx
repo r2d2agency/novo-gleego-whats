@@ -9,8 +9,10 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Badge } from "@/components/ui/badge";
 import { useFlows, Flow } from "@/hooks/use-flows";
-import { useStageAutomation, useStageAutomationMutations, StageAutomation } from "@/hooks/use-crm-automation";
-import { useCRMFunnels, CRMStage } from "@/hooks/use-crm";
+import { useStageAutomation, useStageAutomationMutations, CardActionRule } from "@/hooks/use-crm-automation";
+import { StageCardActions } from "./StageCardActions";
+import { StageAutomationLogs } from "./StageAutomationLogs";
+import { useCRMFunnels, useCRMFunnel, CRMStage } from "@/hooks/use-crm";
 import { api } from "@/lib/api";
 import { 
   Zap, ChevronDown, ChevronUp, Clock, ArrowRight, Loader2, Trash2, Calendar, 
@@ -85,11 +87,13 @@ export function StageAutomationEditor({ stage, allStages, funnelId }: StageAutom
     welcome_message_enabled: false,
     welcome_message_text: '',
     welcome_message_delay_seconds: 0,
+    card_actions: [],
   });
 
   const { data: existingAutomation, isLoading: loadingAutomation } = useStageAutomation(stage.id || null);
   const { saveAutomation, deleteAutomation } = useStageAutomationMutations();
   const { data: funnels } = useCRMFunnels();
+  const { data: fallbackFunnel } = useCRMFunnel(localConfig.fallback_funnel_id);
   
   const [flows, setFlows] = useState<Flow[]>([]);
   const [loadingFlows, setLoadingFlows] = useState(false);
@@ -181,6 +185,7 @@ export function StageAutomationEditor({ stage, allStages, funnelId }: StageAutom
         welcome_message_enabled: !!ea.welcome_message_enabled,
         welcome_message_text: ea.welcome_message_text || '',
         welcome_message_delay_seconds: Number(ea.welcome_message_delay_seconds) || 0,
+        card_actions: existingAutomation.card_actions || [],
       });
     }
   }, [existingAutomation]);
@@ -241,10 +246,14 @@ export function StageAutomationEditor({ stage, allStages, funnelId }: StageAutom
       conditions: [], condition_logic: 'and',
       condition_true_flow_id: null, condition_true_stage_id: null,
       condition_false_flow_id: null, condition_false_stage_id: null,
+      card_actions: [],
     });
   };
 
-  const hasAutomation = existingAutomation || localConfig.flow_id || conditions.length > 0;
+  const cardActions: CardActionRule[] = localConfig.card_actions || [];
+  const hasIncompleteCardAction = cardActions.some(r => !r.funnel_id || !r.stage_id);
+
+  const hasAutomation = existingAutomation || localConfig.flow_id || conditions.length > 0 || cardActions.length > 0;
   const hasConditions = conditions.length > 0;
 
   // Build all stages from all funnels for conditional target selection
@@ -266,10 +275,6 @@ export function StageAutomationEditor({ stage, allStages, funnelId }: StageAutom
     }
     return result;
   };
-
-  if (stage.is_final) {
-    return null;
-  }
 
   return (
     <Collapsible open={isOpen} onOpenChange={setIsOpen}>
@@ -302,6 +307,15 @@ export function StageAutomationEditor({ stage, allStages, funnelId }: StageAutom
             </div>
           ) : (
             <>
+              <StageCardActions
+                stageId={stage.id!}
+                rules={cardActions}
+                funnels={funnels || []}
+                onChange={(card_actions) => setLocalConfig(prev => ({ ...prev, card_actions }))}
+              />
+
+              {/* Etapas finais só têm ações de card: não há próxima etapa nem espera por resposta */}
+              {!stage.is_final && (<>
               {/* Welcome message on stage entry */}
               <div className="space-y-2 p-2 bg-background rounded border border-primary/30">
                 <div className="flex items-center justify-between">
@@ -755,8 +769,28 @@ export function StageAutomationEditor({ stage, allStages, funnelId }: StageAutom
                       </SelectContent>
                     </Select>
                   </div>
+                  {localConfig.fallback_funnel_id && (
+                    <div className="space-y-1">
+                      <Label className="text-xs">Etapa de destino</Label>
+                      <Select
+                        value={localConfig.fallback_stage_id || ""}
+                        onValueChange={(v) => setLocalConfig(prev => ({ ...prev, fallback_stage_id: v }))}
+                      >
+                        <SelectTrigger className="h-8 text-xs">
+                          <SelectValue placeholder="Selecione a etapa" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {(fallbackFunnel?.stages || []).filter(s => s.id).map(s => (
+                            <SelectItem key={s.id} value={s.id!}>{s.name}</SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  )}
                 </div>
               )}
+
+              </>)}
 
               {/* Options */}
               <div className="flex items-center justify-between">
@@ -767,13 +801,15 @@ export function StageAutomationEditor({ stage, allStages, funnelId }: StageAutom
                 />
               </div>
 
-              <div className="flex items-center justify-between">
-                <Label className="text-xs">Executar ao entrar na etapa</Label>
-                <Switch
-                  checked={localConfig.execute_immediately}
-                  onCheckedChange={(v) => setLocalConfig(prev => ({ ...prev, execute_immediately: v }))}
-                />
-              </div>
+              {!stage.is_final && (
+                <div className="flex items-center justify-between">
+                  <Label className="text-xs">Executar ao entrar na etapa</Label>
+                  <Switch
+                    checked={localConfig.execute_immediately}
+                    onCheckedChange={(v) => setLocalConfig(prev => ({ ...prev, execute_immediately: v }))}
+                  />
+                </div>
+              )}
 
               {/* Actions */}
               <div className="flex gap-2 pt-2">
@@ -781,7 +817,7 @@ export function StageAutomationEditor({ stage, allStages, funnelId }: StageAutom
                   size="sm"
                   className="flex-1 h-7 text-xs"
                   onClick={handleSave}
-                  disabled={saveAutomation.isPending}
+                  disabled={saveAutomation.isPending || hasIncompleteCardAction}
                 >
                   {saveAutomation.isPending ? <Loader2 className="h-3 w-3 animate-spin" /> : "Salvar"}
                 </Button>
@@ -797,6 +833,8 @@ export function StageAutomationEditor({ stage, allStages, funnelId }: StageAutom
                   </Button>
                 )}
               </div>
+
+              <StageAutomationLogs stageId={stage.id!} enabled={isOpen} />
             </>
           )}
         </Card>

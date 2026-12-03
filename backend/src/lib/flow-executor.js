@@ -2,6 +2,7 @@
 import { query } from '../db.js';
 import * as whatsappProvider from './whatsapp-provider.js';
 import { sendMetaTemplate } from './meta-template-send.js';
+import { runCardActions } from './crm-card-actions.js';
 
 // In-memory execution logs for debugging (per conversation, limited)
 const EXECUTION_LOGS_MAX_PER_CONVERSATION = 100;
@@ -209,6 +210,8 @@ export async function executeFlow(flowId, conversationId, startNodeId = 'start',
     } catch (cfErr) {
       console.log('Flow executor: Could not load deal context:', cfErr.message);
     }
+    // A busca acima pega o card mais recente do contato; quem informou deal_id manda.
+    if (initialVariables.deal_id) Object.assign(variables, initialVariables);
 
     // Create or update flow session to track state.
     // IMPORTANT: keep this compatible with backend/src/routes/flows.js (manual start)
@@ -921,6 +924,9 @@ async function processActionNode(content, connection, phone, variables, conversa
               [deal.id, deal.stage_id, stageId]
             );
             console.log(`Flow action: Moved CRM deal ${deal.id} from stage ${deal.stage_id} to stage ${stageId} (funnel ${funnelId})`);
+            if (changes.stage_id) {
+              await runCardActions(deal.id, stageId, orgId2, 'stage_enter', { cardsOnly: true });
+            }
           } else {
             console.log(`Flow action: Deal ${deal.id} already in target funnel/stage`);
           }

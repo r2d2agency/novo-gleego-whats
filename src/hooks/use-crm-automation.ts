@@ -2,6 +2,14 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { useToast } from "@/hooks/use-toast";
 
+export interface CardActionRule {
+  id: string;
+  trigger: "stage_enter" | "deal_won";
+  action: "copy" | "move";
+  funnel_id: string | null;
+  stage_id: string | null;
+}
+
 export interface StageAutomation {
   id: string;
   stage_id: string;
@@ -23,6 +31,7 @@ export interface StageAutomation {
   condition_false_flow_id?: string | null;
   condition_false_stage_id?: string | null;
   outside_hours_flow_id?: string | null;
+  card_actions?: CardActionRule[];
   created_at: string;
   updated_at: string;
 }
@@ -65,6 +74,17 @@ export function useStageAutomation(stageId: string | null) {
       return api<StageAutomation | null>(`/api/crm/automation/stages/${stageId}/automation`);
     },
     enabled: !!stageId,
+  });
+}
+
+// Recent executions for a stage (success, skipped and errors)
+export function useStageAutomationLogs(stageId: string | null, enabled: boolean) {
+  return useQuery({
+    queryKey: ["stage-automation-logs", stageId],
+    queryFn: () =>
+      api<(AutomationLog & { deal_title: string })[]>(`/api/crm/automation/stages/${stageId}/automation-logs`),
+    enabled: !!stageId && enabled,
+    staleTime: 0,
   });
 }
 

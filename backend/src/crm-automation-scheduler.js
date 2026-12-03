@@ -2,6 +2,64 @@ import { query } from './db.js';
 import { logInfo, logError } from './logger.js';
 import { emitLeadEvent, processPendingLeadEvents } from './lib/event-bus.js';
 import { sendStageWelcomeMessage } from './lib/crm-welcome-message.js';
+import { runCardActions, logAutomation } from './lib/crm-card-actions.js';
+import { ensureContactConversation, findReplySince } from './lib/crm-conversation.js';
+import { executeFlow } from './lib/flow-executor.js';
+
+let schemaPromise = null;
+
+/**
+ * Prepara crm_deal_automations. Na primeira execução (quando next_attempt_at ainda
+ * não existe) cancela a fila antiga: ela ficou parada por erro e, se fosse
+ * processada agora, enviaria WhatsApp atrasado para vários clientes de uma vez.
+ */
+function ensureAutomationSchema() {
+  if (!schemaPromise) {
+    schemaPromise = query(`
+      DO $$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_attribute
+           WHERE attrelid = 'crm_deal_automations'::regclass
+             AND attname = 'next_attempt_at' AND NOT attisdropped
+        ) THEN
+          -- impedia registrar o mesmo status duas vezes para o mesmo card/etapa
+          ALTER TABLE crm_deal_automations
+            DROP CONSTRAINT IF EXISTS crm_deal_automations_deal_id_stage_id_status_key;
+          ALTER TABLE crm_deal_automations ADD COLUMN next_attempt_at TIMESTAMP WITH TIME ZONE;
+          UPDATE crm_deal_automations SET status = 'cancelled', updated_at = NOW()
+           WHERE status IN ('pending', 'flow_sent', 'waiting');
+        END IF;
+      END $$;
+    `).catch((err) => {
+      schemaPromise = null;
+      throw err;
+    });
+  }
+  return schemaPromise;
+}
+
+// Registra a falha do fluxo uma única vez por motivo: o agendador tenta de novo
+// a cada 2 minutos e encheria o log com a mesma linha.
+async function logFlowFailure(automation, error) {
+  try {
+    const already = await query(
+      `SELECT 1 FROM crm_automation_logs
+        WHERE deal_automation_id = $1 AND action = 'flow_failed' AND details->>'error' = $2
+        LIMIT 1`,
+      [automation.id, error]
+    );
+    if (already.rows[0]) return;
+  } catch (e) {
+    logError('[CRM-Auto] falha ao consultar log', e);
+    return;
+  }
+  await logAutomation(automation.deal_id, 'flow_failed', {
+    stage_id: automation.stage_id,
+    flow_id: automation.flow_id,
+    error,
+  }, automation.id);
+}
 
 // Execute flow for a deal automation
 // Helper: Get next business day/time respecting schedule
@@ -9,6 +67,7 @@ function getNextBusinessDateTime(scheduleDays, startTime, endTime) {
   const now = new Date();
   // Convert to São Paulo timezone
   const spNow = new Date(now.toLocaleString('en-US', { timeZone: 'America/Sao_Paulo' }));
+  const toRealTime = (spDate) => new Date(spDate.getTime() + (now.getTime() - spNow.getTime()));
   const currentDay = spNow.getDay(); // 0=Sun, 1=Mon...
   const currentHour = spNow.getHours();
   const currentMinute = spNow.getMinutes();
@@ -32,7 +91,7 @@ function getNextBusinessDateTime(scheduleDays, startTime, endTime) {
         const scheduled = new Date(spNow);
         const [h, m] = start.split(':').map(Number);
         scheduled.setHours(h, m, 0, 0);
-        return scheduled;
+        return toRealTime(scheduled);
       }
       if (offset > 0) {
         // Future day - schedule for start time
@@ -40,72 +99,61 @@ function getNextBusinessDateTime(scheduleDays, startTime, endTime) {
         scheduled.setDate(scheduled.getDate() + offset);
         const [h, m] = start.split(':').map(Number);
         scheduled.setHours(h, m, 0, 0);
-        return scheduled;
+        return toRealTime(scheduled);
       }
     }
   }
   return null;
 }
 
-async function executeFlowForDeal(automation, organizationId, opts = {}) {
-  const overrideFlowId = opts.overrideFlowId || null;
-  const skipScheduleCheck = !!opts.skipScheduleCheck;
-  const skipStatusUpdate = !!opts.skipStatusUpdate;
+/**
+ * Dispara um fluxo para o card. Retorna:
+ *   { status: 'sent', sessionId }
+ *   { status: 'deferred', until }            fora do horário ou sem conexão
+ *   { status: 'failed' }                     motivo gravado no log da etapa
+ * Não altera o status da automação; isso é responsabilidade de quem chama.
+ */
+async function executeFlowForDeal(automation, organizationId, { skipScheduleCheck = false, fireOutsideHours = false } = {}) {
   try {
-    // Check business hours schedule
     const scheduleConfig = skipScheduleCheck ? { rows: [] } : await query(
       `SELECT schedule_days, schedule_start_time, schedule_end_time, outside_hours_flow_id
        FROM crm_stage_automations WHERE id = $1`,
       [automation.automation_id]
     );
-    
+
     if (scheduleConfig.rows[0]) {
       const cfg = scheduleConfig.rows[0];
       const scheduleDays = typeof cfg.schedule_days === 'string' ? JSON.parse(cfg.schedule_days) : cfg.schedule_days;
       const nextTime = getNextBusinessDateTime(scheduleDays, cfg.schedule_start_time, cfg.schedule_end_time);
-      
+
       if (nextTime) {
-        // Optionally fire the "outside hours" flow once per lead/stage before rescheduling
-        if (cfg.outside_hours_flow_id) {
-          try {
-            const sentCheck = await query(
-              `SELECT outside_hours_sent_at FROM crm_deal_automations WHERE id = $1`,
-              [automation.id]
+        if (fireOutsideHours && cfg.outside_hours_flow_id) {
+          // Marca antes de enviar: no máximo um aviso por card/etapa, mesmo se falhar
+          const claim = await query(
+            `UPDATE crm_deal_automations SET outside_hours_sent_at = NOW()
+              WHERE id = $1 AND outside_hours_sent_at IS NULL RETURNING id`,
+            [automation.id]
+          );
+          if (claim.rows[0]) {
+            const result = await executeFlowForDeal(
+              { ...automation, flow_id: cfg.outside_hours_flow_id },
+              organizationId,
+              { skipScheduleCheck: true }
             );
-            if (!sentCheck.rows[0]?.outside_hours_sent_at) {
-              await executeFlowForDeal(
-                { ...automation, flow_id: cfg.outside_hours_flow_id },
-                organizationId,
-                { skipScheduleCheck: true, skipStatusUpdate: true }
-              );
-              await query(
-                `UPDATE crm_deal_automations SET outside_hours_sent_at = NOW() WHERE id = $1`,
-                [automation.id]
-              );
-              await query(
-                `INSERT INTO crm_automation_logs (deal_automation_id, deal_id, action, details)
-                 VALUES ($1, $2, 'outside_hours_flow_triggered', $3)`,
-                [automation.id, automation.deal_id, JSON.stringify({ flow_id: cfg.outside_hours_flow_id })]
-              );
-              logInfo(`Outside-hours flow fired once for automation ${automation.id}`);
+            if (result.status === 'sent') {
+              await logAutomation(automation.deal_id, 'outside_hours_flow_triggered',
+                { stage_id: automation.stage_id, flow_id: cfg.outside_hours_flow_id }, automation.id);
             }
-          } catch (e) {
-            logError('[outside-hours-flow] failed', e);
           }
         }
-        // Not within business hours, reschedule
-        await query(
-          `UPDATE crm_deal_automations SET wait_until = $1, status = 'waiting', updated_at = NOW() WHERE id = $2`,
-          [nextTime, automation.id]
-        );
         logInfo(`Automation ${automation.id} rescheduled to ${nextTime.toISOString()} (business hours)`);
-        return false;
+        return { status: 'deferred', until: nextTime };
       }
     }
 
     // ============================================================
     // HIERARQUIA DE SELEÇÃO DE CONEXÃO (envio automático Kanban)
-    // 1) Conexão do vendedor responsável (assigned_to via connection_members)
+    // 1) Conexão do vendedor responsável (owner_id via connection_members)
     // 2) Conexão configurada no funil (crm_funnels.connection_id)
     // 3) Fallback: qualquer conexão ativa da organização
     // ------------------------------------------------------------
@@ -113,9 +161,9 @@ async function executeFlowForDeal(automation, organizationId, opts = {}) {
     // o vendedor responsável não tem conexão ativa vinculada.
     // ============================================================
     const dealOwnerResult = await query(
-      `SELECT d.assigned_to, u.name as assigned_name
+      `SELECT d.owner_id AS assigned_to, u.name as assigned_name
          FROM crm_deals d
-         LEFT JOIN users u ON u.id = d.assigned_to
+         LEFT JOIN users u ON u.id = d.owner_id
         WHERE d.id = $1`,
       [automation.deal_id]
     );
@@ -170,16 +218,16 @@ async function executeFlowForDeal(automation, organizationId, opts = {}) {
         );
       }
     } else {
-      logInfo(`[CRM-Auto] Deal ${automation.deal_id} sem vendedor responsável (assigned_to=null) — usando funil/organização.`);
+      logInfo(`[CRM-Auto] Deal ${automation.deal_id} sem vendedor responsável — usando funil/organização.`);
     }
 
     // 2) Conexão do funil
     if (!connectionResult.rows[0]) {
       connectionResult = await query(
         `SELECT c.* FROM connections c
-           JOIN crm_stages s ON s.funnel_id = (SELECT funnel_id FROM crm_stages WHERE id = $2)
-           JOIN crm_funnels f ON f.id = s.funnel_id
-          WHERE c.id = f.connection_id AND c.status = 'connected'
+           JOIN crm_funnels f ON f.connection_id = c.id
+           JOIN crm_stages s ON s.funnel_id = f.id
+          WHERE s.id = $2 AND c.organization_id = $1 AND c.status = 'connected'
           LIMIT 1`,
         [organizationId, automation.stage_id]
       );
@@ -206,7 +254,8 @@ async function executeFlowForDeal(automation, organizationId, opts = {}) {
         `[CRM-Auto] ❌ Nenhuma conexão ativa encontrada para org ${organizationId} ` +
         `(deal ${automation.deal_id}, vendedor=${assignedName || 'sem responsável'})`
       );
-      return false;
+      await logFlowFailure(automation, 'Nenhuma conexão de WhatsApp ativa');
+      return { status: 'deferred', until: new Date(Date.now() + 10 * 60 * 1000), noConnection: true };
     }
 
     const connection = connectionResult.rows[0];
@@ -233,7 +282,7 @@ async function executeFlowForDeal(automation, organizationId, opts = {}) {
             source: connectionSource,
             assigned_to: assignedTo,
             assigned_name: assignedName,
-            warning: connectionSource !== 'assigned_user' && assignedTo
+            warning: ['funnel_default', 'org_fallback'].includes(connectionSource) && assignedTo
               ? 'Vendedor responsável sem conexão vinculada — usado fallback'
               : null,
           }),
@@ -252,7 +301,8 @@ async function executeFlowForDeal(automation, organizationId, opts = {}) {
 
     if (!flowResult.rows[0]) {
       logError(`Flow ${automation.flow_id} not found`);
-      return false;
+      await logFlowFailure(automation, 'Fluxo não encontrado');
+      return { status: 'failed' };
     }
 
     const flow = flowResult.rows[0];
@@ -281,33 +331,12 @@ async function executeFlowForDeal(automation, organizationId, opts = {}) {
 
     const deal = dealResult.rows[0] || {};
 
-    // Create or find conversation for this contact
-    let conversationId = null;
-    if (automation.contact_phone) {
-      const convResult = await query(
-        `SELECT id FROM conversations 
-         WHERE connection_id = $1 AND phone = $2
-         ORDER BY created_at DESC LIMIT 1`,
-        [connection.id, automation.contact_phone]
-      );
-
-      if (convResult.rows[0]) {
-        conversationId = convResult.rows[0].id;
-      } else {
-        // Create new conversation
-        const newConv = await query(
-          `INSERT INTO conversations (connection_id, phone, contact_name, status)
-           VALUES ($1, $2, $3, 'open')
-           RETURNING id`,
-          [connection.id, automation.contact_phone, contact.name || 'Lead CRM']
-        );
-        conversationId = newConv.rows[0].id;
-      }
-    }
+    const conversationId = await ensureContactConversation(connection.id, automation.contact_phone, contact.name);
 
     if (!conversationId) {
       logError(`No conversation could be created for deal ${automation.deal_id}`);
-      return false;
+      await logFlowFailure(automation, 'Card sem telefone de contato principal');
+      return { status: 'failed' };
     }
 
     // Parse deal custom_fields and inject as variables
@@ -322,6 +351,7 @@ async function executeFlowForDeal(automation, organizationId, opts = {}) {
 
     // Create flow session with deal variables + custom fields
     const variables = {
+      ...dealCustomFields,
       nome: contact.name || '',
       telefone: contact.phone || automation.contact_phone || '',
       email: contact.email || '',
@@ -340,34 +370,20 @@ async function executeFlowForDeal(automation, organizationId, opts = {}) {
       deal_id: automation.deal_id,
       automation_id: automation.id,
       custom_fields: dealCustomFields,
-      // Inject custom fields as top-level variables
-      ...dealCustomFields,
     };
 
-    const sessionResult = await query(
-      `INSERT INTO flow_sessions 
-       (flow_id, conversation_id, connection_id, contact_phone, status, variables, current_node_id)
-       VALUES ($1, $2, $3, $4, 'active', $5, 
-         (SELECT node_id FROM flow_nodes WHERE flow_id = $1 AND node_type = 'start' LIMIT 1))
-       ON CONFLICT (conversation_id) WHERE status = 'active'
-       DO UPDATE SET 
-         flow_id = EXCLUDED.flow_id,
-         variables = EXCLUDED.variables,
-         current_node_id = EXCLUDED.current_node_id,
-         updated_at = NOW()
-       RETURNING id`,
-      [automation.flow_id, conversationId, connection.id, automation.contact_phone, JSON.stringify(variables)]
-    );
-
-    // Update automation status (skip when firing the outside-hours flow as a side-effect)
-    if (!skipStatusUpdate) {
-      await query(
-        `UPDATE crm_deal_automations 
-         SET status = 'flow_sent', flow_session_id = $1, flow_sent_at = NOW(), updated_at = NOW()
-         WHERE id = $2`,
-        [sessionResult.rows[0]?.id, automation.id]
-      );
+    const execution = await executeFlow(automation.flow_id, conversationId, 'start', variables);
+    if (!execution?.success) {
+      await logFlowFailure(automation, execution?.error || 'Falha ao executar o fluxo');
+      return { status: 'failed' };
     }
+
+    const sessionResult = await query(
+      `SELECT id FROM flow_sessions
+        WHERE conversation_id = $1 AND flow_id = $2
+        ORDER BY started_at DESC LIMIT 1`,
+      [conversationId, automation.flow_id]
+    );
 
     // Log the action
     await query(
@@ -381,11 +397,76 @@ async function executeFlowForDeal(automation, organizationId, opts = {}) {
     );
 
     logInfo(`Flow ${flow.name} triggered for deal ${automation.deal_id}`);
-    return true;
+    return { status: 'sent', sessionId: sessionResult.rows[0]?.id || null };
   } catch (error) {
     logError('Error executing flow for deal:', error);
-    return false;
+    await logFlowFailure(automation, error.message);
+    return { status: 'failed' };
   }
+}
+
+/**
+ * Processa uma automação pendente. A reserva (pending → processing) garante que duas
+ * execuções do agendador não enviem o mesmo fluxo. Falha é definitiva: o fluxo pode
+ * ter enviado parte das mensagens e repetir duplicaria o envio.
+ */
+async function processPendingAutomation(automation) {
+  const claim = await query(
+    `UPDATE crm_deal_automations
+        SET status = 'processing', flow_sent_at = NOW(), updated_at = NOW()
+      WHERE id = $1 AND status = 'pending' RETURNING id`,
+    [automation.id]
+  );
+  if (!claim.rows[0]) return 'skipped';
+
+  const result = await executeFlowForDeal(automation, automation.organization_id, { fireOutsideHours: true });
+
+  if (result.status === 'sent') {
+    // Os prazos contam a partir do envio, não da entrada na coluna
+    await query(
+      `UPDATE crm_deal_automations da
+          SET status = 'flow_sent', flow_session_id = $2, updated_at = NOW(),
+              wait_until = NOW() + COALESCE((SELECT wait_hours FROM crm_stage_automations WHERE id = da.automation_id), 24) * INTERVAL '1 hour',
+              follow_up_due_at = (SELECT NOW() + follow_up_minutes * INTERVAL '1 minute'
+                                    FROM crm_stage_automations
+                                   WHERE id = da.automation_id AND follow_up_minutes > 0)
+        WHERE da.id = $1 AND da.status = 'processing'`,
+      [automation.id, result.sessionId]
+    );
+    return 'sent';
+  }
+
+  const tooOld = Date.now() - new Date(automation.created_at).getTime() > 24 * 3600 * 1000;
+  if (result.status === 'deferred' && !(result.noConnection && tooOld)) {
+    await query(
+      `UPDATE crm_deal_automations
+          SET status = 'pending', flow_sent_at = NULL, next_attempt_at = $2, updated_at = NOW()
+        WHERE id = $1 AND status = 'processing'`,
+      [automation.id, result.until]
+    );
+    return 'deferred';
+  }
+
+  await query(
+    `UPDATE crm_deal_automations SET status = 'failed', flow_sent_at = NULL, updated_at = NOW()
+      WHERE id = $1 AND status = 'processing'`,
+    [automation.id]
+  );
+  return 'failed';
+}
+
+/** Cancela automações de cards que já saíram da etapa ou foram encerrados. */
+async function cancelStaleAutomations() {
+  await query(
+    `UPDATE crm_deal_automations da
+        SET status = 'cancelled', updated_at = NOW()
+       FROM crm_deals d
+      WHERE d.id = da.deal_id
+        AND da.status IN ('pending', 'flow_sent', 'waiting')
+        AND (d.stage_id IS DISTINCT FROM da.stage_id
+             OR d.status IN ('lost', 'paused')
+             OR (d.status = 'won' AND da.status <> 'pending'))`
+  );
 }
 
 // Move deal to next stage (timeout) — now emits no_reply_timeout event
@@ -428,12 +509,13 @@ async function moveDealToNextStage(automation) {
     const organizationId = dealOrg.rows[0]?.organization_id;
 
     // Mark current automation as moved BEFORE the event so reactors don't double-fire
-    await query(
+    const claim = await query(
       `UPDATE crm_deal_automations
        SET status = 'moved', moved_at = NOW(), updated_at = NOW()
-       WHERE id = $1`,
+       WHERE id = $1 AND status IN ('flow_sent', 'waiting') RETURNING id`,
       [automation.id]
     );
+    if (!claim.rows[0]) return false;
 
     await query(
       `INSERT INTO crm_automation_logs (deal_automation_id, deal_id, action, details)
@@ -492,17 +574,23 @@ async function triggerFollowUp(automation, organizationId) {
     const followUpFlowId = cfg.rows[0]?.follow_up_flow_id || automation.flow_id;
     if (!followUpFlowId) return false;
 
-    // Reuse executeFlowForDeal but with the follow-up flow id
-    const success = await executeFlowForDeal(
-      { ...automation, flow_id: followUpFlowId },
-      organizationId
-    );
-    if (!success) return false;
-
-    await query(
-      `UPDATE crm_deal_automations SET follow_up_sent_at = NOW(), updated_at = NOW() WHERE id = $1`,
+    // Reserva antes de enviar, para não repetir o follow-up em execuções simultâneas
+    const claim = await query(
+      `UPDATE crm_deal_automations SET follow_up_sent_at = NOW(), updated_at = NOW()
+        WHERE id = $1 AND follow_up_sent_at IS NULL AND status IN ('flow_sent', 'waiting') RETURNING id`,
       [automation.id]
     );
+    if (!claim.rows[0]) return false;
+
+    const result = await executeFlowForDeal({ ...automation, flow_id: followUpFlowId }, organizationId);
+    if (result.status === 'deferred') {
+      await query(
+        `UPDATE crm_deal_automations SET follow_up_sent_at = NULL, follow_up_due_at = $2 WHERE id = $1`,
+        [automation.id, result.until]
+      );
+    }
+    if (result.status !== 'sent') return false;
+
     await query(
       `INSERT INTO crm_automation_logs (deal_automation_id, deal_id, action, details)
        VALUES ($1, $2, 'follow_up_sent', $3)`,
@@ -524,68 +612,49 @@ async function triggerFollowUp(automation, organizationId) {
   }
 }
 
-// Check for incoming messages that should stop automation
+// Check for incoming messages that should stop automation.
+// Retorna false se a checagem falhou: nesse caso ninguém deve ser movido por "sem resposta".
 async function checkForResponses() {
   try {
-    // Find active automations with contact phones
     const activeAutomations = await query(
-      `SELECT da.* FROM crm_deal_automations da
-       WHERE da.status IN ('flow_sent', 'waiting') 
-         AND da.contact_phone IS NOT NULL`
+      `SELECT da.*, d.organization_id
+         FROM crm_deal_automations da
+         JOIN crm_deals d ON d.id = da.deal_id
+        WHERE da.status IN ('flow_sent', 'waiting')
+          AND da.contact_phone IS NOT NULL`
     );
 
     for (const automation of activeAutomations.rows) {
-      // Look up org for the event bus
-      const dealOrg = await query(
-        `SELECT organization_id FROM crm_deals WHERE id = $1`,
-        [automation.deal_id]
+      const messageId = await findReplySince(
+        automation.organization_id,
+        automation.contact_phone,
+        automation.flow_sent_at || automation.created_at
       );
-      const organizationId = dealOrg.rows[0]?.organization_id;
+      if (!messageId) continue;
 
-      // Check if there's a recent incoming message from this contact (via conversation)
-      const messageResult = await query(
-        `SELECT cm.id
-         FROM chat_messages cm
-         JOIN conversations c ON c.id = cm.conversation_id
-         WHERE c.phone = $1
-           AND cm.from_me = false
-           AND cm.timestamp > $2
-         LIMIT 1`,
-        [automation.contact_phone, automation.flow_sent_at || automation.created_at]
+      // Direto no banco: o evento é assíncrono e o timeout roda logo em seguida
+      await query(
+        `UPDATE crm_deal_automations
+            SET status = 'responded', responded_at = NOW(), updated_at = NOW()
+          WHERE id = $1`,
+        [automation.id]
       );
-
-      if (messageResult.rows[0]) {
-        // Emit lead_replied — the handler will mark automation as responded.
-        if (organizationId) {
-          await emitLeadEvent({
-            organizationId,
-            dealId: automation.deal_id,
-            contactPhone: automation.contact_phone,
-            eventType: 'lead_replied',
-            payload: { source: 'incoming_message', message_id: messageResult.rows[0].id },
-            source: 'scheduler',
-          });
-        } else {
-          // Fallback: legacy direct cancel
-          await query(
-            `UPDATE crm_deal_automations
-             SET status = 'responded', responded_at = NOW(), updated_at = NOW()
-             WHERE id = $1`,
-            [automation.id]
-          );
-        }
-
-        await query(
-          `INSERT INTO crm_automation_logs (deal_automation_id, deal_id, action, details)
-           VALUES ($1, $2, 'message_received', '{"source": "incoming_message"}')`,
-          [automation.id, automation.deal_id]
-        );
-
-        logInfo(`Automation stopped for deal ${automation.deal_id} - contact responded`);
-      }
+      await logAutomation(automation.deal_id, 'message_received',
+        { stage_id: automation.stage_id, source: 'incoming_message' }, automation.id);
+      await emitLeadEvent({
+        organizationId: automation.organization_id,
+        dealId: automation.deal_id,
+        contactPhone: automation.contact_phone,
+        eventType: 'lead_replied',
+        payload: { source: 'incoming_message', message_id: messageId },
+        source: 'scheduler',
+      });
+      logInfo(`Automation stopped for deal ${automation.deal_id} - contact responded`);
     }
+    return true;
   } catch (error) {
     logError('Error checking for responses:', error);
+    return false;
   }
 }
 
@@ -699,11 +768,15 @@ export async function executeCRMAutomations() {
   };
 
   try {
+    // Sem isto a fila antiga não foi cancelada: nada pode ser enviado
+    await ensureAutomationSchema();
+
     // 0. Drain any pending lead events (safety net for failed inline dispatches)
     stats.events_dispatched = await processPendingLeadEvents(100);
 
     // 1. Check for responses first (to stop automations) — emits lead_replied
-    await checkForResponses();
+    const responsesChecked = await checkForResponses();
+    await cancelStaleAutomations();
 
     // 2. Process pending automations (trigger flows + queue follow-up timer)
     const pendingAutomations = await query(
@@ -712,6 +785,7 @@ export async function executeCRMAutomations() {
        JOIN crm_deals d ON d.id = da.deal_id
        WHERE da.status = 'pending'
          AND da.flow_id IS NOT NULL
+         AND (da.next_attempt_at IS NULL OR da.next_attempt_at <= NOW())
        ORDER BY da.created_at ASC
        LIMIT 50`
     );
@@ -719,29 +793,16 @@ export async function executeCRMAutomations() {
     for (const automation of pendingAutomations.rows) {
       stats.pending_processed++;
 
-      const success = await executeFlowForDeal(automation, automation.organization_id);
-      if (success) {
-        stats.flows_triggered++;
-        // Schedule follow-up if configured on the stage automation
-        const cfg = await query(
-          `SELECT follow_up_minutes FROM crm_stage_automations WHERE id = $1`,
-          [automation.automation_id]
-        );
-        const fum = cfg.rows[0]?.follow_up_minutes;
-        if (fum && fum > 0) {
-          await query(
-            `UPDATE crm_deal_automations
-             SET follow_up_due_at = NOW() + ($1 || ' minutes')::interval,
-                 updated_at = NOW()
-             WHERE id = $2`,
-            [String(fum), automation.id]
-          );
-        }
-      } else {
-        stats.errors++;
-      }
+      const outcome = await processPendingAutomation(automation);
+      if (outcome === 'sent') stats.flows_triggered++;
+      if (outcome === 'failed') stats.errors++;
 
       await new Promise(resolve => setTimeout(resolve, 500));
+    }
+
+    if (!responsesChecked) {
+      stats.errors++;
+      return stats;
     }
 
     // 3. Process due follow-ups
@@ -888,8 +949,16 @@ function evaluateConditions(conditions, conditionLogic, dealData) {
 }
 
 // Trigger automation when a deal enters a new stage
-export async function onDealStageChanged(dealId, newStageId, organizationId) {
+// ctx é usado internamente para encadear etapas (ver lib/crm-card-actions.js)
+export async function onDealStageChanged(dealId, newStageId, organizationId, ctx = {}) {
   try {
+     // A chamada pode chegar atrasada (ex.: regra de entrada do funil já moveu o card)
+     const current = await query(`SELECT stage_id FROM crm_deals WHERE id = $1`, [dealId]);
+     if (current.rows[0]?.stage_id !== newStageId) return;
+
+     // Cópias primeiro: não dependem de mensagem, fluxo ou conexão de WhatsApp.
+     await runCardActions(dealId, newStageId, organizationId, 'stage_enter', { ...ctx, only: 'copy' });
+
      // Welcome message on stage entry (independent of flow_id).
      // Fired BEFORE the conditional routing logic so that even stages
      // without a flow can greet the lead automatically.
@@ -897,6 +966,11 @@ export async function onDealStageChanged(dealId, newStageId, organizationId) {
        await sendStageWelcomeMessage(dealId, newStageId, organizationId);
      } catch (welcomeErr) {
        logError('[CRM-Auto] welcome message error', welcomeErr);
+     }
+
+     // Se a ação moveu o card, as automações do destino assumem daqui em diante.
+     if (await runCardActions(dealId, newStageId, organizationId, 'stage_enter', { ...ctx, only: 'move' })) {
+       return;
      }
 
      // Check if new stage has automation (fetch even if not execute_immediately to handle conditional routing)
@@ -991,7 +1065,10 @@ export async function onDealStageChanged(dealId, newStageId, organizationId) {
           logInfo(`[CRM-Auto] Condição ${conditionResult ? 'VERDADEIRA' : 'FALSA'}: Lead ${dealId} movido para etapa ${moveStageId}`);
           
           // Disparar automação da NOVA etapa recursivamente
-          return onDealStageChanged(dealId, moveStageId, organizationId);
+          return onDealStageChanged(dealId, moveStageId, organizationId, {
+            ...ctx,
+            visited: [...(ctx.visited || []), newStageId],
+          });
         }
       }
     }
@@ -1014,6 +1091,12 @@ export async function onDealStageChanged(dealId, newStageId, organizationId) {
       [dealId]
     );
 
+    if (!executeImmediately) return; // "Executar ao entrar na etapa" desligado
+
+    // Sem fluxo, só há o que acompanhar se existir destino para "sem resposta"
+    const hasTimeoutTarget = effectiveNextStageId || config.next_stage_on_timeout || config.fallback_stage_id;
+    if (!effectiveFlowId && !hasTimeoutTarget) return;
+
     // Create new automation with resolved flow/stage
     // wait_hours is stored as decimal hours (e.g. 0.5 = 30min)
     const waitHours = Number(config.wait_hours) || 24;
@@ -1022,11 +1105,13 @@ export async function onDealStageChanged(dealId, newStageId, organizationId) {
     await query(
       `INSERT INTO crm_deal_automations 
        (deal_id, stage_id, automation_id, status, flow_id, wait_until, contact_phone, next_stage_id)
-       VALUES ($1, $2, $3, 'pending', $4, $5, $6, $7)`,
-      [dealId, newStageId, config.id, effectiveFlowId, waitUntil, contactPhone, effectiveNextStageId]
+       VALUES ($1, $2, $3, $8, $4, $5, $6, $7)`,
+      [dealId, newStageId, config.id, effectiveFlowId, waitUntil, contactPhone, effectiveNextStageId,
+       effectiveFlowId ? 'pending' : 'waiting']
     );
 
   } catch (error) {
     logError('Error triggering stage automation:', error);
+    await logAutomation(dealId, 'automation_failed', { stage_id: newStageId, error: error.message });
   }
 }

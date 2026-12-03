@@ -97,8 +97,8 @@ export async function emitLeadEvent({
   try {
     const result = await query(
       `INSERT INTO lead_events
-        (organization_id, deal_id, contact_phone, event_type, payload, source)
-       VALUES ($1, $2, $3, $4, $5, $6)
+        (organization_id, deal_id, contact_phone, event_type, payload, source, processed, processed_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7::boolean, CASE WHEN $7::boolean THEN NOW() END)
        RETURNING *`,
       [
         organizationId,
@@ -107,6 +107,8 @@ export async function emitLeadEvent({
         eventType,
         JSON.stringify(payload || {}),
         source,
+        // dispatch:false = quem emitiu já reagiu; sem isto o agendador executaria de novo
+        !dispatch,
       ]
     );
 
@@ -322,9 +324,14 @@ async function handleNoReplyTimeout(event) {
   );
   const fromStageId = before.rows[0]?.stage_id || null;
   if (fromStageId === targetStageId) return;
+  if (event.payload?.from_stage_id && event.payload.from_stage_id !== fromStageId) return;
 
   await query(
-    `UPDATE crm_deals SET stage_id = $1, last_activity_at = NOW(), updated_at = NOW() WHERE id = $2`,
+    `UPDATE crm_deals
+        SET stage_id = $1,
+            funnel_id = COALESCE((SELECT funnel_id FROM crm_stages WHERE id = $1), funnel_id),
+            last_activity_at = NOW(), updated_at = NOW()
+      WHERE id = $2`,
     [targetStageId, event.deal_id]
   );
   await query(

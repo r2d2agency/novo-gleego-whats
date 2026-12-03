@@ -2,6 +2,7 @@ import express from 'express';
 import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
 import { logInfo, logError } from '../logger.js';
+import { ensureCardActionsSchema, CARD_TRIGGERS, CARD_ACTIONS } from '../lib/crm-card-actions.js';
 
 const router = express.Router();
 router.use(authenticate);
@@ -89,13 +90,41 @@ router.put('/stages/:stageId/automation', async (req, res) => {
       welcome_message_enabled,
       welcome_message_text,
       welcome_message_delay_seconds,
+      // Copy / move card rules
+      card_actions,
     } = req.body;
+
+    if (card_actions !== undefined) {
+      if (!Array.isArray(card_actions)) {
+        return res.status(400).json({ error: 'Ações de card inválidas' });
+      }
+      for (const rule of card_actions) {
+        if (!CARD_TRIGGERS.includes(rule?.trigger) || !CARD_ACTIONS.includes(rule?.action)) {
+          return res.status(400).json({ error: 'Ação de card com gatilho ou tipo inválido' });
+        }
+        if (!rule.funnel_id || !rule.stage_id) {
+          return res.status(400).json({ error: 'Escolha o funil e a etapa de destino em todas as ações de card' });
+        }
+        if (rule.stage_id === req.params.stageId) {
+          return res.status(400).json({ error: 'O destino da ação de card não pode ser a própria etapa' });
+        }
+        const target = await query(
+          `SELECT 1 FROM crm_stages s JOIN crm_funnels f ON f.id = s.funnel_id
+            WHERE s.id = $1 AND s.funnel_id = $2 AND f.organization_id = $3`,
+          [rule.stage_id, rule.funnel_id, org.organization_id]
+        );
+        if (!target.rows[0]) {
+          return res.status(400).json({ error: 'Etapa de destino não encontrada no funil escolhido' });
+        }
+      }
+    }
+    await ensureCardActionsSchema();
 
     // Upsert automation
     const result = await query(
       `INSERT INTO crm_stage_automations 
-       (stage_id, flow_id, wait_hours, next_stage_id, fallback_funnel_id, fallback_stage_id, is_active, execute_immediately, schedule_days, schedule_start_time, schedule_end_time, conditions, condition_logic, condition_true_flow_id, condition_true_stage_id, condition_false_flow_id, condition_false_stage_id, follow_up_minutes, follow_up_flow_id, timeout_hours, next_stage_on_timeout, outside_hours_flow_id, welcome_message_enabled, welcome_message_text, welcome_message_delay_seconds)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)
+       (stage_id, flow_id, wait_hours, next_stage_id, fallback_funnel_id, fallback_stage_id, is_active, execute_immediately, schedule_days, schedule_start_time, schedule_end_time, conditions, condition_logic, condition_true_flow_id, condition_true_stage_id, condition_false_flow_id, condition_false_stage_id, follow_up_minutes, follow_up_flow_id, timeout_hours, next_stage_on_timeout, outside_hours_flow_id, welcome_message_enabled, welcome_message_text, welcome_message_delay_seconds, card_actions)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, COALESCE($26::jsonb, '[]'::jsonb))
        ON CONFLICT (stage_id) 
        DO UPDATE SET
          flow_id = EXCLUDED.flow_id,
@@ -122,6 +151,7 @@ router.put('/stages/:stageId/automation', async (req, res) => {
          welcome_message_enabled = EXCLUDED.welcome_message_enabled,
          welcome_message_text = EXCLUDED.welcome_message_text,
          welcome_message_delay_seconds = EXCLUDED.welcome_message_delay_seconds,
+         card_actions = COALESCE($26::jsonb, crm_stage_automations.card_actions),
          updated_at = NOW()
        RETURNING *`,
       [
@@ -150,6 +180,7 @@ router.put('/stages/:stageId/automation', async (req, res) => {
         welcome_message_enabled === true,
         welcome_message_text || null,
         Number.isFinite(Number(welcome_message_delay_seconds)) ? Number(welcome_message_delay_seconds) : 0,
+        card_actions === undefined ? null : JSON.stringify(card_actions),
       ]
     );
 
@@ -176,6 +207,30 @@ router.delete('/stages/:stageId/automation', async (req, res) => {
     res.json({ success: true });
   } catch (error) {
     logError('Error deleting stage automation:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Recent executions (success, skipped and errors) for a stage
+router.get('/stages/:stageId/automation-logs', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+
+    const result = await query(
+      `SELECT l.id, l.deal_id, l.action, l.details, l.created_at, d.title AS deal_title
+         FROM crm_automation_logs l
+         JOIN crm_deals d ON d.id = l.deal_id
+         LEFT JOIN crm_deal_automations da ON da.id = l.deal_automation_id
+        WHERE d.organization_id = $1
+          AND COALESCE(l.details->>'stage_id', da.stage_id::text) = $2
+        ORDER BY l.created_at DESC
+        LIMIT 20`,
+      [org.organization_id, req.params.stageId]
+    );
+    res.json(result.rows);
+  } catch (error) {
+    logError('Error fetching stage automation logs:', error);
     res.status(500).json({ error: error.message });
   }
 });

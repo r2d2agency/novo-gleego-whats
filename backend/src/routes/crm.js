@@ -3,6 +3,7 @@ import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
 import { onDealStageChanged } from '../crm-automation-scheduler.js';
 import { emitLeadEvent } from '../lib/event-bus.js';
+import { runCardActions } from '../lib/crm-card-actions.js';
 import { logInfo, logError } from '../logger.js';
 import { normalizeBrazilDateTime } from '../lib/timezone.js';
 
@@ -1419,6 +1420,18 @@ router.put('/deals/:id', async (req, res) => {
       );
     }
 
+    // Ações de card da etapa (copiar/mover). Mensagens e fluxos não são disparados por aqui.
+    const updated = result.rows[0];
+    if (updated?.stage_id) {
+      let moved = false;
+      if (updated.stage_id !== current.rows[0].stage_id) {
+        moved = await runCardActions(updated.id, updated.stage_id, org.organization_id, 'stage_enter', { cardsOnly: true });
+      }
+      if (!moved && status === 'won' && current.rows[0].status !== 'won') {
+        await runCardActions(updated.id, updated.stage_id, org.organization_id, 'deal_won', { cardsOnly: true });
+      }
+    }
+
     res.json(result.rows[0]);
   } catch (error) {
     console.error('Error updating deal:', error);
@@ -1600,11 +1613,20 @@ router.post('/deals/bulk', async (req, res) => {
       affected = result.rowCount;
     } else if (action === 'move_funnel') {
       if (!target_funnel_id || !target_stage_id) return res.status(400).json({ error: 'target_funnel_id and target_stage_id required' });
+      const entering = await query(
+        `SELECT id FROM crm_deals
+          WHERE id = ANY($1) AND organization_id = $2 AND stage_id IS DISTINCT FROM $3::uuid`,
+        [deal_ids, org.organization_id, target_stage_id]
+      );
       const result = await query(
         `UPDATE crm_deals SET funnel_id = $1, stage_id = $2, updated_at = NOW() WHERE id = ANY($3) AND organization_id = $4`,
         [target_funnel_id, target_stage_id, deal_ids, org.organization_id]
       );
       affected = result.rowCount;
+      // Só ações de card: mover em massa não deve disparar mensagens em massa.
+      for (const { id } of entering.rows) {
+        await runCardActions(id, target_stage_id, org.organization_id, 'stage_enter', { cardsOnly: true });
+      }
     } else if (action === 'reassign') {
       const updates = [];
       const params = [deal_ids, org.organization_id];

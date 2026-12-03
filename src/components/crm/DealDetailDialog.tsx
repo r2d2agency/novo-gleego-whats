@@ -2661,7 +2661,8 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
                           {item.action === 'appointment_scheduled' && `agendou compromisso: "${item.to_value}"`}
                           {item.action === 'whatsapp_scheduled' && `agendou WhatsApp: "${item.to_value}"`}
                           {item.action === 'note' && "adicionou uma nota"}
-                          {!['created', 'stage_changed', 'value_changed', 'status_changed', 'owner_changed', 'description_changed', 'title_changed', 'company_changed', 'task_created', 'task_completed', 'task_deleted', 'contact_added', 'contact_removed', 'appointment_scheduled', 'whatsapp_scheduled', 'note'].includes(item.action) && item.action}
+                          {item.action === 'automation_copied' && `copiou o card para "${item.to_value}" (automação)`}
+                          {!['automation_copied', 'created', 'stage_changed', 'value_changed', 'status_changed', 'owner_changed', 'description_changed', 'title_changed', 'company_changed', 'task_created', 'task_completed', 'task_deleted', 'contact_added', 'contact_removed', 'appointment_scheduled', 'whatsapp_scheduled', 'note'].includes(item.action) && item.action}
                         </p>
                         {item.notes && (
                           <div className="bg-muted/50 p-2 rounded mt-2 text-sm whitespace-pre-wrap border-l-2 border-primary/30">

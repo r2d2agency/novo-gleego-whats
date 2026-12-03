@@ -11,6 +11,11 @@
 import { query } from '../db.js';
 import { logInfo, logError } from '../logger.js';
 import * as whatsappProvider from './whatsapp-provider.js';
+import { logAutomation } from './crm-card-actions.js';
+import { ensureContactConversation } from './crm-conversation.js';
+
+// Envios em andamento (card:etapa): o atraso configurável abre espaço para envio duplicado
+const inFlight = new Set();
 
 /**
  * Replace {variable} / {{variable}} tokens in a template string.
@@ -38,9 +43,9 @@ function renderTemplate(template, vars) {
  *     conexão padrão UAZAPI ativa, a mensagem NÃO é enviada.
  */
 async function resolveConnection(deal, organizationId) {
-  const assignedTo = deal.assigned_to || deal.owner_id || null;
+  const assignedTo = deal.owner_id || null;
   if (!assignedTo) {
-    logError('[welcome-msg] deal sem vendedor responsável (assigned_to/owner_id) — não enviado');
+    logError('[welcome-msg] deal sem vendedor responsável (owner_id) — não enviado');
     return { connection: null, source: null, reason: 'no_assigned_user' };
   }
 
@@ -77,27 +82,7 @@ async function resolveConnection(deal, organizationId) {
  */
 async function persistChatMessage({ connectionId, phone, contactName, content, externalMessageId }) {
   try {
-    const remoteJid = String(phone).includes('@')
-      ? String(phone)
-      : `${String(phone).replace(/\D/g, '')}@s.whatsapp.net`;
-
-    let convId;
-    const existing = await query(
-      `SELECT id FROM conversations WHERE connection_id = $1 AND remote_jid = $2`,
-      [connectionId, remoteJid]
-    );
-    if (existing.rows[0]) {
-      convId = existing.rows[0].id;
-    } else {
-      const created = await query(
-        `INSERT INTO conversations
-           (connection_id, remote_jid, contact_name, contact_phone, last_message_at, updated_at, attendance_status)
-         VALUES ($1, $2, $3, $4, NOW(), NOW(), 'attending')
-         RETURNING id`,
-        [connectionId, remoteJid, contactName || '', String(phone).replace(/\D/g, '')]
-      );
-      convId = created.rows[0].id;
-    }
+    const convId = await ensureContactConversation(connectionId, phone, contactName);
 
     await query(
       `INSERT INTO chat_messages
@@ -124,6 +109,9 @@ async function persistChatMessage({ connectionId, phone, contactName, content, e
  * — uses crm_automation_logs.action = 'welcome_message_sent' as the marker.
  */
 export async function sendStageWelcomeMessage(dealId, stageId, organizationId) {
+  const key = `${dealId}:${stageId}`;
+  if (inFlight.has(key)) return false;
+  inFlight.add(key);
   try {
     // 1) Load config
     const cfgRes = await query(
@@ -158,7 +146,7 @@ export async function sendStageWelcomeMessage(dealId, stageId, organizationId) {
          LEFT JOIN crm_companies co ON co.id = d.company_id
          LEFT JOIN crm_stages s    ON s.id  = d.stage_id
          LEFT JOIN crm_funnels f   ON f.id  = d.funnel_id
-         LEFT JOIN users u         ON u.id  = COALESCE(d.assigned_to, d.owner_id)
+         LEFT JOIN users u         ON u.id  = d.owner_id
         WHERE d.id = $1`,
       [dealId]
     );
@@ -178,6 +166,7 @@ export async function sendStageWelcomeMessage(dealId, stageId, organizationId) {
     const phone = contact.phone;
     if (!phone) {
       logInfo(`[welcome-msg] deal ${dealId} sem telefone — nada a enviar.`);
+      await logAutomation(dealId, 'welcome_message_skipped', { stage_id: stageId, reason: 'Card sem telefone de contato principal' });
       return false;
     }
 
@@ -193,7 +182,7 @@ export async function sendStageWelcomeMessage(dealId, stageId, organizationId) {
           JSON.stringify({
             stage_id: stageId,
             reason: reason || 'no_connection',
-            assigned_to: deal.assigned_to || deal.owner_id || null,
+            assigned_to: deal.owner_id || null,
             seller_name: deal.seller_name || null,
             requirement: 'Conexão padrão UAZAPI do vendedor responsável',
           }),
@@ -270,7 +259,7 @@ export async function sendStageWelcomeMessage(dealId, stageId, organizationId) {
           connection_id: connection.id,
           connection_name: connection.name || connection.instance_name || null,
           connection_source: source,
-          assigned_to: deal.assigned_to || deal.owner_id || null,
+          assigned_to: deal.owner_id || null,
           seller_name: deal.seller_name || null,
           phone,
           preview: rendered.slice(0, 280),
@@ -287,6 +276,9 @@ export async function sendStageWelcomeMessage(dealId, stageId, organizationId) {
     return success;
   } catch (err) {
     logError('[welcome-msg] erro inesperado', err);
+    await logAutomation(dealId, 'welcome_message_failed', { stage_id: stageId, error: err.message });
     return false;
+  } finally {
+    inFlight.delete(key);
   }
 }
