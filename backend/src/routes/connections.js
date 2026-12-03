@@ -2,6 +2,7 @@ import { Router, response } from 'express';
 import crypto from 'crypto';
 import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
+import { getUserConnections } from '../lib/user-connections.js';
 import * as wapiProvider from '../lib/wapi-provider.js';
 import * as uazapiProvider from '../lib/uazapi-provider.js';
 
@@ -56,7 +57,7 @@ async function hasColumn(tableName, columnName) {
   return Boolean(result.rows[0]?.exists_column);
 }
 
-// List connections (owner sees all; others only assigned via connection_members)
+// List connections the user can access (scope=organization: all from the org)
 router.get('/', async (req, res) => {
   try {
     const org = await getUserOrganization(req.userId);
@@ -83,33 +84,11 @@ router.get('/', async (req, res) => {
         [org.organization_id]
       );
     } else {
-      // For standard users and owners/admins without organization scope:
-      // 1. Check if user has specific connections assigned via connection_members (active selection)
-      const specificResult = await query(
-        `SELECT DISTINCT cm.connection_id FROM connection_members cm WHERE cm.user_id = $1`,
-        [req.userId]
-      );
-      let connIds = specificResult.rows.map(r => r.connection_id);
+      // Mesma regra de acesso usada pelas conversas do chat
+      const connIds = await getUserConnections(req.userId);
 
-      // 2. If no specific selection, check if user is in any access group
-      if (connIds.length === 0) {
-        const accessGroupsResult = await query(
-          `SELECT access_group_id FROM access_group_members WHERE user_id = $1`,
-          [req.userId]
-        );
-        
-        if (accessGroupsResult.rows.length > 0) {
-          const groupIds = accessGroupsResult.rows.map(r => r.access_group_id);
-          const groupConnsResult = await query(
-            `SELECT DISTINCT connection_id FROM access_group_connections WHERE access_group_id = ANY($1)`,
-            [groupIds]
-          );
-          connIds = groupConnsResult.rows.map(r => r.connection_id);
-        }
-      }
-
-      // 3. Fallback for owners/admins: if still no connections found, return all org connections
-      if (connIds.length === 0 && org && ['owner', 'admin'].includes(org.role)) {
+      // Superadmin sem vínculo com organização cai aqui
+      if (connIds.length === 0 && org?.is_superadmin) {
         result = await query(
           `${connQuery} WHERE c.organization_id = $1 ORDER BY c.created_at DESC`,
           [org.organization_id]

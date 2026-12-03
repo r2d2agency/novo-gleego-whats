@@ -2,6 +2,7 @@ import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { query } from '../db.js';
+import { getUserConnections } from '../lib/user-connections.js';
 
 const router = Router();
 
@@ -302,11 +303,7 @@ router.post('/login', async (req, res) => {
     // Check if user has any connections assigned
     let hasConnections = false;
     try {
-      const connResult = await query(
-        `SELECT 1 FROM connection_members WHERE user_id = $1 LIMIT 1`,
-        [user.id]
-      );
-      if (connResult.rows.length > 0) {
+      if ((await getUserConnections(user.id)).length > 0) {
         hasConnections = true;
       } else {
         const directConn = await query(
@@ -450,11 +447,7 @@ router.get('/me', async (req, res) => {
     // Check if user has any connections assigned
     let hasConnections = false;
     try {
-      const connResult = await query(
-        `SELECT 1 FROM connection_members WHERE user_id = $1 LIMIT 1`,
-        [decoded.userId]
-      );
-      if (connResult.rows.length > 0) {
+      if ((await getUserConnections(decoded.userId)).length > 0) {
         hasConnections = true;
       } else {
         // Also check if user owns connections directly or has org-level access

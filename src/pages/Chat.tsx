@@ -179,13 +179,17 @@ const Chat = () => {
 
   const [attendanceCounts, setAttendanceCounts] = useState<{ waiting: number; attending: number; finished: number }>({ waiting: 0, attending: 0, finished: 0 });
   const [filters, setFilters] = useState(() => {
-    const savedConnection = localStorage.getItem('chat_selected_connection') || 'all';
+    let savedConnections: string[] = [];
+    try {
+      const saved = JSON.parse(localStorage.getItem('chat_selected_connections') || '[]');
+      if (Array.isArray(saved)) savedConnections = saved;
+    } catch { /* filtro salvo inválido: começa em todas */ }
     return {
       search: '',
       tag: 'all',
       assigned: 'all',
       archived: false,
-      connection: savedConnection,
+      connection: savedConnections.length > 0 ? 'multiple' : 'all',
       is_group: false,
       attendance_status: 'attending' as 'waiting' | 'attending' | 'finished',
       department: 'all',
@@ -193,7 +197,7 @@ const Chat = () => {
       hasReply: false,
       startDate: undefined as string | undefined,
       endDate: undefined as string | undefined,
-      selectedConnections: [] as string[],
+      selectedConnections: savedConnections,
     };
   });
 
@@ -207,6 +211,7 @@ const Chat = () => {
   const stickyConversationRef = useRef<Conversation | null>(null);
   // Prevent race conditions during conversation loading
   const isLoadingConversationsRef = useRef(false);
+  const pendingReloadRef = useRef(false);
   // Track the currently selected conversation ID to prevent stale updates
   const selectedIdRef = useRef<string | null>(null);
   // Track previous waiting count to detect new arrivals
@@ -350,6 +355,14 @@ const Chat = () => {
        const data = await getConnections();
        console.log('[Chat] Connections loaded:', data);
         setConnections(data);
+        // O filtro salvo pode ser de outro usuário deste navegador ou de uma conexão removida
+        if (data.length > 0) {
+          setFilters(prev => {
+            const valid = prev.selectedConnections.filter(id => data.some(c => c.id === id));
+            if (valid.length === prev.selectedConnections.length) return prev;
+            return { ...prev, selectedConnections: valid, connection: valid.length > 0 ? 'multiple' : 'all' };
+          });
+        }
         setActiveConnections(data.filter(c => ['connected', 'open', 'online'].includes(String(c.status || '').toLowerCase())));
      } catch (error) {
        console.error('[Chat] Error loading connections:', error);
@@ -370,7 +383,11 @@ const Chat = () => {
 
   const loadConversations = useCallback(async (isLoadMore = false) => {
     // Prevent overlapping loads unless it's a load more
-    if (!isLoadMore && isLoadingConversationsRef.current) return;
+    if (!isLoadMore && isLoadingConversationsRef.current) {
+      // O filtro pode ter mudado durante a carga: recarrega assim que ela terminar
+      pendingReloadRef.current = true;
+      return;
+    }
     if (isLoadMore && loadingMoreConversations) return;
 
     if (isLoadMore) {
@@ -452,6 +469,10 @@ const Chat = () => {
         setLoadingMoreConversations(false);
       } else {
         isLoadingConversationsRef.current = false;
+        if (pendingReloadRef.current) {
+          pendingReloadRef.current = false;
+          setTimeout(() => loadConversationsRef.current(), 0);
+        }
       }
     }
   }, [getConversations, filters, activeTab, loadAttendanceCounts, conversations.length, loadingMoreConversations]);
@@ -463,15 +484,15 @@ const Chat = () => {
 
   // Persist selected connection filter
   useEffect(() => {
-    localStorage.setItem('chat_selected_connection', filters.connection);
-  }, [filters.connection]);
+    localStorage.setItem('chat_selected_connections', JSON.stringify(filters.selectedConnections));
+  }, [filters.selectedConnections]);
 
   // Reload immediately when filters or activeTab change
   // Note: loadConversations deps are now stable so this only triggers on actual filter changes
   useEffect(() => {
     loadConversations();
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filters.search, filters.tag, filters.assigned, filters.connection, filters.archived, filters.attendance_status, filters.department, filters.favorite, filters.hasReply, filters.startDate, filters.endDate, activeTab]);
+  }, [filters.search, filters.tag, filters.assigned, filters.connection, filters.selectedConnections, filters.archived, filters.attendance_status, filters.department, filters.favorite, filters.hasReply, filters.startDate, filters.endDate, activeTab]);
 
   // Clear the list instantly when switching between chats/groups so the UI
   // doesn't keep showing the previous tab's conversations while loading
@@ -909,7 +930,7 @@ const Chat = () => {
       return;
     }
     try {
-      const conversation = await api<Conversation & { existed?: boolean }>('/api/chat/conversations', {
+      const conversation = await api<Conversation & { existed?: boolean; attended_by_other?: string | null }>('/api/chat/conversations', {
         method: 'POST',
         body: {
           contact_phone: cleanPhone,
@@ -917,7 +938,11 @@ const Chat = () => {
           connection_id: connectionId,
         },
       });
-      toast.success(conversation.existed ? 'Abrindo conversa existente' : 'Conversa iniciada');
+      if (conversation.attended_by_other) {
+        toast.info(`Esta conversa está em atendimento com ${conversation.attended_by_other}`);
+      } else {
+        toast.success(conversation.existed ? 'Abrindo conversa existente' : 'Conversa iniciada');
+      }
       await handleNewConversationCreated(conversation);
     } catch (error: any) {
       toast.error(error.message || 'Erro ao iniciar conversa');

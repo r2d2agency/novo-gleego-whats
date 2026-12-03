@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
+import { getUserConnections, getUserOrganization } from '../lib/user-connections.js';
 import * as whatsappProvider from '../lib/whatsapp-provider.js';
 import { buildTemplateComponents, resolveParamValue } from '../lib/meta-template-send.js';
 import { startAgentSession, stopAgentSession, getActiveAgentSession, pauseSessionForHumanReply, setHumanTakeover, triggerAgentFirstMessage } from '../lib/ai-agent-processor.js';
@@ -11,105 +12,64 @@ import crypto from 'crypto';
 
 const router = Router();
 
-// Get user's organization with role
-// Same priority order as crm.js's getUserOrg (owner > admin > other, oldest
-// membership as tiebreaker) -- must match across files. This is the org
-// resolution behind the whole Chat module (conversations, messages,
-// contacts, tags); a multi-org user resolving a different org here than in
-// flows.js/crm.js/etc surfaces as conversations that "exist" on screen but
-// come back "not found" from other routes.
-async function getUserOrganization(userId) {
-  const result = await query(
-    `SELECT om.organization_id, om.role
-     FROM organization_members om
-     WHERE om.user_id = $1
-     ORDER BY (CASE WHEN om.role = 'owner' THEN 0 WHEN om.role = 'admin' THEN 1 ELSE 2 END), om.created_at ASC
-     LIMIT 1`,
-    [userId]
-  );
-  return result.rows[0] || null;
-}
-
 // Check if user role is view-only (manager = supervisor)
 function isViewOnlyRole(role) {
   return role === 'manager';
 }
 
-// Get user's connections based on their access rights.
-// Admin/owner/manager can access all org connections; others only assigned ones via members or groups.
-// Get user's connections based on their access rights.
-// Admin/owner/manager can access all org connections; others only assigned ones via members or groups.
-async function getUserConnections(userId) {
-  const userOrg = await getUserOrganization(userId);
-  
-  // Check if user has specific connections assigned via connection_members (active selection/filter)
-  const specificResult = await query(
-    `SELECT DISTINCT cm.connection_id as id
-     FROM connection_members cm
-     WHERE cm.user_id = $1`,
-    [userId]
-  );
-  
-  const directConnIds = specificResult.rows.map(r => r.id);
-
-  // If the user has specific connections selected, only return those.
-  // This honors the user's specific connection selection in the chat.
-  if (directConnIds.length > 0) {
-    // For owners/admins, they can select any connection from their organization.
-    // If not, they can only see connections they have access to via access groups.
-    if (userOrg && ['owner', 'admin'].includes(userOrg.role)) {
-      return directConnIds;
-    }
-    
-    // For non-admin users, we must ensure they actually have access to these connections
-    const accessGroupsResult = await query(
-      `SELECT access_group_id FROM access_group_members WHERE user_id = $1`,
-      [userId]
-    );
-    
-    if (accessGroupsResult.rows.length > 0) {
-      const groupIds = accessGroupsResult.rows.map(r => r.access_group_id);
-      const groupConnsResult = await query(
-        `SELECT DISTINCT connection_id FROM access_group_connections WHERE access_group_id = ANY($1) AND connection_id = ANY($2)`,
-        [groupIds, directConnIds]
-      );
-      return groupConnsResult.rows.map(r => r.connection_id);
-    }
-    
-    return directConnIds;
-  }
-
-  // Fallback: If no specific connections are assigned/selected
-  
-  // Check access groups (for standard users AND owners/admins without specific selection)
-  const accessGroupsResult = await query(
-    `SELECT access_group_id FROM access_group_members WHERE user_id = $1`,
-    [userId]
-  );
-  
-  if (accessGroupsResult.rows.length > 0) {
-    const groupIds = accessGroupsResult.rows.map(r => r.access_group_id);
-    const groupConnsResult = await query(
-      `SELECT DISTINCT connection_id FROM access_group_connections WHERE access_group_id = ANY($1)`,
-      [groupIds]
-    );
-    return groupConnsResult.rows.map(r => r.connection_id);
-  }
-
-  // Fallback for owners/admins: if no selection AND no access groups, they get all org connections.
-  // This is a safety measure to avoid an empty chat if no access is configured yet.
-  if (userOrg && ['owner', 'admin'].includes(userOrg.role)) {
-    const orgResult = await query(
-      `SELECT id FROM connections WHERE organization_id = $1`,
-      [userOrg.organization_id]
-    );
-
-    return orgResult.rows.map(r => r.id);
-  }
-
-  return [];
+// Atendente que escreve numa conversa individual sem dono passa a ser o dono;
+// sem isso ela não apareceria na lista dele. Admin e grupos ficam como estão.
+function claimsOnSend(userOrg, conversation) {
+  const isGroup = conversation.is_group === true || String(conversation.remote_jid || '').includes('@g.us');
+  return !isGroup && !['owner', 'admin'].includes(userOrg?.role);
 }
 
+// Quais conversas o usuário enxerga dentro das conexões dele. Usado na lista e
+// nos contadores das abas, para os números baterem com o que aparece.
+// O parâmetro de número `index` recebe o id do usuário; retorno vazio = sem restrição.
+async function getConversationVisibility(userId, userOrg, index) {
+  if (['owner', 'admin'].includes(userOrg?.role)) return '';
+
+  if (userOrg) {
+    const org = await query(`SELECT modules_enabled FROM organizations WHERE id = $1`, [userOrg.organization_id]);
+    if (org.rows[0]?.modules_enabled?.shared_conversations === true) return '';
+  }
+
+  const groups = await query(`SELECT 1 FROM access_group_members WHERE user_id = $1 LIMIT 1`, [userId]);
+  if (groups.rows.length > 0) {
+    return ` AND (
+      conv.assigned_to = $${index}
+      OR conv.assigned_to IS NULL
+      OR conv.assigned_to IN (
+        SELECT user_id FROM access_group_members
+        WHERE access_group_id IN (
+          SELECT access_group_id FROM access_group_members WHERE user_id = $${index}
+        )
+      )
+    )`;
+  }
+
+  // Padrão: as próprias e as que aguardam sem atendente
+  return ` AND (conv.assigned_to = $${index} OR (conv.assigned_to IS NULL AND conv.attendance_status = 'waiting'))`;
+}
+
+/** Grava o nome na conversa e na agenda; sem a agenda, o webhook troca pelo nome do perfil do WhatsApp. */
+async function saveConversationContactName(conversation, name, userId) {
+  const digits = (v) => String(v || '').replace(/\D/g, '');
+  const cleanName = String(name || '').trim().slice(0, 255);
+  const phone = digits(conversation.contact_phone) || digits(String(conversation.remote_jid || '').split('@')[0]);
+  // Nome que é só o próprio telefone não é nome
+  if (!cleanName || !phone || /^[\d\s()+-]+$/.test(cleanName)) return;
+
+  await query(`UPDATE conversations SET contact_name = $1, updated_at = NOW() WHERE id = $2`, [cleanName, conversation.id]);
+  await query(
+    `INSERT INTO chat_contacts (connection_id, phone, name, jid, created_by, created_at, updated_at, is_deleted)
+     VALUES ($1, $2, $3, $4, $5, NOW(), NOW(), false)
+     ON CONFLICT (connection_id, phone)
+     DO UPDATE SET name = EXCLUDED.name, updated_at = NOW(), is_deleted = false`,
+    [conversation.connection_id, conversation.contact_phone || phone, cleanName, conversation.remote_jid, userId]
+  );
+}
 
 async function hasColumn(tableName, columnName) {
   const result = await query(
@@ -193,14 +153,6 @@ router.get('/conversations/attendance-counts', authenticate, async (req, res) =>
 
     // Get user's role and department membership for visibility
     const userOrg = await getUserOrganization(req.userId);
-    const isAdminOrSupervisor = userOrg && ['owner', 'admin'].includes(userOrg.role);
-    
-    const userDeptsResult = await query(
-      `SELECT department_id, role FROM department_members WHERE user_id = $1`,
-      [req.userId]
-    );
-    const userDepartmentIds = userDeptsResult.rows.map(r => r.department_id);
-    const isSupervisorInAnyDept = userDeptsResult.rows.some(r => r.role === 'supervisor');
 
     let groupFilter = '';
     if (is_group === 'true') {
@@ -209,45 +161,8 @@ router.get('/conversations/attendance-counts', authenticate, async (req, res) =>
       groupFilter = ` AND COALESCE(conv.is_group, false) = false AND conv.remote_jid NOT LIKE '%@g.us'`;
     }
 
-    // Check if org has shared_conversations enabled
-    let sharedConversations = false;
-    if (userOrg) {
-      try {
-        const orgResult = await query(
-          `SELECT modules_enabled FROM organizations WHERE id = $1`,
-          [userOrg.organization_id]
-        );
-        if (orgResult.rows[0]?.modules_enabled?.shared_conversations === true) {
-          sharedConversations = true;
-        }
-      } catch {}
-    }
-
-    // Build visibility filter based on user role
-    let visibilityFilter = '';
-    const params = [connectionIds];
-    let paramIndex = 2;
-
-    // Se sharedConversations estiver ativo, usuários podem ver todas as conversas das conexões atribuídas.
-    if (!sharedConversations && !isAdminOrSupervisor && !isSupervisorInAnyDept) {
-      if (userDepartmentIds.length > 0) {
-        visibilityFilter = ` AND (
-          conv.assigned_to = $${paramIndex}
-          OR conv.department_id = ANY($${paramIndex + 1}::uuid[])
-          OR (conv.department_id IS NULL AND conv.attendance_status = 'waiting')
-        )`;
-        params.push(req.userId);
-        params.push(userDepartmentIds);
-        paramIndex += 2;
-      } else {
-        visibilityFilter = ` AND (
-          conv.assigned_to = $${paramIndex}
-          OR (conv.department_id IS NULL AND conv.attendance_status = 'waiting')
-        )`;
-        params.push(req.userId);
-        paramIndex++;
-      }
-    }
+    const visibilityFilter = await getConversationVisibility(req.userId, userOrg, 2);
+    const params = visibilityFilter ? [connectionIds, req.userId] : [connectionIds];
 
     try {
       const result = await query(`
@@ -625,7 +540,8 @@ router.get('/conversations', authenticate, async (req, res) => {
 
     const { 
       attendance_status, 
-      assigned_to, 
+      assigned: assigned_alias,
+      assigned_to = assigned_alias, // a tela envia "assigned"
       department_id, 
       search, 
       limit = 50, 
@@ -641,64 +557,27 @@ router.get('/conversations', authenticate, async (req, res) => {
     const show_archived = String(show_archived_raw) === 'true';
 
     const userOrg = await getUserOrganization(req.userId);
-    const isAdminOrSupervisor = userOrg && ['owner', 'admin'].includes(userOrg.role);
-
-    // Check shared conversations (groups or org-level)
-    let sharedConversations = false;
-    let accessGroupIds = [];
-    if (userOrg) {
-      try {
-        const orgResult = await query(
-          `SELECT modules_enabled FROM organizations WHERE id = $1`,
-          [userOrg.organization_id]
-        );
-        if (orgResult.rows[0]?.modules_enabled?.shared_conversations === true) {
-          sharedConversations = true;
-        }
-        
-        // Find access groups for this user
-        const agResult = await query(
-          `SELECT access_group_id FROM access_group_members WHERE user_id = $1`,
-          [req.userId]
-        );
-        accessGroupIds = agResult.rows.map(r => r.access_group_id);
-      } catch {}
-    }
 
     let filter = `conv.connection_id = ANY($1)`;
     const params = [connectionIds];
     let paramIndex = 2;
 
-    // Filter by connection if provided
-    if (filterConnectionId && connectionIds.includes(filterConnectionId)) {
-      filter += ` AND conv.connection_id = $${paramIndex}`;
-      params.push(filterConnectionId);
+    // Filter by one or more connections (always within the allowed ones)
+    const rawConnections = req.query.connection_ids ?? filterConnectionId;
+    const requested = rawConnections && typeof rawConnections === 'object'
+      ? Object.values(rawConnections)
+      : [rawConnections].filter((v) => v && v !== 'all');
+    if (requested.length > 0) {
+      filter += ` AND conv.connection_id = ANY($${paramIndex})`;
+      params.push(connectionIds.filter((id) => requested.includes(id)));
       paramIndex++;
     }
 
-    // Visibility logic
-    if (!isAdminOrSupervisor && !sharedConversations) {
-      // Se sharedConversations NÃO estiver ativo, aplicamos restrições.
-      // Caso contrário (está ativo), o usuário vê tudo das conexões permitidas.
-      if (accessGroupIds.length > 0) {
-        filter += ` AND (
-          conv.assigned_to = $${paramIndex}
-          OR conv.assigned_to IS NULL
-          OR conv.assigned_to IN (
-            SELECT user_id FROM access_group_members 
-            WHERE access_group_id IN (
-              SELECT access_group_id FROM access_group_members WHERE user_id = $${paramIndex}
-            )
-          )
-        )`;
-        params.push(req.userId);
-        paramIndex++;
-      } else {
-        // Standard logic: only own or unassigned waiting
-        filter += ` AND (conv.assigned_to = $${paramIndex} OR (conv.assigned_to IS NULL AND conv.attendance_status = 'waiting'))`;
-        params.push(req.userId);
-        paramIndex++;
-      }
+    const visibilityFilter = await getConversationVisibility(req.userId, userOrg, paramIndex);
+    if (visibilityFilter) {
+      filter += visibilityFilter;
+      params.push(req.userId);
+      paramIndex++;
     }
 
     // Apply standard filters
@@ -2280,9 +2159,12 @@ router.post('/conversations/:id/messages', authenticate, async (req, res) => {
            attendance_status = CASE WHEN attendance_status = 'waiting' THEN 'attending' ELSE attendance_status END,
            accepted_by = CASE WHEN attendance_status = 'waiting' THEN $2::uuid ELSE accepted_by END,
            accepted_at = CASE WHEN attendance_status = 'waiting' THEN NOW() ELSE accepted_at END,
-           assigned_to = CASE WHEN attendance_status = 'waiting' THEN $2::uuid ELSE assigned_to END
+           assigned_to = CASE
+             WHEN attendance_status = 'waiting' THEN $2::uuid
+             WHEN $3::boolean THEN COALESCE(assigned_to, $2::uuid)
+             ELSE assigned_to END
        WHERE id = $1`,
-      [id, req.userId]
+      [id, req.userId, claimsOnSend(userOrg, conversation)]
     );
 
     const sendSavedMessageToWhatsapp = async () => {
@@ -2512,9 +2394,12 @@ router.post('/conversations/:id/send-template', authenticate, async (req, res) =
            attendance_status = CASE WHEN attendance_status = 'waiting' THEN 'attending' ELSE attendance_status END,
            accepted_by = CASE WHEN attendance_status = 'waiting' THEN $2::uuid ELSE accepted_by END,
            accepted_at = CASE WHEN attendance_status = 'waiting' THEN NOW() ELSE accepted_at END,
-           assigned_to = CASE WHEN attendance_status = 'waiting' THEN $2::uuid ELSE assigned_to END
+           assigned_to = CASE
+             WHEN attendance_status = 'waiting' THEN $2::uuid
+             WHEN $3::boolean THEN COALESCE(assigned_to, $2::uuid)
+             ELSE assigned_to END
        WHERE id = $1`,
-      [id, req.userId]
+      [id, req.userId, claimsOnSend(userOrg, conversation)]
     );
 
     res.status(201).json(messageResult.rows[0]);
@@ -4720,13 +4605,32 @@ router.post('/conversations', authenticate, async (req, res) => {
     );
 
     if (existingConv.rows.length > 0) {
-      // Update contact name if provided and different
+      // Quem inicia a conversa assume o atendimento, menos se outro atendente
+      // já está com ela (ou se o usuário só pode visualizar).
+      // Conversa sem nome recebe o informado mesmo que seja de outro atendente
       if (contact_name) {
         await query(
           `UPDATE conversations SET contact_name = $1, updated_at = NOW() 
            WHERE id = $2 AND (contact_name IS NULL OR contact_name = contact_phone OR contact_name = '')`,
           [contact_name, existingConv.rows[0].id]
         );
+      }
+      const userOrg = await getUserOrganization(req.userId);
+      if (!isViewOnlyRole(userOrg?.role)) {
+        const claimed = await query(
+          `UPDATE conversations
+           SET assigned_to = $1,
+               accepted_by = CASE WHEN attendance_status = 'attending' THEN accepted_by ELSE $1 END,
+               accepted_at = CASE WHEN attendance_status = 'attending' THEN accepted_at ELSE NOW() END,
+               attendance_status = 'attending',
+               is_archived = false,
+               updated_at = NOW()
+           WHERE id = $2
+             AND (assigned_to IS NULL OR assigned_to = $1 OR attendance_status = 'finished')
+           RETURNING *`,
+          [req.userId, existingConv.rows[0].id]
+        );
+        if (claimed.rows[0]) await saveConversationContactName(claimed.rows[0], contact_name, req.userId);
       }
       
       // Return existing conversation
@@ -4748,7 +4652,12 @@ router.post('/conversations', authenticate, async (req, res) => {
         WHERE conv.id = $1`,
         [existingConv.rows[0].id]
       );
-      return res.json({ ...fullConv.rows[0], existed: true });
+      const conv = fullConv.rows[0];
+      return res.json({
+        ...conv,
+        existed: true,
+        attended_by_other: conv.assigned_to && conv.assigned_to !== req.userId ? conv.assigned_name : null,
+      });
     }
 
     // Create new conversation - when user creates manually, they are attending it
@@ -4761,6 +4670,7 @@ router.post('/conversations', authenticate, async (req, res) => {
     );
 
     const conversation = result.rows[0];
+    await saveConversationContactName(conversation, contact_name, req.userId);
 
     // Return full conversation with connection info
     const fullConv = await query(

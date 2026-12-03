@@ -152,7 +152,7 @@ export function NewConversationDialog({
         return;
       }
 
-      const conversation = await api<Conversation & { existed?: boolean }>('/api/chat/conversations', {
+      const conversation = await api<Conversation & { existed?: boolean; attended_by_other?: string | null }>('/api/chat/conversations', {
         method: 'POST',
         body: {
           contact_phone: contact.phone,
@@ -162,7 +162,7 @@ export function NewConversationDialog({
       });
 
       if (conversation.existed) {
-        toast({ title: "Conversa existente encontrada", description: "Abrindo conversa com este contato" });
+        toast({ title: "Conversa existente encontrada", description: conversation.attended_by_other ? `Em atendimento com ${conversation.attended_by_other}` : "Conversa atribuída a você" });
       } else {
         toast({ title: "Conversa iniciada com sucesso" });
       }
@@ -208,7 +208,7 @@ export function NewConversationDialog({
 
     setCreating(true);
     try {
-      const conversation = await api<Conversation & { existed?: boolean }>('/api/chat/conversations', {
+      const conversation = await api<Conversation & { existed?: boolean; attended_by_other?: string | null }>('/api/chat/conversations', {
         method: 'POST',
         body: {
           contact_phone: cleanPhone,
@@ -218,7 +218,7 @@ export function NewConversationDialog({
       });
 
       if (conversation.existed) {
-        toast({ title: "Conversa existente encontrada", description: "Abrindo conversa com este contato" });
+        toast({ title: "Conversa existente encontrada", description: conversation.attended_by_other ? `Em atendimento com ${conversation.attended_by_other}` : "Conversa atribuída a você" });
       } else {
         toast({ title: "Conversa criada com sucesso" });
       }

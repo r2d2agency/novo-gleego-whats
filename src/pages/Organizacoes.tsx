@@ -1149,7 +1149,7 @@ export default function Organizacoes() {
                                         Conexões permitidas
                                       </Label>
                                       <p className="text-xs text-muted-foreground mb-2">
-                                        Selecione as conexões que este usuário pode acessar. Se nenhuma for selecionada, ele verá todas.
+                                        Selecione as conexões que este usuário pode acessar. Se nenhuma for selecionada, ele verá todas (ou as do grupo de acesso dele, se a organização usa grupos).
                                       </p>
                                       <div className="space-y-2 border rounded-md p-3 max-h-40 overflow-y-auto">
                                         {connections.map((conn) => (
@@ -1924,6 +1924,9 @@ export default function Organizacoes() {
                   <Link2 className="h-4 w-4" />
                   Conexões permitidas
                 </Label>
+                <p className="text-xs text-muted-foreground">
+                  Se nenhuma for selecionada, ele verá todas (ou as do grupo de acesso dele, se a organização usa grupos).
+                </p>
                 {connections.length === 0 ? (
                   <p className="text-muted-foreground text-sm py-2">
                     Nenhuma conexão disponível
