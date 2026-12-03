@@ -1,4 +1,4 @@
-import { useState, useCallback } from "react";
+import { Fragment, useState, useCallback } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -38,6 +38,10 @@ import {
   X,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { useAuth } from "@/contexts/AuthContext";
+import { useCRMSegments } from "@/hooks/use-crm-config";
+import { segmentKey } from "@/lib/segment-match";
+import { CompanyImportSegments, SegmentRow, buildSegmentRows, isSegmentRowPending } from "./CompanyImportSegments";
 import * as XLSX from "xlsx";
 
 interface ImportedCompany {
@@ -51,6 +55,8 @@ interface ImportedCompany {
   address?: string;
   website?: string;
   notes?: string;
+  /** Texto da coluna de segmento na planilha */
+  segment?: string;
   selected: boolean;
   rawData: Record<string, string>;
 }
@@ -65,12 +71,19 @@ interface ColumnMapping {
   address?: string;
   website?: string;
   notes?: string;
+  segment?: string;
+}
+
+interface CompanyToImport extends Partial<Omit<ImportedCompany, "segment">> {
+  segment_id?: string;
+  /** Segmento a cadastrar na importação */
+  segment_name?: string;
 }
 
 interface CompanyImportDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onImport: (companies: Partial<ImportedCompany>[]) => Promise<void>;
+  onImport: (companies: CompanyToImport[], updateExisting: boolean) => Promise<void>;
 }
 
 // Field aliases for dynamic column detection
@@ -84,6 +97,7 @@ const FIELD_ALIASES: Record<keyof ColumnMapping, string[]> = {
   address: ["endereço", "endereco", "address", "rua", "logradouro"],
   website: ["website", "site", "url", "web", "página", "pagina"],
   notes: ["observação", "observacao", "notas", "notes", "obs", "descrição", "descricao"],
+  segment: ["segmento", "segmentacao", "segment", "ramo", "setor", "nicho", "area de atuacao"],
 };
 
 function normalizeText(text: string): string {
@@ -99,6 +113,12 @@ function detectColumnMapping(headers: string[]): ColumnMapping {
 
   for (const header of headers) {
     const normalized = normalizeText(header);
+
+    // Antes dos outros: "Segmento da empresa" não pode ser lido como nome da empresa
+    if (normalized === "categoria" || FIELD_ALIASES.segment.some((alias) => normalized.startsWith(alias))) {
+      if (!mapping.segment || normalized === "segmento") mapping.segment = header;
+      continue;
+    }
 
     for (const [field, aliases] of Object.entries(FIELD_ALIASES)) {
       // Exact match
@@ -147,7 +167,12 @@ export function CompanyImportDialog({
   onImport,
 }: CompanyImportDialogProps) {
   const UNMAPPED_VALUE = "__unmapped__";
-  const [step, setStep] = useState<"upload" | "mapping" | "preview">("upload");
+  const [step, setStep] = useState<"upload" | "mapping" | "segments" | "preview">("upload");
+  const [segmentRows, setSegmentRows] = useState<SegmentRow[]>([]);
+  const [updateExisting, setUpdateExisting] = useState(true);
+  const { user } = useAuth();
+  const canCreateSegments = user?.is_superadmin || ["owner", "admin", "manager"].includes(user?.role || "");
+  const { data: segments = [], isLoading: loadingSegments } = useCRMSegments();
   const [isDragging, setIsDragging] = useState(false);
   const [columns, setColumns] = useState<string[]>([]);
   const [mapping, setMapping] = useState<ColumnMapping>({ name: "" });
@@ -160,6 +185,8 @@ export function CompanyImportDialog({
     setColumns([]);
     setMapping({ name: "" });
     setCompanies([]);
+    setSegmentRows([]);
+    setUpdateExisting(true);
     setIsImporting(false);
     setEditingCompany(null);
   };
@@ -212,6 +239,7 @@ export function CompanyImportDialog({
           });
 
         setCompanies(parsedCompanies);
+        setSegmentRows([]);
         setStep("mapping");
       } catch (error) {
         console.error("Error parsing Excel:", error);
@@ -242,6 +270,8 @@ export function CompanyImportDialog({
     }
   };
 
+  const segmentByKey = new Map(segmentRows.map((r) => [r.key, r]));
+
   const applyMapping = () => {
     if (!mapping.name) {
       alert("Selecione a coluna obrigatória (Nome da Empresa)");
@@ -259,10 +289,26 @@ export function CompanyImportDialog({
       address: mapping.address ? company.rawData[mapping.address]?.trim() : undefined,
       website: mapping.website ? company.rawData[mapping.website]?.trim() : undefined,
       notes: mapping.notes ? company.rawData[mapping.notes]?.trim() : undefined,
+      segment: mapping.segment ? company.rawData[mapping.segment]?.trim() : undefined,
     }));
 
-    setCompanies(mappedCompanies.filter((c) => c.name && c.name !== "Sem nome"));
-    setStep("preview");
+    const validCompanies = mappedCompanies.filter((c) => c.name && c.name !== "Sem nome");
+    // Voltar ao mapeamento não pode apagar as escolhas já feitas
+    const rows = buildSegmentRows(validCompanies.map((c) => c.segment || ""), segments)
+      .map((row) => {
+        const previous = segmentByKey.get(row.key);
+        return previous ? { ...row, choice: previous.choice, segmentId: previous.segmentId, newName: previous.newName } : row;
+      });
+    setCompanies(validCompanies);
+    setSegmentRows(rows);
+    setStep(rows.length > 0 ? "segments" : "preview");
+  };
+
+  /** Nome do segmento com que a empresa será gravada */
+  const getSegmentLabel = (company: ImportedCompany) => {
+    const row = segmentByKey.get(segmentKey(company.segment || ""));
+    if (row?.choice === "create") return `${row.newName.trim()} (novo)`;
+    return row?.choice === "link" ? segments.find((s) => s.id === row.segmentId)?.name || "-" : "-";
   };
 
   const toggleCompanySelection = (companyId: string) => {
@@ -288,17 +334,22 @@ export function CompanyImportDialog({
   const handleImport = async () => {
     const companiesToImport = companies
       .filter((c) => c.selected && c.name)
-      .map((c) => ({
-        name: c.name,
-        cnpj: c.cnpj,
-        email: c.email,
-        phone: c.phone,
-        city: c.city,
-        state: c.state,
-        address: c.address,
-        website: c.website,
-        notes: c.notes,
-      }));
+      .map((c) => {
+        const row = segmentByKey.get(segmentKey(c.segment || ""));
+        return {
+          name: c.name,
+          cnpj: c.cnpj,
+          email: c.email,
+          phone: c.phone,
+          city: c.city,
+          state: c.state,
+          address: c.address,
+          website: c.website,
+          notes: c.notes,
+          segment_id: row?.choice === "link" ? row.segmentId || undefined : undefined,
+          segment_name: row?.choice === "create" ? row.newName.trim() : undefined,
+        };
+      });
 
     if (companiesToImport.length === 0) {
       alert("Nenhuma empresa válida para importar");
@@ -307,11 +358,11 @@ export function CompanyImportDialog({
 
     setIsImporting(true);
     try {
-      await onImport(companiesToImport);
+      await onImport(companiesToImport, updateExisting);
       handleClose();
     } catch (error) {
       console.error("Import error:", error);
-      alert("Erro ao importar empresas");
+      alert(error instanceof Error && error.message ? error.message : "Erro ao importar empresas");
     } finally {
       setIsImporting(false);
     }
@@ -328,6 +379,7 @@ export function CompanyImportDialog({
     { key: "address", label: "Endereço" },
     { key: "website", label: "Website" },
     { key: "notes", label: "Observações" },
+    { key: "segment", label: "Segmento" },
   ];
 
   return (
@@ -341,26 +393,27 @@ export function CompanyImportDialog({
           <DialogDescription>
             {step === "upload" && "Arraste um arquivo Excel ou clique para selecionar"}
             {step === "mapping" && "Mapeie as colunas da planilha para os campos"}
+            {step === "segments" && "Ligue os segmentos da planilha aos do sistema"}
             {step === "preview" && "Revise as empresas antes de importar"}
           </DialogDescription>
         </DialogHeader>
 
         {/* Step Indicator */}
         <div className="flex items-center gap-2 py-2 flex-shrink-0">
-          <div className={cn("flex items-center gap-1", step === "upload" ? "text-primary" : "text-muted-foreground")}>
-            <div className={cn("w-6 h-6 rounded-full flex items-center justify-center text-xs font-medium", step === "upload" ? "bg-primary text-primary-foreground" : "bg-muted")}>1</div>
-            <span className="text-sm">Upload</span>
-          </div>
-          <div className="flex-1 h-px bg-border" />
-          <div className={cn("flex items-center gap-1", step === "mapping" ? "text-primary" : "text-muted-foreground")}>
-            <div className={cn("w-6 h-6 rounded-full flex items-center justify-center text-xs font-medium", step === "mapping" ? "bg-primary text-primary-foreground" : "bg-muted")}>2</div>
-            <span className="text-sm">Mapeamento</span>
-          </div>
-          <div className="flex-1 h-px bg-border" />
-          <div className={cn("flex items-center gap-1", step === "preview" ? "text-primary" : "text-muted-foreground")}>
-            <div className={cn("w-6 h-6 rounded-full flex items-center justify-center text-xs font-medium", step === "preview" ? "bg-primary text-primary-foreground" : "bg-muted")}>3</div>
-            <span className="text-sm">Preview</span>
-          </div>
+          {[
+            ["upload", "Upload"],
+            ["mapping", "Mapeamento"],
+            ...(segmentRows.length > 0 ? [["segments", "Segmentos"]] : []),
+            ["preview", "Preview"],
+          ].map(([key, label], i) => (
+            <Fragment key={key}>
+              {i > 0 && <div className="flex-1 h-px bg-border" />}
+              <div className={cn("flex items-center gap-1", step === key ? "text-primary" : "text-muted-foreground")}>
+                <div className={cn("w-6 h-6 rounded-full flex items-center justify-center text-xs font-medium", step === key ? "bg-primary text-primary-foreground" : "bg-muted")}>{i + 1}</div>
+                <span className={cn("text-sm", step !== key && "hidden sm:inline")}>{label}</span>
+              </div>
+            </Fragment>
+          ))}
         </div>
 
         <div className="flex flex-col flex-1 min-h-0 overflow-hidden">
@@ -458,7 +511,18 @@ export function CompanyImportDialog({
 
               <div className="flex justify-between pt-4">
                 <Button variant="outline" onClick={() => setStep("upload")}>Voltar</Button>
-                <Button onClick={applyMapping}>Continuar</Button>
+                <Button onClick={applyMapping} disabled={!!mapping.segment && loadingSegments}>Continuar</Button>
+              </div>
+            </div>
+          )}
+
+          {/* Segments Step */}
+          {step === "segments" && (
+            <div className="flex min-h-0 flex-1 flex-col gap-4">
+              <CompanyImportSegments rows={segmentRows} segments={segments} canCreate={!!canCreateSegments} onChange={setSegmentRows} />
+              <div className="flex flex-shrink-0 justify-between pt-2">
+                <Button variant="outline" onClick={() => setStep("mapping")}>Voltar</Button>
+                <Button onClick={() => setStep("preview")} disabled={segmentRows.some(isSegmentRowPending)}>Continuar</Button>
               </div>
             </div>
           )}
@@ -474,6 +538,10 @@ export function CompanyImportDialog({
                 <Badge variant="outline">
                   {companies.length} total
                 </Badge>
+                <label className="flex cursor-pointer items-center gap-2 text-sm">
+                  <Checkbox checked={updateExisting} onCheckedChange={(v) => setUpdateExisting(v === true)} />
+                  Não duplicar: completar os campos vazios das empresas já cadastradas
+                </label>
               </div>
 
               {/* Table */}
@@ -492,6 +560,7 @@ export function CompanyImportDialog({
                       <TableHead>Telefone</TableHead>
                       <TableHead>E-mail</TableHead>
                       <TableHead>Cidade/UF</TableHead>
+                      {segmentRows.length > 0 && <TableHead>Segmento</TableHead>}
                       <TableHead className="w-[80px]">Ações</TableHead>
                     </TableRow>
                   </TableHeader>
@@ -528,6 +597,7 @@ export function CompanyImportDialog({
                           {company.city || company.state
                             ? `${company.city || ""}${company.city && company.state ? "/" : ""}${company.state || ""}`
                             : "-"}</TableCell>
+                        {segmentRows.length > 0 && <TableCell>{getSegmentLabel(company)}</TableCell>}
                         <TableCell>
                           <div className="flex items-center gap-1">
                             <Button
@@ -556,7 +626,7 @@ export function CompanyImportDialog({
 
               {/* Actions */}
               <div className="flex justify-between pt-2 flex-shrink-0">
-                <Button variant="outline" onClick={() => setStep("mapping")}>
+                <Button variant="outline" onClick={() => setStep(segmentRows.length > 0 ? "segments" : "mapping")}>
                   Voltar
                 </Button>
                 <Button onClick={handleImport} disabled={isImporting || selectedCount === 0}>

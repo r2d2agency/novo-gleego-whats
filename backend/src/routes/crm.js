@@ -3,6 +3,7 @@ import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
 import { onDealStageChanged } from '../crm-automation-scheduler.js';
 import { emitLeadEvent } from '../lib/event-bus.js';
+import { importCompanies } from '../lib/crm-company-import.js';
 import { runCardActions } from '../lib/crm-card-actions.js';
 import { runStageNotifications } from '../lib/crm-notifications.js';
 import { logInfo, logError } from '../logger.js';
@@ -830,25 +831,17 @@ router.post('/companies/import', async (req, res) => {
       return res.status(400).json({ error: 'Invalid companies data' });
     }
 
-    let imported = 0;
-    for (const company of companies) {
-      try {
-        await query(
-          `INSERT INTO crm_companies (organization_id, name, cnpj, email, phone, created_by)
-           VALUES ($1, $2, $3, $4, $5, $6)
-           ON CONFLICT DO NOTHING`,
-          [org.organization_id, company.name, company.cnpj, company.email, company.phone, req.userId]
-        );
-        imported++;
-      } catch (e) {
-        console.error('Error importing company:', e);
-      }
-    }
-
-    res.json({ success: true, imported });
+    const result = await importCompanies({
+      companies,
+      updateExisting: req.body.update_existing === true,
+      canCreateSegments: canManage(org.role),
+      organizationId: org.organization_id,
+      userId: req.userId,
+    });
+    res.json({ success: true, ...result });
   } catch (error) {
     console.error('Error importing companies:', error);
-    res.status(500).json({ error: error.message });
+    res.status(error.status || 500).json({ error: error.message });
   }
 });
 

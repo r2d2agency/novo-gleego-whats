@@ -405,12 +405,23 @@ export function useCRMCompanyMutations() {
   });
 
   const importCompanies = useMutation({
-    mutationFn: async (companies: Partial<CRMCompany>[]) => {
-      return api<{ success: boolean; imported: number }>("/api/crm/companies/import", { method: "POST", body: { companies } });
+    mutationFn: async (data: { companies: Partial<CRMCompany>[]; update_existing: boolean }) => {
+      return api<{ success: boolean; imported: number; updated?: number; failed?: number; segments_created?: number }>(
+        "/api/crm/companies/import", { method: "POST", body: data }
+      );
     },
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ["crm-companies"] });
-      toast({ title: `${data.imported} empresas importadas` });
+      queryClient.invalidateQueries({ queryKey: ["crm-segments"] });
+      toast({
+        title: `${data.imported} empresas importadas`,
+        description: [
+          data.updated && `${data.updated} já existiam e foram completadas`,
+          data.segments_created && `${data.segments_created} segmentos cadastrados`,
+          data.failed && `${data.failed} não puderam ser importadas`,
+        ].filter(Boolean).join(" · ") || undefined,
+        variant: data.failed ? "destructive" : undefined,
+      });
     },
   });
 

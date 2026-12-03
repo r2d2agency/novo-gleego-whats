@@ -362,8 +362,8 @@ export default function CRMEmpresas() {
       <CompanyImportDialog
         open={importDialogOpen}
         onOpenChange={setImportDialogOpen}
-        onImport={async (companies) => {
-          await importCompanies.mutateAsync(companies);
+        onImport={async (companies, updateExisting) => {
+          await importCompanies.mutateAsync({ companies, update_existing: updateExisting });
         }}
       />
 
