@@ -90,6 +90,7 @@ router.put('/stages/:stageId/automation', async (req, res) => {
       welcome_message_enabled,
       welcome_message_text,
       welcome_message_delay_seconds,
+      welcome_meta_template,
       // Copy / move card rules
       card_actions,
     } = req.body;
@@ -118,13 +119,16 @@ router.put('/stages/:stageId/automation', async (req, res) => {
         }
       }
     }
+    if (welcome_meta_template != null && (typeof welcome_meta_template !== 'object' || !welcome_meta_template.name)) {
+      return res.status(400).json({ error: 'Template de boas-vindas inválido' });
+    }
     await ensureCardActionsSchema();
 
     // Upsert automation
     const result = await query(
       `INSERT INTO crm_stage_automations 
-       (stage_id, flow_id, wait_hours, next_stage_id, fallback_funnel_id, fallback_stage_id, is_active, execute_immediately, schedule_days, schedule_start_time, schedule_end_time, conditions, condition_logic, condition_true_flow_id, condition_true_stage_id, condition_false_flow_id, condition_false_stage_id, follow_up_minutes, follow_up_flow_id, timeout_hours, next_stage_on_timeout, outside_hours_flow_id, welcome_message_enabled, welcome_message_text, welcome_message_delay_seconds, card_actions)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, COALESCE($26::jsonb, '[]'::jsonb))
+       (stage_id, flow_id, wait_hours, next_stage_id, fallback_funnel_id, fallback_stage_id, is_active, execute_immediately, schedule_days, schedule_start_time, schedule_end_time, conditions, condition_logic, condition_true_flow_id, condition_true_stage_id, condition_false_flow_id, condition_false_stage_id, follow_up_minutes, follow_up_flow_id, timeout_hours, next_stage_on_timeout, outside_hours_flow_id, welcome_message_enabled, welcome_message_text, welcome_message_delay_seconds, card_actions, welcome_meta_template)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, COALESCE($26::jsonb, '[]'::jsonb), $27::jsonb)
        ON CONFLICT (stage_id) 
        DO UPDATE SET
          flow_id = EXCLUDED.flow_id,
@@ -152,6 +156,7 @@ router.put('/stages/:stageId/automation', async (req, res) => {
          welcome_message_text = EXCLUDED.welcome_message_text,
          welcome_message_delay_seconds = EXCLUDED.welcome_message_delay_seconds,
          card_actions = COALESCE($26::jsonb, crm_stage_automations.card_actions),
+         welcome_meta_template = CASE WHEN $28::boolean THEN $27::jsonb ELSE crm_stage_automations.welcome_meta_template END,
          updated_at = NOW()
        RETURNING *`,
       [
@@ -181,6 +186,8 @@ router.put('/stages/:stageId/automation', async (req, res) => {
         welcome_message_text || null,
         Number.isFinite(Number(welcome_message_delay_seconds)) ? Number(welcome_message_delay_seconds) : 0,
         card_actions === undefined ? null : JSON.stringify(card_actions),
+        welcome_meta_template ? JSON.stringify(welcome_meta_template) : null,
+        welcome_meta_template !== undefined, // ausente no body = mantém o que está salvo
       ]
     );
 

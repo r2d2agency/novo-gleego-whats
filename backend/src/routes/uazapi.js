@@ -704,6 +704,13 @@ async function persistIncomingMessage(connection, payload) {
       [message.messageId]
     );
     if (existingMessage.rows.length > 0) {
+      if (message.fromMe) {
+        // Flow row confirmed: it must not absorb another message later
+        await query(
+          `UPDATE chat_messages SET sender_name = NULL WHERE id = $1 AND from_me = true AND sender_name = 'Fluxo'`,
+          [existingMessage.rows[0].id]
+        );
+      }
       return { skipped: true, reason: 'duplicate' };
     }
 
@@ -715,7 +722,7 @@ async function persistIncomingMessage(connection, payload) {
       if (convLookup.rows.length > 0) {
         const convId = convLookup.rows[0].id;
         const pending = await query(
-          `SELECT id, message_id FROM chat_messages
+          `SELECT id, message_id, sender_name FROM chat_messages
            WHERE conversation_id = $1
              AND from_me = true
              AND COALESCE(is_deleted, false) = false
@@ -727,9 +734,8 @@ async function persistIncomingMessage(connection, payload) {
                -- (sender_id is only ever set by the web chat send endpoint;
                -- message_id LIKE 'flow_%' is only ever set by
                -- saveSentMessage()'s fallback in flow-executor.js when the send
-               -- API response had no messageId yet — that prefix is never
-               -- swapped elsewhere, unlike temp_ below, so it's still safe to
-               -- match here).
+               -- API response had no messageId yet; sender_name = 'Fluxo' marks
+               -- flow rows whose echo has not arrived yet).
                -- message_id IS NULL rows come from the phone/provider itself and are
                -- REAL distinct messages (e.g. several files sent from WhatsApp) —
                -- collapsing them made only the first file show up in the chat.
@@ -740,7 +746,7 @@ async function persistIncomingMessage(connection, payload) {
                -- starts with temp_ and this check would fail to match it, causing
                -- a duplicate row to be inserted below. The exact message_id match
                -- above already ruled out this being the very same id.
-               (sender_id IS NOT NULL OR message_id LIKE 'flow_%' OR message_id LIKE 'camp_%')
+               (sender_id IS NOT NULL OR sender_name = 'Fluxo' OR message_id LIKE 'flow_%' OR message_id LIKE 'camp_%')
                AND status IN ('pending','sent')
                AND (
                  -- Text: match by exact content (safe: distinct texts don't collide)
@@ -756,7 +762,13 @@ async function persistIncomingMessage(connection, payload) {
         );
         if (pending.rows.length > 0) {
           const existing = pending.rows[0];
-          if (!existing.message_id || String(existing.message_id).startsWith('temp_')) {
+          if (existing.sender_name === 'Fluxo') {
+            // Adopt the provider id and clear the marker, keeping the content saved by the flow
+            await query(
+              `UPDATE chat_messages SET message_id = $1, sender_name = NULL WHERE id = $2`,
+              [message.messageId, existing.id]
+            );
+          } else if (!existing.message_id || String(existing.message_id).startsWith('temp_')) {
             await query(
               `UPDATE chat_messages
                SET message_id = $1,

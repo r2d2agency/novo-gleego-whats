@@ -11,6 +11,7 @@ import { Badge } from "@/components/ui/badge";
 import { useFlows, Flow } from "@/hooks/use-flows";
 import { useStageAutomation, useStageAutomationMutations, CardActionRule } from "@/hooks/use-crm-automation";
 import { StageCardActions } from "./StageCardActions";
+import { StageWelcomeTemplate, isWelcomeTemplateIncomplete } from "./StageWelcomeTemplate";
 import { StageAutomationLogs } from "./StageAutomationLogs";
 import { useCRMFunnels, useCRMFunnel, CRMStage } from "@/hooks/use-crm";
 import { api } from "@/lib/api";
@@ -87,6 +88,7 @@ export function StageAutomationEditor({ stage, allStages, funnelId }: StageAutom
     welcome_message_enabled: false,
     welcome_message_text: '',
     welcome_message_delay_seconds: 0,
+    welcome_meta_template: null,
     card_actions: [],
   });
 
@@ -185,6 +187,7 @@ export function StageAutomationEditor({ stage, allStages, funnelId }: StageAutom
         welcome_message_enabled: !!ea.welcome_message_enabled,
         welcome_message_text: ea.welcome_message_text || '',
         welcome_message_delay_seconds: Number(ea.welcome_message_delay_seconds) || 0,
+        welcome_meta_template: existingAutomation.welcome_meta_template || null,
         card_actions: existingAutomation.card_actions || [],
       });
     }
@@ -246,11 +249,15 @@ export function StageAutomationEditor({ stage, allStages, funnelId }: StageAutom
       conditions: [], condition_logic: 'and',
       condition_true_flow_id: null, condition_true_stage_id: null,
       condition_false_flow_id: null, condition_false_stage_id: null,
+      welcome_message_enabled: false, welcome_message_text: '', welcome_message_delay_seconds: 0,
+      welcome_meta_template: null,
       card_actions: [],
     });
   };
 
   const cardActions: CardActionRule[] = localConfig.card_actions || [];
+  const hasIncompleteTemplate =
+    !stage.is_final && !!localConfig.welcome_message_enabled && isWelcomeTemplateIncomplete(localConfig.welcome_meta_template);
   const hasIncompleteCardAction = cardActions.some(r => !r.funnel_id || !r.stage_id);
 
   const hasAutomation = existingAutomation || localConfig.flow_id || conditions.length > 0 || cardActions.length > 0;
@@ -330,6 +337,7 @@ export function StageAutomationEditor({ stage, allStages, funnelId }: StageAutom
                 </div>
                 {localConfig.welcome_message_enabled && (
                   <>
+                    <Label className="text-[10px] text-muted-foreground">Conexão UAZAPI: texto da mensagem</Label>
                     <Textarea
                       value={localConfig.welcome_message_text || ''}
                       onChange={(e) => setLocalConfig(prev => ({ ...prev, welcome_message_text: e.target.value }))}
@@ -352,6 +360,10 @@ export function StageAutomationEditor({ stage, allStages, funnelId }: StageAutom
                         </Badge>
                       ))}
                     </div>
+                    <StageWelcomeTemplate
+                      value={localConfig.welcome_meta_template}
+                      onChange={(welcome_meta_template) => setLocalConfig(prev => ({ ...prev, welcome_meta_template }))}
+                    />
                     <div className="flex items-center gap-2">
                       <Label className="text-[10px] text-muted-foreground">Atraso (segundos)</Label>
                       <Input
@@ -367,7 +379,7 @@ export function StageAutomationEditor({ stage, allStages, funnelId }: StageAutom
                       />
                     </div>
                     <p className="text-[10px] text-muted-foreground">
-                      💬 Quando o lead cair nesta coluna, enviamos esta mensagem pelo WhatsApp usando <strong>exclusivamente a conexão UAZAPI padrão do vendedor responsável</strong>. Se o vendedor não tiver uma conexão UAZAPI padrão ativa, a mensagem <strong>não é enviada</strong> (sem fallback). A mensagem aparece no chat normalmente.
+                      💬 Quando o lead cair nesta coluna, enviamos a mensagem usando <strong>exclusivamente a conexão padrão do vendedor responsável</strong>: o texto se ela for UAZAPI, o template se for Meta API. Sem conexão padrão ativa, a mensagem <strong>não é enviada</strong> (sem fallback). A mensagem aparece no chat normalmente.
                     </p>
                   </>
                 )}
@@ -817,7 +829,7 @@ export function StageAutomationEditor({ stage, allStages, funnelId }: StageAutom
                   size="sm"
                   className="flex-1 h-7 text-xs"
                   onClick={handleSave}
-                  disabled={saveAutomation.isPending || hasIncompleteCardAction}
+                  disabled={saveAutomation.isPending || hasIncompleteCardAction || hasIncompleteTemplate}
                 >
                   {saveAutomation.isPending ? <Loader2 className="h-3 w-3 animate-spin" /> : "Salvar"}
                 </Button>

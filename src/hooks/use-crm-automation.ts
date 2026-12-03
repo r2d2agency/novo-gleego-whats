@@ -10,6 +10,14 @@ export interface CardActionRule {
   stage_id: string | null;
 }
 
+export interface WelcomeMetaTemplate {
+  id: string;
+  name: string;
+  language: string;
+  components: unknown[];
+  params: Record<string, string>;
+}
+
 export interface StageAutomation {
   id: string;
   stage_id: string;
@@ -32,6 +40,7 @@ export interface StageAutomation {
   condition_false_stage_id?: string | null;
   outside_hours_flow_id?: string | null;
   card_actions?: CardActionRule[];
+  welcome_meta_template?: WelcomeMetaTemplate | null;
   created_at: string;
   updated_at: string;
 }

@@ -482,13 +482,15 @@ async function processNode(node, connection, phone, variables, conversationId) {
 async function saveSentMessage(conversationId, content, messageType, mediaUrl = null, messageId = null) {
   try {
     // Flow sends are persisted optimistically and reconciled with the provider webhook.
-    // Mark the synthetic ID as temp and set sender_id so W-API can replace it with
-    // the real provider ID instead of inserting a second bubble.
-    const dbMessageId = messageId || `temp_flow_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+    // The webhooks recognise these rows by the 'flow_' placeholder id or by
+    // sender_name = 'Fluxo', which the first matching echo clears. sender_id can't be
+    // used as the marker: it is a UUID referencing users.
+    const dbMessageId = messageId || `flow_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
     await query(
       `INSERT INTO chat_messages
-        (conversation_id, message_id, from_me, content, message_type, media_url, sender_id, status, timestamp)
-       VALUES ($1, $2, true, $3, $4, $5, 'flow', 'sent', NOW())`,
+        (conversation_id, message_id, from_me, content, message_type, media_url, sender_name, status, timestamp)
+       VALUES ($1, $2, true, $3, $4, $5, 'Fluxo', 'sent', NOW())
+       ON CONFLICT DO NOTHING`, // the webhook echo may have arrived first
       [conversationId, dbMessageId, content, messageType, mediaUrl]
     );
     

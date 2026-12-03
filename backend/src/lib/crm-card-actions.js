@@ -22,6 +22,7 @@ export function ensureCardActionsSchema() {
   if (!schemaPromise) {
     schemaPromise = (async () => {
       await query(`ALTER TABLE crm_stage_automations ADD COLUMN IF NOT EXISTS card_actions JSONB DEFAULT '[]'::jsonb`);
+      await query(`ALTER TABLE crm_stage_automations ADD COLUMN IF NOT EXISTS welcome_meta_template JSONB`);
       await query(`ALTER TABLE crm_deals ADD COLUMN IF NOT EXISTS copied_from_deal_id UUID REFERENCES crm_deals(id) ON DELETE SET NULL`);
       await query(`ALTER TABLE crm_deals ADD COLUMN IF NOT EXISTS copied_to_stage_id UUID`);
       await query(`CREATE INDEX IF NOT EXISTS idx_crm_deals_copied_from ON crm_deals(copied_from_deal_id) WHERE copied_from_deal_id IS NOT NULL`);

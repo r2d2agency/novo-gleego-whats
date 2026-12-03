@@ -1,16 +1,16 @@
 // ============================================
 // CRM STAGE WELCOME MESSAGE
 // ============================================
-// Sends an automatic text message to the lead when the deal enters a
-// configured Kanban column. Uses the responsible seller's connection
-// (assigned_to → funnel default → org fallback), persists the message
-// in chat history so it appears in the conversation, and logs the
-// action in crm_automation_logs.
+// Sends an automatic message to the lead when the deal enters a configured
+// Kanban column, using only the responsible seller's default connection:
+// free text on UAZAPI, approved template on Meta Cloud API. Persists the
+// message in chat history and logs the action in crm_automation_logs.
 // ============================================
 
 import { query } from '../db.js';
 import { logInfo, logError } from '../logger.js';
 import * as whatsappProvider from './whatsapp-provider.js';
+import { sendMetaTemplate } from './meta-template-send.js';
 import { logAutomation } from './crm-card-actions.js';
 import { ensureContactConversation } from './crm-conversation.js';
 
@@ -38,9 +38,9 @@ function renderTemplate(template, vars) {
  * REGRA ESTRITA (definida pelo cliente):
  *   - Usa SOMENTE a conexão PADRÃO do vendedor responsável
  *     (connection_members.is_default = true).
- *   - A conexão precisa ser do provedor UAZAPI e estar conectada.
+ *   - A conexão precisa ser UAZAPI ou Meta e estar conectada.
  *   - SEM fallback para funil/organização — se o vendedor não tiver
- *     conexão padrão UAZAPI ativa, a mensagem NÃO é enviada.
+ *     conexão padrão ativa, a mensagem NÃO é enviada.
  */
 async function resolveConnection(deal, organizationId) {
   const assignedTo = deal.owner_id || null;
@@ -59,21 +59,22 @@ async function resolveConnection(deal, organizationId) {
         AND cm.can_send = true
         AND c.status = 'connected'
         AND (
-              LOWER(COALESCE(c.provider, '')) = 'uazapi'
+              LOWER(COALESCE(c.provider, '')) IN ('uazapi', 'meta')
               OR c.uazapi_url IS NOT NULL
             )
+      ORDER BY (LOWER(COALESCE(c.provider, '')) = 'meta')
       LIMIT 1`,
     [organizationId, assignedTo]
   );
 
   if (sellerConn.rows[0]) {
-    return { connection: sellerConn.rows[0], source: 'seller_default_uazapi' };
+    return { connection: sellerConn.rows[0], source: 'seller_default' };
   }
 
   logError(
-    `[welcome-msg] vendedor ${assignedTo} não possui conexão PADRÃO UAZAPI ativa — mensagem não enviada (sem fallback).`
+    `[welcome-msg] vendedor ${assignedTo} não possui conexão PADRÃO ativa (UAZAPI ou Meta) — mensagem não enviada (sem fallback).`
   );
-  return { connection: null, source: null, reason: 'no_default_uazapi_connection' };
+  return { connection: null, source: null, reason: 'no_default_connection' };
 }
 
 /**
@@ -86,9 +87,10 @@ async function persistChatMessage({ connectionId, phone, contactName, content, e
 
     await query(
       `INSERT INTO chat_messages
-         (conversation_id, message_id, from_me, content, message_type, status, timestamp)
-       VALUES ($1, $2, true, $3, 'text', 'sent', NOW())`,
-      [convId, externalMessageId || null, content]
+         (conversation_id, message_id, from_me, content, message_type, sender_name, status, timestamp)
+       VALUES ($1, $2, true, $3, 'text', 'Fluxo', 'sent', NOW())
+       ON CONFLICT DO NOTHING`, // mesmo marcador do flow-executor: o eco do webhook não duplica
+      [convId, externalMessageId || `flow_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`, content]
     );
     await query(
       `UPDATE conversations SET last_message_at = NOW(), updated_at = NOW() WHERE id = $1`,
@@ -122,7 +124,8 @@ export async function sendStageWelcomeMessage(dealId, stageId, organizationId) {
     const cfg = cfgRes.rows[0];
     if (!cfg || !cfg.welcome_message_enabled) return false;
     const text = (cfg.welcome_message_text || '').trim();
-    if (!text) return false;
+    const template = cfg.welcome_meta_template?.name ? cfg.welcome_meta_template : null;
+    if (!text && !template) return false;
 
     // 2) Idempotency — only one welcome per (deal, stage)
     const already = await query(
@@ -173,7 +176,7 @@ export async function sendStageWelcomeMessage(dealId, stageId, organizationId) {
     // 4) Resolve connection
     const { connection, source, reason } = await resolveConnection(deal, organizationId);
     if (!connection) {
-      logError(`[welcome-msg] sem conexão padrão UAZAPI do vendedor (deal ${dealId}) — motivo=${reason}`);
+      logError(`[welcome-msg] sem conexão padrão do vendedor (deal ${dealId}) — motivo=${reason}`);
       await query(
         `INSERT INTO crm_automation_logs (deal_id, action, details)
          VALUES ($1, 'welcome_message_skipped', $2)`,
@@ -184,10 +187,21 @@ export async function sendStageWelcomeMessage(dealId, stageId, organizationId) {
             reason: reason || 'no_connection',
             assigned_to: deal.owner_id || null,
             seller_name: deal.seller_name || null,
-            requirement: 'Conexão padrão UAZAPI do vendedor responsável',
+            requirement: 'Conexão padrão (UAZAPI ou Meta) do vendedor responsável',
           }),
         ]
       );
+      return false;
+    }
+
+    // Meta só aceita template aprovado fora da janela de 24h; UAZAPI usa o texto livre
+    const isMeta = whatsappProvider.detectProvider(connection) === 'meta';
+    if (isMeta ? !template : !text) {
+      await logAutomation(dealId, 'welcome_message_skipped', {
+        stage_id: stageId,
+        connection_id: connection.id,
+        reason: isMeta ? 'meta_template_missing' : 'welcome_text_missing',
+      });
       return false;
     }
 
@@ -217,7 +231,7 @@ export async function sendStageWelcomeMessage(dealId, stageId, organizationId) {
       seller_name: deal.seller_name || '',
       ...customFields,
     };
-    const rendered = renderTemplate(text, vars);
+    let rendered = renderTemplate(text, vars);
 
     // 6) Optional delay (small, bounded — runs inline)
     const delay = Math.max(0, Math.min(60, Number(cfg.welcome_message_delay_seconds || 0)));
@@ -226,13 +240,27 @@ export async function sendStageWelcomeMessage(dealId, stageId, organizationId) {
     }
 
     // 7) Send
-    const sendResult = await whatsappProvider.sendMessage(
-      connection,
-      phone,
-      rendered,
-      'text',
-      null
-    );
+    let sendResult;
+    if (isMeta) {
+      const digits = String(phone).replace(/\D/g, '');
+      const params = Object.fromEntries(
+        Object.entries(template.params || {}).map(([k, v]) => [k, renderTemplate(v, vars)])
+      );
+      const { metaMessageId, readable } = await sendMetaTemplate({
+        metaToken: connection.meta_token,
+        metaPhoneNumberId: connection.meta_phone_number_id,
+        toPhone: digits.length === 10 || digits.length === 11 ? `55${digits}` : digits,
+        templateName: template.name,
+        language: template.language,
+        components: template.components,
+        paramValues: params,
+        contact: { name: contact.name, phone, email: contact.email, company: deal.company_name },
+      });
+      rendered = `📋 ${readable}`;
+      sendResult = { success: true, messageId: metaMessageId };
+    } else {
+      sendResult = await whatsappProvider.sendMessage(connection, phone, rendered, 'text', null);
+    }
 
     const success = !!(sendResult && (sendResult.success || sendResult.messageId));
 

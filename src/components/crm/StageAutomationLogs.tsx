@@ -28,6 +28,9 @@ const ACTION_LABELS: Record<string, string> = {
 // Motivos gravados como código pelo envio de boas-vindas
 const REASON_LABELS: Record<string, string> = {
   no_assigned_user: "Card sem vendedor responsável",
+  no_default_connection: "Vendedor sem conexão padrão conectada (UAZAPI ou Meta)",
+  meta_template_missing: "Conexão Meta: escolha um template na mensagem de boas-vindas",
+  welcome_text_missing: "Conexão UAZAPI: escreva o texto da mensagem de boas-vindas",
   no_default_uazapi_connection: "Vendedor sem conexão UAZAPI padrão conectada",
 };
 
