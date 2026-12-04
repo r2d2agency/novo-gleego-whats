@@ -43,6 +43,10 @@ export interface ExternalForm {
   connection_id?: string;
   lead_target?: "prospect" | "crm";
   crm_funnel_id?: string;
+  /** Etapa de entrada no funil; vazio = primeira etapa */
+  crm_stage_id?: string | null;
+  /** Responsável fixo quando não há rodízio; vazio = quem criou o formulário */
+  owner_user_id?: string | null;
   use_round_robin?: boolean;
   round_robin_user_ids?: string[];
   display_mode?: "chat" | "typeform" | "standard" | "survey";

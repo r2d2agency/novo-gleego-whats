@@ -55,6 +55,10 @@ const VALID_FIELD_TYPES = ['text', 'phone', 'whatsapp', 'email', 'select', 'text
     // any standard extracted field (name/phone/email/city/state) or a raw
     // form field_key. Falls back to name/phone when empty.
     `ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS deal_title_template VARCHAR(255)`,
+    // Etapa em que o card nasce (vazio = primeira etapa do funil) e
+    // responsável fixo quando não há rodízio (vazio = quem criou o formulário).
+    `ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS crm_stage_id UUID REFERENCES crm_stages(id) ON DELETE SET NULL`,
+    `ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS owner_user_id UUID REFERENCES users(id) ON DELETE SET NULL`,
   ];
 
   for (const statement of ddl) {
@@ -344,6 +348,17 @@ async function findOrCreateCrmContact(organizationId, createdByUserId, name, pho
   return newContact.rows[0].id;
 }
 
+/** Responsável fixo escolhido no formulário, se ainda for membro ativo da organização. */
+async function resolveFixedOwnerId(form) {
+  if (!form.owner_user_id) return null;
+  const member = await query(
+    `SELECT 1 FROM organization_members
+      WHERE organization_id = $1 AND user_id = $2 AND COALESCE(is_active, true) = true`,
+    [form.organization_id, form.owner_user_id]
+  );
+  return member.rows.length ? form.owner_user_id : null;
+}
+
 async function resolveRoundRobinOwnerId(form) {
   const userIds = normalizeUuidArray(form.round_robin_user_ids);
   if (!form.use_round_robin || userIds.length === 0) return form.created_by || null;
@@ -569,6 +584,8 @@ router.post('/', authenticate, async (req, res) => {
       google_ads_conversion_label,
       round_robin_user_flows,
       deal_title_template,
+      crm_stage_id,
+      owner_user_id,
       fields
     } = req.body;
 
@@ -589,8 +606,8 @@ router.post('/', authenticate, async (req, res) => {
         lead_target, crm_funnel_id, use_round_robin, round_robin_user_ids,
         referral_enabled, referral_message,
         redirect_delay_seconds, fb_pixel_id, google_ads_conversion_id, google_ads_conversion_label,
-        round_robin_user_flows, deal_title_template
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35)
+        round_robin_user_flows, deal_title_template, crm_stage_id, owner_user_id
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37)
       RETURNING *`,
       [
         org.organization_id, name, slug, description, logo_url, logo_size || 48,
@@ -608,7 +625,9 @@ router.post('/', authenticate, async (req, res) => {
         Number.isFinite(Number(redirect_delay_seconds)) ? Number(redirect_delay_seconds) : 3,
         fb_pixel_id || null, google_ads_conversion_id || null, google_ads_conversion_label || null,
         JSON.stringify(round_robin_user_flows && typeof round_robin_user_flows === 'object' ? round_robin_user_flows : {}),
-        deal_title_template || null
+        deal_title_template || null,
+        crm_stage_id || null,
+        owner_user_id || null,
       ]
     );
 
@@ -690,9 +709,9 @@ router.post('/:id/duplicate', authenticate, async (req, res) => {
         field_background_color, field_border_color, field_text_color, label_color,
         welcome_message, thank_you_message, redirect_url, trigger_flow_id, connection_id,
         created_by, display_mode, transition_type, lead_target, crm_funnel_id,
-        use_round_robin, round_robin_user_ids, round_robin_last_index
+        use_round_robin, round_robin_user_ids, round_robin_last_index, crm_stage_id, owner_user_id
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, -1)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, -1, $29, $30)
       RETURNING *`,
       [
         sourceForm.organization_id,
@@ -723,6 +742,8 @@ router.post('/:id/duplicate', authenticate, async (req, res) => {
         sourceForm.crm_funnel_id,
         !!sourceForm.use_round_robin,
         normalizeUuidArray(sourceForm.round_robin_user_ids),
+        sourceForm.crm_stage_id || null,
+        sourceForm.owner_user_id || null,
       ]
     );
 
@@ -807,6 +828,8 @@ router.put('/:id', authenticate, async (req, res) => {
       google_ads_conversion_label,
       round_robin_user_flows,
       deal_title_template,
+      crm_stage_id,
+      owner_user_id,
       fields
     } = req.body;
 
@@ -860,6 +883,8 @@ router.put('/:id', authenticate, async (req, res) => {
         google_ads_conversion_label = $33,
         round_robin_user_flows = COALESCE($34, round_robin_user_flows),
         deal_title_template = $35,
+        crm_stage_id = CASE WHEN $37 THEN $36::uuid ELSE crm_stage_id END,
+        owner_user_id = CASE WHEN $39 THEN $38::uuid ELSE owner_user_id END,
         updated_at = NOW()
        WHERE id = $14 AND organization_id = ANY($15)
        RETURNING *`,
@@ -888,6 +913,10 @@ router.put('/:id', authenticate, async (req, res) => {
         google_ads_conversion_label ?? null,
         normalizedRoundRobinUserFlows,
         deal_title_template ?? null,
+        crm_stage_id || null,
+        crm_stage_id !== undefined,
+        owner_user_id || null,
+        owner_user_id !== undefined,
       ]
     );
 
@@ -1239,12 +1268,14 @@ router.post('/public/:slug/submit', async (req, res) => {
 
     let assignedUserId = form.created_by || null;
 
-    if (phone && form.use_round_robin) {
-      try {
-        assignedUserId = await resolveRoundRobinOwnerId(form);
-      } catch (assignmentError) {
-        logError('Error resolving round robin owner for external form:', assignmentError);
+    try {
+      if (form.use_round_robin) {
+        if (phone) assignedUserId = await resolveRoundRobinOwnerId(form);
+      } else {
+        assignedUserId = (await resolveFixedOwnerId(form)) || assignedUserId;
       }
+    } catch (assignmentError) {
+      logError('Error resolving owner for external form:', assignmentError);
     }
 
     // Route lead to prospect or directly into CRM
@@ -1261,13 +1292,14 @@ router.post('/public/:slug/submit', async (req, res) => {
         if (shouldCreateCrmDeal) {
           await ensureCrmDealCustomFieldsForExternalForm(form.organization_id, formFields);
 
+          // Etapa escolhida no formulário; se não for mais deste funil, a primeira
           const stageResult = await query(
             `SELECT id
              FROM crm_stages
              WHERE funnel_id = $1
-             ORDER BY position ASC
+             ORDER BY (id = $2::uuid) DESC NULLS LAST, position ASC
              LIMIT 1`,
-            [form.crm_funnel_id]
+            [form.crm_funnel_id, form.crm_stage_id || null]
           );
 
           if (stageResult.rows.length === 0) {

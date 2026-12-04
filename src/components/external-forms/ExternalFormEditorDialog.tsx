@@ -24,6 +24,7 @@ import {
 } from "@/components/ui/select";
 import { Card, CardContent } from "@/components/ui/card";
 import { toast } from "sonner";
+import { useCRMFunnel } from "@/hooks/use-crm";
 import {
   GripVertical,
   Loader2,
@@ -108,6 +109,8 @@ export function ExternalFormEditorDialog({
     connection_id: "",
     lead_target: "prospect" as "prospect" | "crm",
     crm_funnel_id: "",
+    crm_stage_id: "",
+    owner_user_id: "",
     use_round_robin: false,
     round_robin_user_ids: [] as string[],
     round_robin_user_flows: {} as Record<string, string>,
@@ -128,6 +131,9 @@ export function ExternalFormEditorDialog({
   const [flows, setFlows] = useState<Array<{ id: string; name: string }>>([]);
   const [funnels, setFunnels] = useState<FunnelOption[]>([]);
   const [members, setMembers] = useState<OrgMemberOption[]>([]);
+  const { data: crmFunnel, isLoading: loadingStages } = useCRMFunnel(formData.crm_funnel_id || null);
+  const funnelStages = (crmFunnel?.stages || []).filter((s) => s.id);
+  const ownerMode = formData.use_round_robin ? "round_robin" : formData.owner_user_id ? "fixed" : "creator";
 
   useEffect(() => {
     if (open) {
@@ -195,6 +201,8 @@ export function ExternalFormEditorDialog({
         connection_id: fullForm.connection_id || "",
         lead_target: fullForm.lead_target || "prospect",
         crm_funnel_id: fullForm.crm_funnel_id || "",
+        crm_stage_id: fullForm.crm_stage_id || "",
+        owner_user_id: fullForm.owner_user_id || "",
         use_round_robin: !!fullForm.use_round_robin,
         round_robin_user_ids: fullForm.round_robin_user_ids || [],
         round_robin_user_flows: fullForm.round_robin_user_flows || {},
@@ -232,6 +240,8 @@ export function ExternalFormEditorDialog({
       connection_id: "",
       lead_target: "prospect",
       crm_funnel_id: "",
+      crm_stage_id: "",
+      owner_user_id: "",
       use_round_robin: false,
       round_robin_user_ids: [],
       round_robin_user_flows: {},
@@ -263,6 +273,11 @@ export function ExternalFormEditorDialog({
       return;
     }
 
+    if (formData.lead_target === "crm" && ownerMode === "fixed" && members.length > 0 && !members.some((m) => m.user_id === formData.owner_user_id)) {
+      toast.error("O responsável escolhido não está mais na organização. Escolha outro.");
+      return;
+    }
+
     if (formData.lead_target === "crm" && formData.use_round_robin && formData.round_robin_user_ids.length === 0) {
       toast.error("Selecione ao menos um vendedor para o round robin");
       return;
@@ -277,6 +292,8 @@ export function ExternalFormEditorDialog({
         trigger_flow_id: formData.trigger_flow_id || undefined,
         connection_id: formData.connection_id || undefined,
         crm_funnel_id: formData.crm_funnel_id || undefined,
+        crm_stage_id: formData.lead_target === "crm" ? formData.crm_stage_id || null : null,
+        owner_user_id: !formData.use_round_robin ? formData.owner_user_id || null : null,
         fields: fields.map((f, idx) => ({ ...f, position: idx })),
       };
 
@@ -977,6 +994,7 @@ export function ExternalFormEditorDialog({
                           ...formData,
                           lead_target: value as "prospect" | "crm",
                           crm_funnel_id: value === "crm" ? formData.crm_funnel_id : "",
+                          crm_stage_id: value === "crm" ? formData.crm_stage_id : "",
                           use_round_robin: value === "crm" ? formData.use_round_robin : false,
                           round_robin_user_ids: value === "crm" ? formData.round_robin_user_ids : [],
                           round_robin_user_flows: value === "crm" ? formData.round_robin_user_flows : {},
@@ -1006,6 +1024,7 @@ export function ExternalFormEditorDialog({
                             setFormData({
                               ...formData,
                               crm_funnel_id: value === "__none__" ? "" : value,
+                              crm_stage_id: value === formData.crm_funnel_id ? formData.crm_stage_id : "",
                             })
                           }
                         >
@@ -1021,9 +1040,32 @@ export function ExternalFormEditorDialog({
                             ))}
                           </SelectContent>
                         </Select>
-                        <p className="text-xs text-muted-foreground">
-                          O lead será criado na primeira etapa desse funil.
-                        </p>
+                      </div>
+
+                      <div className="grid gap-2">
+                        <Label>Etapa onde o card entra</Label>
+                        <Select
+                          value={formData.crm_stage_id || "__first__"}
+                          onValueChange={(value) =>
+                            setFormData({ ...formData, crm_stage_id: value === "__first__" ? "" : value })
+                          }
+                          disabled={!formData.crm_funnel_id || loadingStages}
+                        >
+                          <SelectTrigger>
+                            <SelectValue placeholder={loadingStages ? "Carregando..." : "Primeira etapa do funil"} />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="__first__">Primeira etapa do funil</SelectItem>
+                            {funnelStages.map((stage) => (
+                              <SelectItem key={stage.id} value={stage.id!}>
+                                {stage.name}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                        {!formData.crm_funnel_id && (
+                          <p className="text-xs text-muted-foreground">Escolha o funil primeiro.</p>
+                        )}
                       </div>
 
                       <div className="grid gap-2">
@@ -1057,23 +1099,51 @@ export function ExternalFormEditorDialog({
                         </p>
                       </div>
 
-                      <div className="flex items-center justify-between rounded-md border p-3">
-                        <div className="space-y-1">
-                          <Label>Round Robin</Label>
-                          <p className="text-xs text-muted-foreground">
-                            Distribui os leads entre os vendedores selecionados.
-                          </p>
-                        </div>
-                        <Switch
-                          checked={formData.use_round_robin}
-                          onCheckedChange={(checked) =>
+                      <div className="grid gap-2">
+                        <Label>Responsável pelo card</Label>
+                        <Select
+                          value={ownerMode}
+                          onValueChange={(value) =>
                             setFormData({
                               ...formData,
-                              use_round_robin: checked,
-                              round_robin_user_ids: checked ? formData.round_robin_user_ids : [],
+                              use_round_robin: value === "round_robin",
+                              owner_user_id: value === "fixed" ? formData.owner_user_id || members[0]?.user_id || "" : "",
                             })
                           }
-                        />
+                        >
+                          <SelectTrigger>
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="creator">Quem criou o formulário</SelectItem>
+                            <SelectItem value="fixed">Uma pessoa fixa</SelectItem>
+                            <SelectItem value="round_robin">Rodízio (round robin) entre vendedores</SelectItem>
+                          </SelectContent>
+                        </Select>
+                        {ownerMode === "fixed" && (
+                          <Select
+                            value={formData.owner_user_id}
+                            onValueChange={(value) => setFormData({ ...formData, owner_user_id: value })}
+                          >
+                            <SelectTrigger aria-label="Pessoa responsável">
+                              <SelectValue placeholder="Escolha a pessoa" />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {members.map((member) => (
+                                <SelectItem key={member.user_id} value={member.user_id}>
+                                  {member.name}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        )}
+                        <p className="text-xs text-muted-foreground">
+                          {ownerMode === "round_robin"
+                            ? "Cada lead novo vai para o próximo vendedor marcado abaixo, em sequência."
+                            : ownerMode === "fixed"
+                              ? "Todos os leads deste formulário ficam com essa pessoa."
+                              : "Os leads ficam com quem criou o formulário."}
+                        </p>
                       </div>
 
                       {formData.use_round_robin && (
