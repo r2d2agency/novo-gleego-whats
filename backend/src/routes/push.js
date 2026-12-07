@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
 import webpush from 'web-push';
+import { getUserConnections } from '../lib/user-connections.js';
 
 const router = Router();
 
@@ -232,8 +233,9 @@ export async function sendPushToUser(userId, title, body, url = '/', data = {}) 
   }
 }
 
-// Helper: send push to all users in an org (used when an incoming message arrives)
-export async function sendPushToOrgUsers(organizationId, { title, body, url = '/', data = {}, tag, excludeUserId = null } = {}) {
+// Helper: send push to the users of an org (used when an incoming message arrives).
+// With connectionId, only users who can open that connection in the chat get it.
+export async function sendPushToOrgUsers(organizationId, { title, body, url = '/', data = {}, tag, excludeUserId = null, connectionId = null } = {}) {
   if (!VAPID_PUBLIC_KEY || !VAPID_PRIVATE_KEY) return;
   if (!organizationId) return;
 
@@ -245,6 +247,14 @@ export async function sendPushToOrgUsers(organizationId, { title, body, url = '/
          AND ($2::uuid IS NULL OR ps.user_id <> $2)`,
       [organizationId, excludeUserId]
     );
+
+    if (connectionId) {
+      const allowed = new Set();
+      for (const userId of new Set(subs.rows.map((s) => s.user_id))) {
+        if ((await getUserConnections(userId)).includes(connectionId)) allowed.add(userId);
+      }
+      subs.rows = subs.rows.filter((s) => allowed.has(s.user_id));
+    }
 
     if (subs.rows.length === 0) return;
 

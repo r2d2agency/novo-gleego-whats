@@ -873,6 +873,7 @@ app.post('/api/meta/webhook', async (req, res) => {
                     body: preview,
                     url: `/chat?conversation=${conversationId}`,
                     tag: `conv-${conversationId}`,
+                    connectionId: connection.id,
                     data: { conversation_id: conversationId, type: 'new_message', is_group: !!conv.is_group },
                   });
                 } catch (pushErr) {

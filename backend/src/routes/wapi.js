@@ -2112,6 +2112,7 @@ async function handleIncomingMessage(connection, payload) {
             body: `${senderPrefix}${preview}`,
             url: '/chat',
             tag: `conv-${conversationId}`,
+            connectionId: connection.id,
             data: { conversation_id: conversationId, type: 'new_message', is_group: !!conv.is_group },
           });
         } catch (e) {
