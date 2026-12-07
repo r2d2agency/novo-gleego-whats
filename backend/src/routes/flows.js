@@ -93,30 +93,57 @@ const SESSION_STATUS_SQL = `
 
 const MONITOR_STATUSES = ['scheduled', 'waiting_reply', 'waiting_input', 'running', 'stuck', 'finished'];
 
-router.get('/monitor/sessions', async (req, res) => {
-  try {
-    const org = await getUserOrganization(req.userId);
-    if (!org) return res.status(403).json({ error: 'Acesso negado' });
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
-    const { flow_id: flowId, campaign_id: campaignId, status, search } = req.query;
-    const limit = Math.min(Math.max(parseInt(req.query.limit) || 300, 1), 1000);
-
-    const params = [org.organization_id];
-    const where = [`f.organization_id = $1`, `(fs.is_active OR fs.started_at > NOW() - INTERVAL '30 days')`];
-    if (flowId) { params.push(flowId); where.push(`fs.flow_id = $${params.length}::uuid`); }
-    if (campaignId) { params.push(campaignId); where.push(`fs.campaign_id = $${params.length}::uuid`); }
-    if (search) {
-      params.push(`%${String(search).trim()}%`);
-      where.push(`(c.contact_name ILIKE $${params.length} OR fs.contact_phone ILIKE $${params.length})`);
-    }
-
-    const base = `
+// Shared filters of the monitor list and the bulk end: flow, campaign, contact and start day
+// (days are counted in Brasília time).
+function buildMonitorFilter(organizationId, filters = {}) {
+  const { flow_id: flowId, campaign_id: campaignId, search, date_from: dateFrom, date_to: dateTo } = filters;
+  const params = [organizationId];
+  const where = [`f.organization_id = $1`];
+  if (flowId) { params.push(flowId); where.push(`fs.flow_id = $${params.length}::uuid`); }
+  if (campaignId) { params.push(campaignId); where.push(`fs.campaign_id = $${params.length}::uuid`); }
+  if (search && String(search).trim()) {
+    params.push(`%${String(search).trim()}%`);
+    where.push(`(c.contact_name ILIKE $${params.length} OR fs.contact_phone ILIKE $${params.length})`);
+  }
+  if (dateFrom && DAY_RE.test(dateFrom)) {
+    params.push(dateFrom);
+    where.push(`fs.started_at >= ($${params.length}::date)::timestamp AT TIME ZONE 'America/Sao_Paulo'`);
+  } else {
+    where.push(`(fs.is_active OR fs.started_at > NOW() - INTERVAL '30 days')`);
+  }
+  if (dateTo && DAY_RE.test(dateTo)) {
+    params.push(dateTo);
+    where.push(`fs.started_at < (($${params.length}::date) + 1)::timestamp AT TIME ZONE 'America/Sao_Paulo'`);
+  }
+  const base = `
       FROM flow_sessions fs
       JOIN flows f ON f.id = fs.flow_id
       LEFT JOIN conversations c ON c.id = fs.conversation_id
       LEFT JOIN flow_nodes n ON n.flow_id = fs.flow_id AND n.node_id = fs.current_node_id
       LEFT JOIN campaigns cp ON cp.id = fs.campaign_id
       WHERE ${where.join(' AND ')}`;
+  return { params, base };
+}
+
+function statusFilterSql(status, params) {
+  if (status === 'pending') return `AND fs.is_active`;
+  if (MONITOR_STATUSES.includes(status)) {
+    params.push(status);
+    return `AND ${SESSION_STATUS_SQL} = $${params.length}`;
+  }
+  return '';
+}
+
+router.get('/monitor/sessions', async (req, res) => {
+  try {
+    const org = await getUserOrganization(req.userId);
+    if (!org) return res.status(403).json({ error: 'Acesso negado' });
+
+    const { flow_id: flowId, status } = req.query;
+    const limit = Math.min(Math.max(parseInt(req.query.limit) || 300, 1), 1000);
+    const { params, base } = buildMonitorFilter(org.organization_id, req.query);
 
     const countsResult = await query(
       `SELECT ${SESSION_STATUS_SQL} AS status, COUNT(*)::int AS total ${base} GROUP BY 1`,
@@ -136,12 +163,7 @@ router.get('/monitor/sessions', async (req, res) => {
       [org.organization_id, flowId || null]
     );
 
-    let statusFilter = '';
-    if (status === 'pending') statusFilter = `AND fs.is_active`;
-    else if (MONITOR_STATUSES.includes(status)) {
-      params.push(status);
-      statusFilter = `AND ${SESSION_STATUS_SQL} = $${params.length}`;
-    }
+    const statusFilter = statusFilterSql(status, params);
 
     const rows = await query(
       `SELECT fs.id, fs.flow_id, f.name AS flow_name, fs.conversation_id,
@@ -245,6 +267,36 @@ router.post('/monitor/sessions/:sessionId/end', async (req, res) => {
   } catch (error) {
     console.error('Flow monitor end error:', error);
     res.status(500).json({ error: 'Erro ao encerrar' });
+  }
+});
+
+// End every active session that matches the current filters (e.g. everything from an old day)
+router.post('/monitor/end-filtered', async (req, res) => {
+  try {
+    const org = await getUserOrganization(req.userId);
+    if (!org || !isAdmin(org.role)) return res.status(403).json({ error: 'Sem permissão' });
+
+    const filters = req.body || {};
+    const { params, base } = buildMonitorFilter(org.organization_id, filters);
+    const statusFilter = statusFilterSql(filters.status, params);
+
+    const ended = await query(
+      `UPDATE flow_sessions
+       SET is_active = false, ended_at = NOW(), resume_at = NULL, wait_reply_expires_at = NULL, wait_reply_variable = NULL
+       WHERE is_active = true AND id IN (SELECT fs.id ${base} AND fs.is_active ${statusFilter})
+       RETURNING id, flow_id, conversation_id`,
+      params
+    );
+    for (const row of ended.rows) {
+      await query(
+        `INSERT INTO flow_session_events (flow_id, conversation_id, type, message) VALUES ($1, $2, 'ended_manually', 'Encerrado manualmente (em lote)')`,
+        [row.flow_id, row.conversation_id]
+      );
+    }
+    res.json({ success: true, ended: ended.rows.length });
+  } catch (error) {
+    console.error('Flow monitor end-filtered error:', error);
+    res.status(500).json({ error: 'Erro ao encerrar as execuções' });
   }
 });
 

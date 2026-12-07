@@ -68,6 +68,21 @@ const FILTERS: { value: 'pending' | MonitorStatus | 'all'; label: string }[] = [
   { value: 'all', label: 'Todos' },
 ];
 
+// Dia local (AAAA-MM-DD) deslocado em N dias a partir de hoje
+const dayOffset = (n: number) => {
+  const d = new Date();
+  d.setDate(d.getDate() + n);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
+
+const DAY_PRESETS: { key: string; label: string; range: () => [string, string] }[] = [
+  { key: 'today', label: 'Hoje', range: () => [dayOffset(0), dayOffset(0)] },
+  { key: 'yesterday', label: 'Ontem', range: () => [dayOffset(-1), dayOffset(-1)] },
+  { key: '7d', label: 'Últimos 7 dias', range: () => [dayOffset(-6), dayOffset(0)] },
+  { key: 'older7', label: 'Mais antigos que 7 dias', range: () => ['', dayOffset(-7)] },
+  { key: 'older30', label: 'Mais antigos que 30 dias', range: () => ['', dayOffset(-30)] },
+];
+
 const fmt = (iso: string | null) =>
   iso ? new Date(iso).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
 
@@ -91,6 +106,9 @@ export function FlowMonitorDialog({ open, onOpenChange, flow, canManage }: FlowM
   const [filter, setFilter] = useState<(typeof FILTERS)[number]['value']>('pending');
   const [campaignId, setCampaignId] = useState('all');
   const [search, setSearch] = useState('');
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
+  const [confirmEndFiltered, setConfirmEndFiltered] = useState(false);
   const [data, setData] = useState<MonitorResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [expanded, setExpanded] = useState<string | null>(null);
@@ -106,13 +124,15 @@ export function FlowMonitorDialog({ open, onOpenChange, flow, canManage }: FlowM
       if (filter !== 'all') params.set('status', filter);
       if (campaignId !== 'all') params.set('campaign_id', campaignId);
       if (search.trim()) params.set('search', search.trim());
+      if (dateFrom) params.set('date_from', dateFrom);
+      if (dateTo) params.set('date_to', dateTo);
       setData(await api<MonitorResponse>(`/api/flows/monitor/sessions?${params.toString()}`));
     } catch (e: any) {
       toast.error(e?.message || 'Erro ao carregar o acompanhamento');
     } finally {
       setLoading(false);
     }
-  }, [flow?.id, filter, campaignId, search]);
+  }, [flow?.id, filter, campaignId, search, dateFrom, dateTo]);
 
   useEffect(() => {
     if (!open) return;
@@ -160,6 +180,35 @@ export function FlowMonitorDialog({ open, onOpenChange, flow, canManage }: FlowM
     }
   };
 
+  const endFiltered = async () => {
+    setConfirmEndFiltered(false);
+    try {
+      const r = await api<{ ended: number }>(`/api/flows/monitor/end-filtered`, {
+        method: 'POST',
+        body: {
+          flow_id: flow?.id || null,
+          status: filter === 'all' ? 'pending' : filter,
+          campaign_id: campaignId !== 'all' ? campaignId : null,
+          search: search.trim() || null,
+          date_from: dateFrom || null,
+          date_to: dateTo || null,
+        },
+      });
+      toast.success(`${r.ended} execução(ões) encerrada(s)`);
+      await load();
+    } catch (e: any) {
+      toast.error(e?.message || 'Não foi possível encerrar');
+    }
+  };
+
+  const applyPreset = (p: (typeof DAY_PRESETS)[number]) => {
+    const [from, to] = p.range();
+    setDateFrom(from);
+    setDateTo(to);
+  };
+  const activePreset = DAY_PRESETS.find((p) => { const [a, b] = p.range(); return a === dateFrom && b === dateTo; })?.key;
+  const hasDayFilter = !!(dateFrom || dateTo);
+
   const counts = data?.counts;
   const pendingTotal = counts ? counts.scheduled + counts.waiting_reply + counts.waiting_input + counts.running + counts.stuck : 0;
   const countFor = (v: string) => {
@@ -168,6 +217,12 @@ export function FlowMonitorDialog({ open, onOpenChange, flow, canManage }: FlowM
     if (v === 'all') return pendingTotal + counts.finished;
     return counts[v as MonitorStatus];
   };
+  // Ativos que o botão "Encerrar" em lote atingiria com os filtros atuais
+  const activeInFilter = !counts ? 0 : filter === 'finished' ? 0 : filter === 'pending' || filter === 'all' ? pendingTotal : counts[filter];
+  const dayLabel = dateFrom && dateTo && dateFrom === dateTo ? `do dia ${dateFrom.split('-').reverse().join('/')}`
+    : dateFrom && dateTo ? `de ${dateFrom.split('-').reverse().join('/')} a ${dateTo.split('-').reverse().join('/')}`
+    : dateTo ? `iniciadas até ${dateTo.split('-').reverse().join('/')}`
+    : dateFrom ? `iniciadas desde ${dateFrom.split('-').reverse().join('/')}` : '';
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -194,6 +249,23 @@ export function FlowMonitorDialog({ open, onOpenChange, flow, canManage }: FlowM
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <span className="text-sm text-muted-foreground">Início:</span>
+          {DAY_PRESETS.map((p) => (
+            <Badge key={p.key} variant={activePreset === p.key ? 'default' : 'outline'} className="cursor-pointer" onClick={() => applyPreset(p)}>
+              {p.label}
+            </Badge>
+          ))}
+          <div className="flex items-center gap-1">
+            <Input type="date" className="h-8 w-[150px]" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} aria-label="De" />
+            <span className="text-sm text-muted-foreground">até</span>
+            <Input type="date" className="h-8 w-[150px]" value={dateTo} onChange={(e) => setDateTo(e.target.value)} aria-label="Até" />
+          </div>
+          {hasDayFilter && (
+            <Button variant="ghost" size="sm" onClick={() => { setDateFrom(''); setDateTo(''); }}>Limpar datas</Button>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
           <div className="relative flex-1 min-w-[200px]">
             <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
             <Input className="pl-8" placeholder="Buscar contato ou telefone" value={search} onChange={(e) => setSearch(e.target.value)} />
@@ -210,6 +282,11 @@ export function FlowMonitorDialog({ open, onOpenChange, flow, canManage }: FlowM
           <Button variant="outline" size="sm" onClick={load} disabled={loading}>
             {loading ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <RefreshCw className="h-4 w-4 mr-2" />}Atualizar
           </Button>
+          {canManage && activeInFilter > 0 && (hasDayFilter || campaignId !== 'all' || search.trim() || filter !== 'pending') && (
+            <Button variant="outline" size="sm" className="text-destructive" onClick={() => setConfirmEndFiltered(true)}>
+              <Square className="h-4 w-4 mr-2" />Encerrar {activeInFilter} deste filtro
+            </Button>
+          )}
           {canManage && (counts?.stuck ?? 0) > 0 && (
             <Button variant="outline" size="sm" className="text-destructive" onClick={() => setConfirmStuck(true)}>
               <Square className="h-4 w-4 mr-2" />Encerrar parados ({counts!.stuck})
@@ -297,6 +374,22 @@ export function FlowMonitorDialog({ open, onOpenChange, flow, canManage }: FlowM
             </TableBody>
           </Table>
         </div>
+
+        <AlertDialog open={confirmEndFiltered} onOpenChange={setConfirmEndFiltered}>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>Encerrar {activeInFilter} execução(ões)?</AlertDialogTitle>
+              <AlertDialogDescription>
+                Vale para as execuções ainda ativas que aparecem neste filtro{dayLabel ? ` (${dayLabel})` : ''}{filter !== 'pending' && filter !== 'all' ? `, situação "${STATUS_INFO[filter as MonitorStatus]?.label}"` : ''}{campaignId !== 'all' ? ', no disparo escolhido' : ''}{search.trim() ? `, busca "${search.trim()}"` : ''}.
+                Os envios agendados e os lembretes de "não respondeu" delas não serão mais feitos. As mensagens que já saíram não mudam.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel>Cancelar</AlertDialogCancel>
+              <AlertDialogAction onClick={endFiltered} className="bg-destructive hover:bg-destructive/90">Encerrar</AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
 
         <AlertDialog open={confirmStuck} onOpenChange={setConfirmStuck}>
           <AlertDialogContent>
