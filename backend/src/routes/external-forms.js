@@ -1532,7 +1532,6 @@ router.post('/public/:slug/submit', async (req, res) => {
              FROM flow_sessions
             WHERE conversation_id = $1
               AND flow_id = $2
-              AND is_active = true
             ORDER BY started_at DESC
             LIMIT 1`,
           [conversationId, flowIdToTrigger]

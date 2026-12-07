@@ -4303,6 +4303,25 @@ const migrationSteps = [
     ALTER TABLE flow_sessions ADD COLUMN IF NOT EXISTS wait_reply_variable TEXT DEFAULT NULL;
     CREATE INDEX IF NOT EXISTS idx_flow_sessions_wait_reply ON flow_sessions (wait_reply_expires_at) WHERE is_active = true AND wait_reply_expires_at IS NOT NULL;
   `, critical: false },
+  { name: 'Flow Sessions Persistent Delay And Log', sql: `
+    ALTER TABLE flow_sessions ADD COLUMN IF NOT EXISTS resume_at TIMESTAMPTZ DEFAULT NULL;
+    ALTER TABLE flow_sessions ADD COLUMN IF NOT EXISTS campaign_id UUID DEFAULT NULL;
+    CREATE INDEX IF NOT EXISTS idx_flow_sessions_resume_at ON flow_sessions (resume_at) WHERE is_active = true AND resume_at IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_flow_sessions_campaign ON flow_sessions (campaign_id) WHERE campaign_id IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS flow_session_events (
+      id BIGSERIAL PRIMARY KEY,
+      flow_id UUID,
+      conversation_id UUID,
+      type VARCHAR(40) NOT NULL,
+      node_id VARCHAR(100),
+      node_type VARCHAR(40),
+      node_name TEXT,
+      message TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_flow_session_events_conv ON flow_session_events (conversation_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_flow_session_events_flow ON flow_session_events (flow_id, created_at DESC);
+  `, critical: false },
   { name: 'Access Groups', sql: `
     CREATE TABLE IF NOT EXISTS access_groups (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

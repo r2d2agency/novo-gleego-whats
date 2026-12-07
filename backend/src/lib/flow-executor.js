@@ -30,6 +30,47 @@ export function addExecutionLog(conversationId, entry) {
     const keys = Array.from(executionLogs.keys());
     executionLogs.delete(keys[keys.length - 1]);
   }
+  // Guarda no banco o que importa para acompanhar o fluxo depois de um reinício.
+  if (entry.type !== 'transition') {
+    query(
+      `INSERT INTO flow_session_events (flow_id, conversation_id, type, node_id, node_type, node_name, message)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [entry.flowId || null, conversationId || null, String(entry.type || 'info').slice(0, 40),
+       entry.nodeId || null, entry.nodeType || null, entry.nodeName || null, entry.message || null]
+    ).catch(err => console.log('Flow executor: could not persist log:', err.message));
+  }
+}
+
+// Atrasos até este limite esperam na hora; acima disso viram agendamento no banco,
+// para sobreviver a um reinício do servidor e não travar o disparo.
+const INLINE_DELAY_MAX_MS = 60 * 1000;
+
+/**
+ * Pause the session until a moment in the future: the scheduler resumes it
+ * from the node after the delay.
+ */
+async function pauseFlowSession(flowId, conversationId, delayNode, outgoingEdges, variables, pauseMs) {
+  const nextNodeId = outgoingEdges[0]?.target_node_id;
+  if (!nextNodeId) {
+    await completeFlowSession(conversationId);
+    return { success: true, flowComplete: true };
+  }
+  const resumeAt = new Date(Date.now() + pauseMs);
+  await query(
+    `UPDATE flow_sessions
+     SET current_node_id = $1, variables = $2, resume_at = $3, updated_at = NOW()
+     WHERE conversation_id = $4 AND flow_id = $5 AND is_active = true`,
+    [nextNodeId, JSON.stringify(variables), resumeAt.toISOString(), conversationId, flowId]
+  );
+  addExecutionLog(conversationId, {
+    type: 'scheduled',
+    flowId,
+    nodeId: delayNode.node_id,
+    nodeType: 'delay',
+    nodeName: delayNode.name || delayNode.node_id,
+    message: `Próximo passo agendado para ${resumeAt.toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' })}`,
+  });
+  return { success: true, paused: true, resumeAt: resumeAt.toISOString(), currentNode: nextNodeId };
 }
 
 /**
@@ -66,7 +107,7 @@ export function clearExecutionLogs(conversationId = null) {
  * @param {string} startNodeId - The node ID to start from (default: 'start')
  * @param {object} initialVariables - Optional initial variables to inject (for campaigns)
  */
-export async function executeFlow(flowId, conversationId, startNodeId = 'start', initialVariables = {}) {
+export async function executeFlow(flowId, conversationId, startNodeId = 'start', initialVariables = {}, options = {}) {
   try {
     console.log(`Flow executor: Starting flow ${flowId} for conversation ${conversationId}`);
     
@@ -219,17 +260,21 @@ export async function executeFlow(flowId, conversationId, startNodeId = 'start',
     try {
       await query(
         `INSERT INTO flow_sessions (
-          flow_id, conversation_id, contact_phone, current_node_id, is_active, started_by
-        ) VALUES ($1, $2, $3, 'start', true, $4)
+          flow_id, conversation_id, contact_phone, current_node_id, is_active, started_by, campaign_id
+        ) VALUES ($1, $2, $3, 'start', true, $4, $5)
         ON CONFLICT (conversation_id) WHERE is_active = true
         DO UPDATE SET
           flow_id = $1,
           current_node_id = 'start',
           started_at = NOW(),
           started_by = $4,
-          variables = '{}'`,
+          campaign_id = $5,
+          variables = '{}',
+          resume_at = NULL,
+          wait_reply_expires_at = NULL,
+          wait_reply_variable = NULL`,
         // started_by can be null for system/keyword triggers
-        [flowId, conversationId, conversation.contact_phone, null]
+        [flowId, conversationId, conversation.contact_phone, null, options.campaignId || null]
       );
 
       // Ensure initial variables are present (update after upsert)
@@ -241,6 +286,7 @@ export async function executeFlow(flowId, conversationId, startNodeId = 'start',
       );
 
       console.log(`Flow executor: Flow session ensured for conversation ${conversationId}`);
+      addExecutionLog(conversationId, { type: 'flow_start', flowId, message: 'Fluxo iniciado' });
     } catch (sessionError) {
       console.log('Flow executor: flow_sessions table missing or incompatible, skipping session creation:', sessionError.message);
     }
@@ -317,7 +363,7 @@ export async function executeFlow(flowId, conversationId, startNodeId = 'start',
           nodeId: node.node_id,
           nodeType: node.node_type,
           step: processedNodes,
-          message: `Aguardando entrada do usuário`,
+          message: node.node_type === 'wait_reply' ? 'Aguardando resposta do contato' : 'Aguardando o contato responder',
           variables: { ...variables },
         });
         // Update session with current state
@@ -327,6 +373,11 @@ export async function executeFlow(flowId, conversationId, startNodeId = 'start',
 
       // Get next node
       const outgoingEdges = edgeMap.get(currentNodeId) || [];
+
+      // Long delay: schedule the rest instead of holding it in memory
+      if (result.pauseMs) {
+        return await pauseFlowSession(flowId, conversationId, node, outgoingEdges, variables, result.pauseMs);
+      }
       
       if (outgoingEdges.length === 0) {
         // No more nodes - flow complete
@@ -376,6 +427,10 @@ export async function executeFlow(flowId, conversationId, startNodeId = 'start',
     if (processedNodes === 0) {
       return { success: false, error: 'Fluxo não processou nenhum nó executável' };
     }
+
+    // Fluxo chegou ao fim sem esperar nada: encerra a sessão, senão a próxima
+    // resposta do contato faria o fluxo rodar de novo do começo.
+    await completeFlowSession(conversationId);
 
     return { success: true, nodesProcessed: processedNodes };
   } catch (error) {
@@ -435,6 +490,10 @@ async function processNode(node, connection, phone, variables, conversationId) {
           }
         }
 
+        if (delayMs > INLINE_DELAY_MAX_MS) {
+          console.log(`Flow executor: Delay node scheduling ${delayMs}ms (unit=${unit})`);
+          return { success: true, pauseMs: delayMs };
+        }
         console.log(`Flow executor: Delay node waiting ${delayMs}ms (unit=${unit})`);
         await sleep(delayMs);
         return { success: true };
@@ -1106,6 +1165,17 @@ export async function continueFlowWithInput(conversationId, userInput) {
       ? JSON.parse(session.variables || '{}') 
       : (session.variables || {});
 
+    // O fluxo está num atraso agendado: a resposta não pula a espera.
+    if (session.resume_at) {
+      addExecutionLog(conversationId, {
+        type: 'reply_during_delay',
+        flowId,
+        nodeId: currentNodeId,
+        message: 'Contato respondeu durante um atraso; o fluxo segue no horário agendado',
+      });
+      return { success: true, paused: true };
+    }
+
     console.log(`Flow executor: Resuming from node ${currentNodeId}`, variables);
     addExecutionLog(conversationId, {
       type: 'continue_input',
@@ -1157,6 +1227,14 @@ export async function continueFlowWithInput(conversationId, userInput) {
         [conversationId]
       );
       console.log('Flow executor: Wait reply - user responded, following "replied" handle');
+      addExecutionLog(conversationId, {
+        type: 'replied',
+        flowId,
+        nodeId: currentNodeId,
+        nodeType: 'wait_reply',
+        nodeName: currentNode.name || currentNodeId,
+        message: 'Contato respondeu',
+      });
     } else if (currentNode.node_type === 'menu') {
       // Match user input to menu options
       const options = content.options || [];
@@ -1427,7 +1505,7 @@ async function resumeFlowFromNode(flowId, conversationId, startNodeId, variables
           nodeId: node.node_id,
           nodeType: node.node_type,
           step: processedNodes,
-          message: `Aguardando entrada do usuário`,
+          message: node.node_type === 'wait_reply' ? 'Aguardando resposta do contato' : 'Aguardando o contato responder',
           variables: { ...variables },
           resumed: true,
         });
@@ -1437,6 +1515,11 @@ async function resumeFlowFromNode(flowId, conversationId, startNodeId, variables
 
       // Get next node
       const outgoingEdges = edgeMap.get(currentNodeId) || [];
+
+      // Long delay: schedule the rest instead of holding it in memory
+      if (result.pauseMs) {
+        return await pauseFlowSession(flowId, conversationId, node, outgoingEdges, variables, result.pauseMs);
+      }
       
       if (outgoingEdges.length === 0) {
         console.log('Flow executor: No more edges, flow complete');

@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { FlowEditorFullscreen } from '@/components/flows/FlowEditorFullscreen';
 import { FlowExecutionLogs } from '@/components/flows/FlowExecutionLogs';
+import { FlowMonitorDialog } from '@/components/flows/FlowMonitorDialog';
 import { api } from '@/lib/api';
 
 export default function Fluxos() {
@@ -53,6 +54,9 @@ export default function Fluxos() {
     category_id: '' as string
   });
   const [logsExpanded, setLogsExpanded] = useState(false);
+  const [monitorOpen, setMonitorOpen] = useState(false);
+  const [monitorFlow, setMonitorFlow] = useState<{ id: string; name: string } | null>(null);
+  const openMonitor = (flow: { id: string; name: string } | null) => { setMonitorFlow(flow); setMonitorOpen(true); };
 
   const { user, isLoading: authLoading } = useAuth();
   const { loading, error, getFlows, createFlow, updateFlow, deleteFlow, toggleFlow, duplicateFlow, getCategories, createCategory, deleteCategory, getFlowMembers, saveFlowMembers } = useFlows();
@@ -340,6 +344,10 @@ export default function Fluxos() {
           <Card><CardContent className="pt-6"><div className="flex items-center gap-4"><div className="p-3 rounded-lg bg-orange-500/10"><Clock className="h-5 w-5 text-orange-500" /></div><div><p className="text-2xl font-bold">{flows.filter(f => f.is_draft).length}</p><p className="text-sm text-muted-foreground">Rascunhos</p></div></div></CardContent></Card>
         </div>
 
+        <Button variant="outline" className="w-full justify-start" onClick={() => openMonitor(null)}>
+          <Clock className="h-4 w-4 mr-2" />Acompanhamento: quem está aguardando, envios agendados e parados
+        </Button>
+
         {/* Execution Logs */}
         <Collapsible open={logsExpanded} onOpenChange={setLogsExpanded}>
           <CollapsibleTrigger asChild>
@@ -418,6 +426,7 @@ export default function Fluxos() {
                           <Button className="flex-1" onClick={() => handleOpenEditor(flow)}>
                             <Play className="h-4 w-4 mr-2" />Editar Fluxo
                           </Button>
+                          <Button variant="outline" size="icon" onClick={() => openMonitor(flow)} title="Acompanhamento"><Activity className="h-4 w-4" /></Button>
                           <Button variant="outline" size="icon" onClick={() => handleOpenEdit(flow)} title="Configurações"><Pencil className="h-4 w-4" /></Button>
                           <Button variant="outline" size="icon" onClick={() => handleOpenMembers(flow)} title="Membros"><Users className="h-4 w-4" /></Button>
                           <Button variant="outline" size="icon" onClick={() => handleDuplicate(flow)} title="Duplicar"><Copy className="h-4 w-4" /></Button>
@@ -450,6 +459,8 @@ export default function Fluxos() {
           ))
         )}
       </div>
+
+      <FlowMonitorDialog open={monitorOpen} onOpenChange={setMonitorOpen} flow={monitorFlow} canManage={canManageFlows} />
 
       {/* Edit Dialog */}
       <Dialog open={editDialogOpen} onOpenChange={setEditDialogOpen}>

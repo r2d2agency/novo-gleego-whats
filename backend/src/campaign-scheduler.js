@@ -564,7 +564,7 @@ export async function executeCampaignMessages() {
           };
 
           // Execute flow
-          const flowResult = await executeFlow(msg.flow_id, conversationId, 'start', initialVariables);
+          const flowResult = await executeFlow(msg.flow_id, conversationId, 'start', initialVariables, { campaignId: msg.campaign_id });
           
           if (flowResult.success !== false) {
             await query(

@@ -75,6 +75,209 @@ async function resolveCategoryOrgRole(categoryId, userId) {
 }
 
 // ============================================
+// FLOW MONITOR (who is waiting, what is scheduled, what is stuck)
+// ============================================
+
+// Sessions with no wait that have not moved for this long are shown as stuck
+const STUCK_AFTER = "INTERVAL '10 minutes'";
+
+const SESSION_STATUS_SQL = `
+  CASE
+    WHEN NOT fs.is_active THEN 'finished'
+    WHEN fs.resume_at IS NOT NULL THEN 'scheduled'
+    WHEN fs.wait_reply_expires_at IS NOT NULL THEN 'waiting_reply'
+    WHEN n.node_type IN ('menu', 'input') THEN 'waiting_input'
+    WHEN fs.updated_at > NOW() - ${STUCK_AFTER} THEN 'running'
+    ELSE 'stuck'
+  END`;
+
+const MONITOR_STATUSES = ['scheduled', 'waiting_reply', 'waiting_input', 'running', 'stuck', 'finished'];
+
+router.get('/monitor/sessions', async (req, res) => {
+  try {
+    const org = await getUserOrganization(req.userId);
+    if (!org) return res.status(403).json({ error: 'Acesso negado' });
+
+    const { flow_id: flowId, campaign_id: campaignId, status, search } = req.query;
+    const limit = Math.min(Math.max(parseInt(req.query.limit) || 300, 1), 1000);
+
+    const params = [org.organization_id];
+    const where = [`f.organization_id = $1`, `(fs.is_active OR fs.started_at > NOW() - INTERVAL '30 days')`];
+    if (flowId) { params.push(flowId); where.push(`fs.flow_id = $${params.length}::uuid`); }
+    if (campaignId) { params.push(campaignId); where.push(`fs.campaign_id = $${params.length}::uuid`); }
+    if (search) {
+      params.push(`%${String(search).trim()}%`);
+      where.push(`(c.contact_name ILIKE $${params.length} OR fs.contact_phone ILIKE $${params.length})`);
+    }
+
+    const base = `
+      FROM flow_sessions fs
+      JOIN flows f ON f.id = fs.flow_id
+      LEFT JOIN conversations c ON c.id = fs.conversation_id
+      LEFT JOIN flow_nodes n ON n.flow_id = fs.flow_id AND n.node_id = fs.current_node_id
+      LEFT JOIN campaigns cp ON cp.id = fs.campaign_id
+      WHERE ${where.join(' AND ')}`;
+
+    const countsResult = await query(
+      `SELECT ${SESSION_STATUS_SQL} AS status, COUNT(*)::int AS total ${base} GROUP BY 1`,
+      params
+    );
+    const counts = Object.fromEntries(MONITOR_STATUSES.map(s => [s, 0]));
+    countsResult.rows.forEach(r => { counts[r.status] = r.total; });
+
+    const campaignsResult = await query(
+      `SELECT DISTINCT cp.id, cp.name
+       FROM flow_sessions fs
+       JOIN flows f ON f.id = fs.flow_id
+       JOIN campaigns cp ON cp.id = fs.campaign_id
+       WHERE f.organization_id = $1 AND fs.started_at > NOW() - INTERVAL '30 days'
+         AND ($2::uuid IS NULL OR fs.flow_id = $2::uuid)
+       ORDER BY cp.name`,
+      [org.organization_id, flowId || null]
+    );
+
+    let statusFilter = '';
+    if (status === 'pending') statusFilter = `AND fs.is_active`;
+    else if (MONITOR_STATUSES.includes(status)) {
+      params.push(status);
+      statusFilter = `AND ${SESSION_STATUS_SQL} = $${params.length}`;
+    }
+
+    const rows = await query(
+      `SELECT fs.id, fs.flow_id, f.name AS flow_name, fs.conversation_id,
+              COALESCE(NULLIF(c.contact_name, ''), fs.contact_phone) AS contact_name, fs.contact_phone,
+              fs.campaign_id, cp.name AS campaign_name,
+              fs.current_node_id, n.node_type, COALESCE(NULLIF(n.name, ''), n.node_type, fs.current_node_id) AS node_name,
+              fs.is_active, fs.started_at, fs.ended_at, fs.updated_at,
+              fs.wait_reply_expires_at, fs.resume_at,
+              ${SESSION_STATUS_SQL} AS status,
+              (SELECT e.message FROM flow_session_events e
+                WHERE e.conversation_id = fs.conversation_id AND e.created_at >= fs.started_at - INTERVAL '1 minute'
+                ORDER BY e.created_at DESC, e.id DESC LIMIT 1) AS last_event
+       ${base} ${statusFilter}
+       ORDER BY COALESCE(fs.resume_at, fs.wait_reply_expires_at) ASC NULLS LAST, fs.started_at DESC
+       LIMIT ${limit}`,
+      params
+    );
+
+    res.json({ sessions: rows.rows, counts, campaigns: campaignsResult.rows });
+  } catch (error) {
+    console.error('Flow monitor sessions error:', error);
+    res.status(500).json({ error: 'Erro ao buscar o acompanhamento do fluxo' });
+  }
+});
+
+async function findOrgSession(sessionId, organizationId) {
+  const result = await query(
+    `SELECT fs.* FROM flow_sessions fs
+     JOIN flows f ON f.id = fs.flow_id
+     WHERE fs.id = $1 AND f.organization_id = $2`,
+    [sessionId, organizationId]
+  );
+  return result.rows[0] || null;
+}
+
+router.get('/monitor/sessions/:sessionId/events', async (req, res) => {
+  try {
+    const org = await getUserOrganization(req.userId);
+    if (!org) return res.status(403).json({ error: 'Acesso negado' });
+    const session = await findOrgSession(req.params.sessionId, org.organization_id);
+    if (!session) return res.status(404).json({ error: 'Execução não encontrada' });
+
+    const events = await query(
+      `SELECT id, type, node_id, node_type, node_name, message, created_at
+       FROM flow_session_events
+       WHERE conversation_id = $1 AND created_at >= $2::timestamptz - INTERVAL '1 minute'
+         AND ($3::timestamptz IS NULL OR created_at <= $3::timestamptz + INTERVAL '1 minute')
+       ORDER BY created_at ASC, id ASC
+       LIMIT 500`,
+      [session.conversation_id, session.started_at, session.ended_at]
+    );
+    res.json({ events: events.rows });
+  } catch (error) {
+    console.error('Flow monitor events error:', error);
+    res.status(500).json({ error: 'Erro ao buscar o histórico' });
+  }
+});
+
+// Run the next step now (scheduled delay or "no reply" path) instead of waiting
+router.post('/monitor/sessions/:sessionId/run-now', async (req, res) => {
+  try {
+    const org = await getUserOrganization(req.userId);
+    if (!org || !isAdmin(org.role)) return res.status(403).json({ error: 'Sem permissão' });
+    const session = await findOrgSession(req.params.sessionId, org.organization_id);
+    if (!session || !session.is_active) return res.status(404).json({ error: 'Execução não está ativa' });
+
+    const result = await query(
+      `UPDATE flow_sessions
+       SET resume_at = CASE WHEN resume_at IS NOT NULL THEN NOW() ELSE NULL END,
+           wait_reply_expires_at = CASE WHEN wait_reply_expires_at IS NOT NULL THEN NOW() ELSE NULL END
+       WHERE id = $1 AND is_active = true AND (resume_at IS NOT NULL OR wait_reply_expires_at IS NOT NULL)
+       RETURNING id`,
+      [session.id]
+    );
+    if (!result.rows.length) return res.status(400).json({ error: 'Esta execução não tem nada agendado' });
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Flow monitor run-now error:', error);
+    res.status(500).json({ error: 'Erro ao antecipar o próximo passo' });
+  }
+});
+
+router.post('/monitor/sessions/:sessionId/end', async (req, res) => {
+  try {
+    const org = await getUserOrganization(req.userId);
+    if (!org || !isAdmin(org.role)) return res.status(403).json({ error: 'Sem permissão' });
+    const session = await findOrgSession(req.params.sessionId, org.organization_id);
+    if (!session) return res.status(404).json({ error: 'Execução não encontrada' });
+
+    await query(
+      `UPDATE flow_sessions
+       SET is_active = false, ended_at = NOW(), resume_at = NULL, wait_reply_expires_at = NULL, wait_reply_variable = NULL
+       WHERE id = $1 AND is_active = true`,
+      [session.id]
+    );
+    await query(
+      `INSERT INTO flow_session_events (flow_id, conversation_id, type, message) VALUES ($1, $2, 'ended_manually', 'Encerrado manualmente')`,
+      [session.flow_id, session.conversation_id]
+    );
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Flow monitor end error:', error);
+    res.status(500).json({ error: 'Erro ao encerrar' });
+  }
+});
+
+// End every stuck session (optionally of one flow)
+router.post('/monitor/end-stuck', async (req, res) => {
+  try {
+    const org = await getUserOrganization(req.userId);
+    if (!org || !isAdmin(org.role)) return res.status(403).json({ error: 'Sem permissão' });
+    const flowId = req.body?.flow_id || null;
+
+    const result = await query(
+      `UPDATE flow_sessions fs
+       SET is_active = false, ended_at = NOW()
+       FROM flows f
+       WHERE f.id = fs.flow_id AND f.organization_id = $1
+         AND ($2::uuid IS NULL OR fs.flow_id = $2::uuid)
+         AND fs.is_active = true AND fs.resume_at IS NULL AND fs.wait_reply_expires_at IS NULL
+         AND fs.updated_at <= NOW() - ${STUCK_AFTER}
+         AND NOT EXISTS (
+           SELECT 1 FROM flow_nodes n
+           WHERE n.flow_id = fs.flow_id AND n.node_id = fs.current_node_id AND n.node_type IN ('menu', 'input')
+         )
+       RETURNING fs.id`,
+      [org.organization_id, flowId]
+    );
+    res.json({ success: true, ended: result.rows.length });
+  } catch (error) {
+    console.error('Flow monitor end-stuck error:', error);
+    res.status(500).json({ error: 'Erro ao encerrar as execuções paradas' });
+  }
+});
+
+// ============================================
 // FLOW CATEGORIES
 // ============================================
 
