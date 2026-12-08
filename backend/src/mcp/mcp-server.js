@@ -138,7 +138,7 @@ async function handleMessage(ctx, msg) {
 
 function unauthorized(res) {
   res.set('WWW-Authenticate', 'Bearer realm="gleego-crm", error="invalid_token"');
-  return res.status(401).json(rpcError(null, -32001, 'Token inválido ou revogado. Gere um novo em Configurações > IA > Acesso do Claude.'));
+  return res.status(401).json(rpcError(null, -32001, 'Token inválido ou revogado. Gere um novo em Minha Conta > Ajustes > aba IA > Acesso do Claude ao CRM.'));
 }
 
 router.post('/', async (req, res) => {
