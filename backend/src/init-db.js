@@ -4322,6 +4322,36 @@ const migrationSteps = [
     CREATE INDEX IF NOT EXISTS idx_flow_session_events_conv ON flow_session_events (conversation_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_flow_session_events_flow ON flow_session_events (flow_id, created_at DESC);
   `, critical: false },
+  { name: 'CRM Carteira SDR', sql: `
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS responsible_user_id UUID REFERENCES users(id) ON DELETE SET NULL;
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS status VARCHAR(30) NOT NULL DEFAULT 'novo';
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS temperature VARCHAR(10);
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS next_action_at TIMESTAMPTZ;
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS next_action_note TEXT;
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS last_contact_at TIMESTAMPTZ;
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS last_reply_at TIMESTAMPTZ;
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS lost_reason TEXT;
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS status_changed_at TIMESTAMPTZ;
+    UPDATE crm_prospects SET status = 'convertido' WHERE converted_at IS NOT NULL AND status = 'novo';
+    CREATE INDEX IF NOT EXISTS idx_crm_prospects_org_status ON crm_prospects (organization_id, status);
+    CREATE INDEX IF NOT EXISTS idx_crm_prospects_responsible ON crm_prospects (responsible_user_id);
+    CREATE INDEX IF NOT EXISTS idx_crm_prospects_next_action ON crm_prospects (organization_id, next_action_at) WHERE next_action_at IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS crm_prospect_activities (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+      prospect_id UUID NOT NULL REFERENCES crm_prospects(id) ON DELETE CASCADE,
+      user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+      type VARCHAR(30) NOT NULL,
+      channel VARCHAR(20),
+      outcome VARCHAR(30),
+      from_value TEXT,
+      to_value TEXT,
+      notes TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_crm_prospect_activities_prospect ON crm_prospect_activities (prospect_id, created_at DESC);
+  `, critical: false },
   { name: 'Access Groups', sql: `
     CREATE TABLE IF NOT EXISTS access_groups (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

@@ -1,0 +1,209 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
+import { api } from "@/lib/api";
+
+export type ProspectStatus =
+  | "novo"
+  | "em_contato"
+  | "respondeu"
+  | "qualificado"
+  | "sem_interesse"
+  | "sem_resposta"
+  | "convertido";
+
+export type Bucket = "aguardando" | "atrasados" | "hoje" | "sem_proximo" | "novos";
+
+export const STATUS_INFO: Record<ProspectStatus, { label: string; className: string; active: boolean }> = {
+  novo: { label: "Novo", className: "bg-slate-100 text-slate-700 border-slate-200", active: true },
+  em_contato: { label: "Em contato", className: "bg-blue-50 text-blue-700 border-blue-200", active: true },
+  respondeu: { label: "Respondeu", className: "bg-amber-50 text-amber-700 border-amber-200", active: true },
+  qualificado: { label: "Qualificado", className: "bg-emerald-50 text-emerald-700 border-emerald-200", active: true },
+  sem_interesse: { label: "Sem interesse", className: "bg-rose-50 text-rose-700 border-rose-200", active: false },
+  sem_resposta: { label: "Sem resposta", className: "bg-zinc-100 text-zinc-600 border-zinc-200", active: false },
+  convertido: { label: "Virou negociação", className: "bg-green-600 text-white border-green-600", active: false },
+};
+
+export const STATUS_ORDER: ProspectStatus[] = [
+  "novo", "em_contato", "respondeu", "qualificado", "sem_interesse", "sem_resposta", "convertido",
+];
+
+export const BUCKET_INFO: Record<Bucket, { label: string; hint: string }> = {
+  aguardando: { label: "Responderam", hint: "Responderam e estão esperando o seu retorno" },
+  atrasados: { label: "Atrasados", hint: "O próximo passo era para um dia que já passou" },
+  hoje: { label: "Para hoje", hint: "Próximo passo marcado para hoje" },
+  sem_proximo: { label: "Sem próximo passo", hint: "Já foram contatados, mas não têm próximo passo marcado" },
+  novos: { label: "Novos", hint: "Ainda não foram contatados" },
+};
+
+export const BUCKET_ORDER: Bucket[] = ["aguardando", "atrasados", "hoje", "sem_proximo", "novos"];
+
+export const CHANNELS = [
+  { value: "whatsapp", label: "WhatsApp" },
+  { value: "call", label: "Ligação" },
+  { value: "email", label: "E-mail" },
+  { value: "meeting", label: "Reunião" },
+  { value: "other", label: "Outro" },
+] as const;
+
+export const OUTCOMES = [
+  { value: "sem_resposta", label: "Não respondeu" },
+  { value: "respondeu", label: "Respondeu" },
+  { value: "interessado", label: "Interessado" },
+  { value: "sem_interesse", label: "Sem interesse" },
+  { value: "outro", label: "Outro" },
+] as const;
+
+export type Temperature = "frio" | "morno" | "quente";
+
+export interface CarteiraProspect {
+  id: string;
+  name: string;
+  phone: string;
+  email?: string | null;
+  company_name?: string | null;
+  source?: string | null;
+  city?: string | null;
+  state?: string | null;
+  is_company?: boolean;
+  status: ProspectStatus;
+  temperature?: Temperature | null;
+  next_action_at?: string | null;
+  next_action_note?: string | null;
+  attempts: number;
+  last_contact_at?: string | null;
+  last_reply_at?: string | null;
+  lost_reason?: string | null;
+  converted_at?: string | null;
+  converted_deal_id?: string | null;
+  created_at: string;
+  responsible_user_id?: string | null;
+  responsible_name?: string | null;
+  awaiting_reply: boolean;
+  is_overdue: boolean | null;
+}
+
+export interface CarteiraList {
+  items: CarteiraProspect[];
+  total: number;
+  counts: Record<ProspectStatus, number>;
+  buckets: Record<Bucket, number>;
+  can_manage: boolean;
+}
+
+export interface ProspectActivity {
+  id: string;
+  type: "contact" | "reply" | "note" | "status_change" | "assigned" | "converted";
+  channel?: string | null;
+  outcome?: string | null;
+  from_value?: string | null;
+  to_value?: string | null;
+  notes?: string | null;
+  created_at: string;
+  user_name?: string | null;
+}
+
+export interface ProspectDetail {
+  prospect: CarteiraProspect;
+  activities: ProspectActivity[];
+  conversation_id: string | null;
+  can_edit: boolean;
+  can_manage: boolean;
+}
+
+export interface CarteiraFilters {
+  owner?: string;
+  status?: string;
+  bucket?: Bucket | "";
+  search?: string;
+  source?: string;
+  limit?: number;
+}
+
+function toQuery(f: CarteiraFilters) {
+  const p = new URLSearchParams();
+  Object.entries(f).forEach(([k, v]) => {
+    if (v !== undefined && v !== null && v !== "") p.set(k, String(v));
+  });
+  const s = p.toString();
+  return s ? `?${s}` : "";
+}
+
+export function useCarteira(filters: CarteiraFilters) {
+  return useQuery({
+    queryKey: ["carteira", filters],
+    queryFn: () => api<CarteiraList>(`/api/crm/carteira${toQuery(filters)}`),
+    refetchInterval: 60000,
+    placeholderData: (prev) => prev,
+  });
+}
+
+export function useProspectDetail(id: string | null) {
+  return useQuery({
+    queryKey: ["carteira", "detail", id],
+    queryFn: () => api<ProspectDetail>(`/api/crm/carteira/${id}`),
+    enabled: !!id,
+  });
+}
+
+export function useOrgUsers() {
+  return useQuery({
+    queryKey: ["crm-owner-options"],
+    queryFn: () => api<Array<{ id: string; name: string }>>("/api/crm/map-users"),
+    staleTime: 60000,
+  });
+}
+
+export interface ContactPayload {
+  channel: string;
+  outcome?: string;
+  notes?: string;
+  next_action_at?: string | null;
+  next_action_note?: string;
+  lost_reason?: string;
+  temperature?: Temperature;
+}
+
+export function useCarteiraMutations() {
+  const qc = useQueryClient();
+  const refresh = () => {
+    qc.invalidateQueries({ queryKey: ["carteira"] });
+    qc.invalidateQueries({ queryKey: ["crm-prospects"] });
+  };
+  const onError = (e: Error) => toast.error(e.message || "Não foi possível salvar");
+
+  const registerContact = useMutation({
+    mutationFn: ({ id, ...body }: ContactPayload & { id: string }) =>
+      api<{ prospect: CarteiraProspect }>(`/api/crm/carteira/${id}/contato`, { method: "POST", body }),
+    onSuccess: () => {
+      refresh();
+      toast.success("Contato registrado");
+    },
+    onError,
+  });
+
+  const update = useMutation({
+    mutationFn: ({ id, ...body }: Record<string, unknown> & { id: string }) =>
+      api<{ prospect: CarteiraProspect }>(`/api/crm/carteira/${id}`, { method: "PATCH", body }),
+    onSuccess: refresh,
+    onError,
+  });
+
+  const distribute = useMutation({
+    mutationFn: (body: { user_ids: string[]; prospect_ids?: string[]; only_unassigned?: boolean }) =>
+      api<{ assigned: number; per_user: Array<{ name: string; count: number }> }>(
+        "/api/crm/carteira/distribuir",
+        { method: "POST", body }
+      ),
+    onSuccess: (r) => {
+      refresh();
+      toast.success(
+        r.assigned === 0
+          ? "Nenhum contato para distribuir"
+          : `${r.assigned} contatos distribuídos: ${r.per_user.map((u) => `${u.name} (${u.count})`).join(", ")}`
+      );
+    },
+    onError,
+  });
+
+  return { registerContact, update, distribute };
+}

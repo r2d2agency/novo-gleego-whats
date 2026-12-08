@@ -99,7 +99,7 @@ const getNavSections = (hasConnections: boolean): NavSection[] => [
     moduleKey: 'crm',
     items: [
       { name: "Negociações", href: "/crm/negociacoes", icon: Kanban, pageKey: 'crm_negociacoes' },
-      { name: "Prospects", href: "/crm/prospects", icon: UserPlus, pageKey: 'crm_prospects' },
+      { name: "Carteira (SDR)", href: "/crm/prospects", icon: UserPlus, pageKey: 'crm_prospects' },
       { name: "Empresas", href: "/crm/empresas", icon: Building2, pageKey: 'crm_empresas' },
       { name: "Catálogo", href: "/crm/catalogo", icon: Package, pageKey: 'crm_catalogo', adminOnly: true },
       { name: "Projetos", href: "/projetos", icon: FolderKanban, pageKey: 'projetos', moduleKey: 'projects' },

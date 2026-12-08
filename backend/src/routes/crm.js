@@ -8,6 +8,7 @@ import { runCardActions } from '../lib/crm-card-actions.js';
 import { runStageNotifications } from '../lib/crm-notifications.js';
 import { logInfo, logError } from '../logger.js';
 import { normalizeBrazilDateTime } from '../lib/timezone.js';
+import { carryProspectToDeal } from '../lib/prospect-carteira.js';
 
 const router = express.Router();
 const publicRouter = express.Router();
@@ -147,7 +148,7 @@ async function getProposalBase(organizationId, proposalId) {
   return result.rows[0];
 }
 
-async function getUserOrg(userId) {
+export async function getUserOrg(userId) {
   const result = await query(
     `SELECT om.organization_id,
             CASE WHEN u.is_superadmin = true THEN 'owner' ELSE om.role END AS role,
@@ -3306,8 +3307,8 @@ router.post('/prospects', async (req, res) => {
     }
 
     const result = await query(
-      `INSERT INTO crm_prospects (organization_id, name, phone, source, city, state, address, zip_code, is_company, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      `INSERT INTO crm_prospects (organization_id, name, phone, source, city, state, address, zip_code, is_company, created_by, responsible_user_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10)
        RETURNING *`,
       [
         org.organization_id, 
@@ -3497,9 +3498,28 @@ router.post('/prospects/:id/convert', async (req, res) => {
     const org = await getUserOrg(req.userId);
     if (!org) return res.status(403).json({ error: 'No organization' });
 
-    const { funnel_id, title, create_company, company_name } = req.body;
+    const { funnel_id, title, create_company, company_name, owner_id } = req.body;
     if (!funnel_id) {
       return res.status(400).json({ error: 'Funnel ID is required' });
+    }
+    const funnelCheck = await query(
+      `SELECT 1 FROM crm_funnels WHERE id = $1 AND organization_id = $2`,
+      [funnel_id, org.organization_id]
+    );
+    if (funnelCheck.rows.length === 0) {
+      return res.status(400).json({ error: 'Funil não encontrado' });
+    }
+    // Vendedor que recebe o card: o escolhido na conversão ou quem está convertendo
+    let dealOwnerId = req.userId;
+    if (owner_id && owner_id !== req.userId) {
+      const ownerCheck = await query(
+        `SELECT 1 FROM organization_members WHERE organization_id = $1 AND user_id = $2`,
+        [org.organization_id, owner_id]
+      );
+      if (ownerCheck.rows.length === 0) {
+        return res.status(400).json({ error: 'Responsável não faz parte da organização' });
+      }
+      dealOwnerId = owner_id;
     }
 
     // Get prospect
@@ -3589,7 +3609,7 @@ router.post('/prospects/:id/convert', async (req, res) => {
       `INSERT INTO crm_deals (organization_id, funnel_id, stage_id, title, company_id, owner_id, source)
        VALUES ($1, $2, $3, $4, $5, $6, 'prospect')
        RETURNING id`,
-      [org.organization_id, funnel_id, stage_id, title || prospect.name, resolvedCompanyId, req.userId]
+      [org.organization_id, funnel_id, stage_id, title || prospect.name, resolvedCompanyId, dealOwnerId]
     );
     const deal_id = dealResult.rows[0].id;
 
@@ -3608,11 +3628,8 @@ router.post('/prospects/:id/convert', async (req, res) => {
       [deal_id, req.params.id, org.organization_id]
     ).catch((err) => console.error('Error transferring prospect call logs:', err.message));
 
-    // Mark prospect as converted
-    await query(
-      `UPDATE crm_prospects SET converted_at = NOW(), converted_deal_id = $1 WHERE id = $2`,
-      [deal_id, req.params.id]
-    );
+    // Marca como convertido e leva o histórico da prospecção para o card
+    await carryProspectToDeal({ organizationId: org.organization_id, prospect, dealId: deal_id, userId: req.userId });
 
     res.json({ deal_id, company_id });
   } catch (error) {
@@ -3630,6 +3647,13 @@ router.post('/prospects/bulk-convert', async (req, res) => {
     const { prospect_ids, funnel_id, create_companies } = req.body;
     if (!Array.isArray(prospect_ids) || prospect_ids.length === 0 || !funnel_id) {
       return res.status(400).json({ error: 'prospect_ids array and funnel_id are required' });
+    }
+    const funnelCheck = await query(
+      `SELECT 1 FROM crm_funnels WHERE id = $1 AND organization_id = $2`,
+      [funnel_id, org.organization_id]
+    );
+    if (funnelCheck.rows.length === 0) {
+      return res.status(400).json({ error: 'Funil não encontrado' });
     }
 
     // Get funnel first stage
@@ -3740,11 +3764,8 @@ router.post('/prospects/bulk-convert', async (req, res) => {
           [dealResult.rows[0].id, prospect_id, org.organization_id]
         ).catch((err) => console.error('Error transferring prospect call logs:', err.message));
 
-        // Mark prospect as converted
-        await query(
-          `UPDATE crm_prospects SET converted_at = NOW(), converted_deal_id = $1 WHERE id = $2`,
-          [dealResult.rows[0].id, prospect_id]
-        );
+        // Marca como convertido e leva o histórico da prospecção para o card
+        await carryProspectToDeal({ organizationId: org.organization_id, prospect, dealId: dealResult.rows[0].id, userId: req.userId });
 
         converted++;
       } catch (err) {

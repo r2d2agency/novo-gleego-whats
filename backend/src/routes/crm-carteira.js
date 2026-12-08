@@ -1,0 +1,445 @@
+import express from 'express';
+import { query } from '../db.js';
+import { authenticate } from '../middleware/auth.js';
+import { getUserOrg } from './crm.js';
+import {
+  PROSPECT_STATUSES, ACTIVE_STATUSES, STATUS_LABELS, CHANNEL_LABELS, OUTCOME_LABELS,
+  phoneKeySql, logProspectActivity, syncProspectConversations,
+} from '../lib/prospect-carteira.js';
+
+// Carteira do SDR: contatos que ainda não viraram negociação
+const router = express.Router();
+router.use(authenticate);
+
+const isManager = (role) => ['owner', 'admin', 'manager'].includes(role);
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const TODAY_START = `(date_trunc('day', NOW() AT TIME ZONE 'America/Sao_Paulo') AT TIME ZONE 'America/Sao_Paulo')`;
+const TOMORROW_START = `(${TODAY_START} + INTERVAL '1 day')`;
+const ACTIVE_SQL = `p.status IN ('novo', 'em_contato', 'respondeu', 'qualificado')`;
+
+// Grupos do "Meu dia" (um contato pode estar em mais de um)
+const BUCKETS = {
+  aguardando: `${ACTIVE_SQL} AND p.last_reply_at IS NOT NULL AND p.last_reply_at > COALESCE(p.last_contact_at, '-infinity'::timestamptz)`,
+  atrasados: `${ACTIVE_SQL} AND p.next_action_at < ${TODAY_START}`,
+  hoje: `${ACTIVE_SQL} AND p.next_action_at >= ${TODAY_START} AND p.next_action_at < ${TOMORROW_START}`,
+  sem_proximo: `${ACTIVE_SQL} AND p.next_action_at IS NULL AND p.status <> 'novo'`,
+  novos: `p.status = 'novo' AND p.next_action_at IS NULL`,
+};
+
+async function loadOrg(req, res) {
+  const org = await getUserOrg(req.userId);
+  if (!org) {
+    res.status(403).json({ error: 'Sem organização' });
+    return null;
+  }
+  return org;
+}
+
+/** Filtros comuns (responsável, situação, busca, origem) */
+function buildFilter(org, userId, q) {
+  const params = [org.organization_id];
+  const where = ['p.organization_id = $1'];
+  const owner = q.owner || 'all';
+  if (owner === 'me') {
+    params.push(userId);
+    where.push(`p.responsible_user_id = $${params.length}`);
+  } else if (owner === 'none') {
+    where.push('p.responsible_user_id IS NULL');
+  } else if (UUID_RE.test(owner)) {
+    params.push(owner);
+    where.push(`p.responsible_user_id = $${params.length}`);
+  }
+  if (q.status === 'ativos') {
+    where.push(ACTIVE_SQL);
+  } else if (q.status && PROSPECT_STATUSES.includes(q.status)) {
+    params.push(q.status);
+    where.push(`p.status = $${params.length}`);
+  }
+  if (q.source) {
+    params.push(q.source);
+    where.push(`p.source = $${params.length}`);
+  }
+  if (q.search && String(q.search).trim()) {
+    const term = String(q.search).trim();
+    params.push(`%${term}%`);
+    const i = params.length;
+    const digits = term.replace(/\D/g, '');
+    let phoneCond = '';
+    if (digits.length >= 4) {
+      params.push(`%${digits}%`);
+      phoneCond = ` OR p.phone LIKE $${params.length}`;
+    }
+    where.push(`(p.name ILIKE $${i} OR p.company_name ILIKE $${i} OR p.source ILIKE $${i} OR p.email ILIKE $${i}${phoneCond})`);
+  }
+  return { params, where };
+}
+
+const SELECT_FIELDS = `
+  p.id, p.name, p.phone, p.email, p.company_name, p.source, p.city, p.state, p.is_company,
+  p.status, p.temperature, p.next_action_at, p.next_action_note, p.attempts,
+  p.last_contact_at, p.last_reply_at, p.lost_reason, p.status_changed_at,
+  p.converted_at, p.converted_deal_id, p.created_at, p.custom_fields,
+  p.responsible_user_id, u.name AS responsible_name,
+  (${BUCKETS.aguardando}) AS awaiting_reply,
+  (${ACTIVE_SQL} AND p.next_action_at < ${TODAY_START}) AS is_overdue`;
+
+// Lista da carteira, com contagem por situação e pelos grupos do "Meu dia"
+router.get('/', async (req, res) => {
+  try {
+    const org = await loadOrg(req, res);
+    if (!org) return;
+    await syncProspectConversations(org.organization_id).catch((e) => console.error('[carteira] sync:', e.message));
+
+    const { params, where } = buildFilter(org, req.userId, req.query);
+    const baseWhere = where.join(' AND ');
+
+    // Contagens por situação ignoram o filtro de situação, para os chips mostrarem o total de cada uma
+    const noStatus = buildFilter(org, req.userId, { ...req.query, status: undefined });
+    const counts = await query(
+      `SELECT p.status, COUNT(*)::int AS n FROM crm_prospects p WHERE ${noStatus.where.join(' AND ')} GROUP BY p.status`,
+      noStatus.params
+    );
+    const bucketCounts = await query(
+      `SELECT ${Object.entries(BUCKETS).map(([k, sql]) => `COUNT(*) FILTER (WHERE ${sql})::int AS ${k}`).join(', ')}
+       FROM crm_prospects p WHERE ${noStatus.where.join(' AND ')}`,
+      noStatus.params
+    );
+
+    const bucket = BUCKETS[req.query.bucket] ? req.query.bucket : null;
+    const listWhere = bucket ? `${baseWhere} AND ${BUCKETS[bucket]}` : baseWhere;
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 100, 1), 500);
+    const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
+
+    // "Meu dia": quem respondeu primeiro, depois o mais atrasado
+    const order = bucket
+      ? `(${BUCKETS.aguardando}) DESC, p.next_action_at ASC NULLS LAST, p.last_reply_at DESC NULLS LAST, p.created_at ASC`
+      : `p.created_at DESC`;
+
+    const total = await query(`SELECT COUNT(*)::int AS n FROM crm_prospects p WHERE ${listWhere}`, params);
+    const rows = await query(
+      `SELECT ${SELECT_FIELDS}
+       FROM crm_prospects p
+       LEFT JOIN users u ON u.id = p.responsible_user_id
+       WHERE ${listWhere}
+       ORDER BY ${order}
+       LIMIT ${limit} OFFSET ${offset}`,
+      params
+    );
+
+    const statusCounts = Object.fromEntries(PROSPECT_STATUSES.map((s) => [s, 0]));
+    for (const r of counts.rows) statusCounts[r.status] = r.n;
+
+    res.json({
+      items: rows.rows,
+      total: total.rows[0].n,
+      counts: statusCounts,
+      buckets: bucketCounts.rows[0],
+      can_manage: isManager(org.role),
+    });
+  } catch (error) {
+    console.error('[carteira] list:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+async function getProspect(orgId, id) {
+  if (!UUID_RE.test(id)) return null;
+  const r = await query(
+    `SELECT ${SELECT_FIELDS}
+     FROM crm_prospects p
+     LEFT JOIN users u ON u.id = p.responsible_user_id
+     WHERE p.id = $1 AND p.organization_id = $2`,
+    [id, orgId]
+  );
+  return r.rows[0] || null;
+}
+
+function canWork(org, userId, prospect) {
+  return isManager(org.role) || !prospect.responsible_user_id || prospect.responsible_user_id === userId;
+}
+
+// Detalhe: dados, histórico de contatos e a conversa do WhatsApp, se houver
+router.get('/:id', async (req, res) => {
+  try {
+    const org = await loadOrg(req, res);
+    if (!org) return;
+    const prospect = await getProspect(org.organization_id, req.params.id);
+    if (!prospect) return res.status(404).json({ error: 'Contato não encontrado' });
+
+    const activities = await query(
+      `SELECT a.id, a.type, a.channel, a.outcome, a.from_value, a.to_value, a.notes, a.created_at, u.name AS user_name
+       FROM crm_prospect_activities a
+       LEFT JOIN users u ON u.id = a.user_id
+       WHERE a.prospect_id = $1
+       ORDER BY a.created_at DESC
+       LIMIT 200`,
+      [prospect.id]
+    );
+    const conv = await query(
+      `SELECT c.id
+       FROM conversations c
+       JOIN connections cn ON cn.id = c.connection_id
+       WHERE cn.organization_id = $1
+         AND COALESCE(c.is_group, false) = false
+         AND ${phoneKeySql("COALESCE(c.contact_phone, split_part(c.remote_jid, '@', 1))")} = ${phoneKeySql('$2')}
+       ORDER BY c.last_message_at DESC NULLS LAST
+       LIMIT 1`,
+      [org.organization_id, prospect.phone]
+    );
+
+    res.json({
+      prospect,
+      activities: activities.rows,
+      conversation_id: conv.rows[0]?.id || null,
+      can_edit: canWork(org, req.userId, prospect),
+      can_manage: isManager(org.role),
+    });
+  } catch (error) {
+    console.error('[carteira] detail:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+function parseDate(value) {
+  if (value === null || value === '') return null;
+  if (value === undefined) return undefined;
+  const d = new Date(value);
+  return Number.isNaN(d.getTime()) ? undefined : d.toISOString();
+}
+
+// Registrar um contato feito (mensagem, ligação...) e o próximo passo
+router.post('/:id/contato', async (req, res) => {
+  try {
+    const org = await loadOrg(req, res);
+    if (!org) return;
+    const prospect = await getProspect(org.organization_id, req.params.id);
+    if (!prospect) return res.status(404).json({ error: 'Contato não encontrado' });
+    if (prospect.status === 'convertido') return res.status(400).json({ error: 'Este contato já virou negociação' });
+    if (!canWork(org, req.userId, prospect)) return res.status(403).json({ error: 'Este contato é de outro responsável' });
+
+    const channel = CHANNEL_LABELS[req.body.channel] ? req.body.channel : 'other';
+    const outcome = OUTCOME_LABELS[req.body.outcome] ? req.body.outcome : null;
+    const notes = req.body.notes?.toString().trim() || null;
+    const nextAt = parseDate(req.body.next_action_at);
+    if (nextAt === undefined && req.body.next_action_at !== undefined) {
+      return res.status(400).json({ error: 'Data do próximo passo inválida' });
+    }
+    const nextNote = req.body.next_action_note?.toString().trim() || null;
+
+    let status = prospect.status;
+    if (outcome === 'sem_interesse') {
+      if (!notes && !req.body.lost_reason) return res.status(400).json({ error: 'Informe o motivo de não ter interesse' });
+      status = 'sem_interesse';
+    } else if (outcome === 'interessado') {
+      status = 'qualificado';
+    } else if (outcome === 'respondeu') {
+      if (['novo', 'em_contato', 'sem_resposta'].includes(status)) status = 'respondeu';
+    } else if (['novo', 'sem_resposta'].includes(status)) {
+      status = 'em_contato';
+    }
+    if (req.body.status && PROSPECT_STATUSES.includes(req.body.status) && req.body.status !== 'convertido') {
+      status = req.body.status;
+    }
+    const finished = !ACTIVE_STATUSES.includes(status);
+    const lostReason = status === 'sem_interesse' ? (req.body.lost_reason?.toString().trim() || notes) : null;
+    const isReply = outcome === 'respondeu' || outcome === 'interessado';
+
+    await query(
+      `UPDATE crm_prospects SET
+         attempts = attempts + 1,
+         last_contact_at = NOW(),
+         last_reply_at = CASE WHEN $8 THEN GREATEST(COALESCE(last_reply_at, '-infinity'::timestamptz), NOW() - INTERVAL '1 second') ELSE last_reply_at END,
+         status_changed_at = CASE WHEN status <> $2 THEN NOW() ELSE status_changed_at END,
+         status = $2,
+         next_action_at = $3,
+         next_action_note = $4,
+         lost_reason = COALESCE($5, lost_reason),
+         responsible_user_id = COALESCE(responsible_user_id, $6),
+         temperature = COALESCE($7, temperature),
+         updated_at = NOW()
+       WHERE id = $1`,
+      [prospect.id, status, finished ? null : (nextAt ?? null), finished ? null : nextNote, lostReason,
+       req.userId, ['frio', 'morno', 'quente'].includes(req.body.temperature) ? req.body.temperature : null, isReply]
+    );
+
+    await logProspectActivity({
+      organizationId: org.organization_id, prospectId: prospect.id, userId: req.userId,
+      type: 'contact', channel, outcome, notes,
+    });
+    if (status !== prospect.status) {
+      await logProspectActivity({
+        organizationId: org.organization_id, prospectId: prospect.id, userId: req.userId,
+        type: 'status_change', fromValue: prospect.status, toValue: status,
+      });
+    }
+    if (!prospect.responsible_user_id) {
+      const me = await query('SELECT name FROM users WHERE id = $1', [req.userId]);
+      await logProspectActivity({
+        organizationId: org.organization_id, prospectId: prospect.id, userId: req.userId,
+        type: 'assigned', toValue: me.rows[0]?.name || null,
+      });
+    }
+
+    res.json({ prospect: await getProspect(org.organization_id, prospect.id) });
+  } catch (error) {
+    console.error('[carteira] contato:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Alterar situação, temperatura, próximo passo, responsável ou adicionar nota
+router.patch('/:id', async (req, res) => {
+  try {
+    const org = await loadOrg(req, res);
+    if (!org) return;
+    const prospect = await getProspect(org.organization_id, req.params.id);
+    if (!prospect) return res.status(404).json({ error: 'Contato não encontrado' });
+    if (!canWork(org, req.userId, prospect)) return res.status(403).json({ error: 'Este contato é de outro responsável' });
+
+    const sets = [];
+    const params = [prospect.id];
+    const add = (sql, value) => { params.push(value); sets.push(sql.replace('?', `$${params.length}`)); };
+    const b = req.body || {};
+
+    let status = prospect.status;
+    if (b.status !== undefined) {
+      if (!PROSPECT_STATUSES.includes(b.status) || b.status === 'convertido') return res.status(400).json({ error: 'Situação inválida' });
+      if (prospect.status === 'convertido') return res.status(400).json({ error: 'Este contato já virou negociação' });
+      if (b.status === 'sem_interesse' && !b.lost_reason?.toString().trim() && !prospect.lost_reason) {
+        return res.status(400).json({ error: 'Informe o motivo de não ter interesse' });
+      }
+      status = b.status;
+      if (status !== prospect.status) {
+        add('status = ?', status);
+        sets.push('status_changed_at = NOW()');
+      }
+    }
+    if (b.lost_reason !== undefined) add('lost_reason = ?', b.lost_reason?.toString().trim() || null);
+    if (b.temperature !== undefined) {
+      if (b.temperature !== null && !['frio', 'morno', 'quente'].includes(b.temperature)) return res.status(400).json({ error: 'Temperatura inválida' });
+      add('temperature = ?', b.temperature);
+    }
+    if (b.next_action_at !== undefined) {
+      const d = parseDate(b.next_action_at);
+      if (d === undefined) return res.status(400).json({ error: 'Data do próximo passo inválida' });
+      add('next_action_at = ?', d);
+    }
+    if (b.next_action_note !== undefined) add('next_action_note = ?', b.next_action_note?.toString().trim() || null);
+    if (!ACTIVE_STATUSES.includes(status) && status !== prospect.status) {
+      sets.push('next_action_at = NULL');
+    }
+    for (const field of ['name', 'email', 'company_name', 'source', 'city', 'state']) {
+      if (b[field] !== undefined) {
+        if (field === 'name' && !b.name?.toString().trim()) return res.status(400).json({ error: 'Nome é obrigatório' });
+        add(`${field} = ?`, b[field]?.toString().trim() || null);
+      }
+    }
+
+    let newOwnerName = null;
+    let ownerChanged = false;
+    if (b.responsible_user_id !== undefined) {
+      const target = b.responsible_user_id || null;
+      const selfTake = target === req.userId && !prospect.responsible_user_id;
+      if (!isManager(org.role) && !selfTake) {
+        return res.status(403).json({ error: 'Só gestores podem trocar o responsável' });
+      }
+      if (target) {
+        const member = await query(
+          `SELECT u.name FROM organization_members om JOIN users u ON u.id = om.user_id
+           WHERE om.organization_id = $1 AND om.user_id = $2`,
+          [org.organization_id, target]
+        );
+        if (!member.rows[0]) return res.status(400).json({ error: 'Usuário não faz parte da organização' });
+        newOwnerName = member.rows[0].name;
+      }
+      if (target !== prospect.responsible_user_id) {
+        add('responsible_user_id = ?', target);
+        ownerChanged = true;
+      }
+    }
+
+    if (sets.length > 0) {
+      sets.push('updated_at = NOW()');
+      await query(`UPDATE crm_prospects SET ${sets.join(', ')} WHERE id = $1`, params);
+    }
+
+    const log = (data) => logProspectActivity({ organizationId: org.organization_id, prospectId: prospect.id, userId: req.userId, ...data });
+    if (status !== prospect.status) {
+      await log({ type: 'status_change', fromValue: prospect.status, toValue: status, notes: status === 'sem_interesse' ? (b.lost_reason?.toString().trim() || null) : null });
+    }
+    if (ownerChanged) await log({ type: 'assigned', fromValue: prospect.responsible_name, toValue: newOwnerName });
+    if (b.note?.toString().trim()) await log({ type: 'note', notes: b.note.toString().trim() });
+
+    res.json({ prospect: await getProspect(org.organization_id, prospect.id) });
+  } catch (error) {
+    console.error('[carteira] update:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Distribuir contatos entre os SDRs (rodízio). Só gestores.
+router.post('/distribuir', async (req, res) => {
+  try {
+    const org = await loadOrg(req, res);
+    if (!org) return;
+    if (!isManager(org.role)) return res.status(403).json({ error: 'Só gestores podem distribuir a carteira' });
+
+    const userIds = Array.isArray(req.body.user_ids) ? [...new Set(req.body.user_ids.filter((id) => UUID_RE.test(id)))] : [];
+    if (userIds.length === 0) return res.status(400).json({ error: 'Escolha pelo menos uma pessoa' });
+    const members = await query(
+      `SELECT u.id, u.name FROM organization_members om JOIN users u ON u.id = om.user_id
+       WHERE om.organization_id = $1 AND om.user_id = ANY($2::uuid[])`,
+      [org.organization_id, userIds]
+    );
+    if (members.rows.length !== userIds.length) return res.status(400).json({ error: 'Alguma pessoa escolhida não faz parte da organização' });
+    const names = Object.fromEntries(members.rows.map((m) => [m.id, m.name]));
+
+    let ids;
+    if (Array.isArray(req.body.prospect_ids) && req.body.prospect_ids.length > 0) {
+      ids = req.body.prospect_ids.filter((id) => UUID_RE.test(id));
+    } else if (req.body.only_unassigned) {
+      const r = await query(
+        `SELECT id FROM crm_prospects WHERE organization_id = $1 AND responsible_user_id IS NULL
+           AND status IN ('novo', 'em_contato', 'respondeu', 'qualificado')
+         ORDER BY created_at ASC`,
+        [org.organization_id]
+      );
+      ids = r.rows.map((x) => x.id);
+    } else {
+      return res.status(400).json({ error: 'Escolha os contatos' });
+    }
+
+    const current = await query(
+      `SELECT p.id, p.status, u.name AS owner_name FROM crm_prospects p
+       LEFT JOIN users u ON u.id = p.responsible_user_id
+       WHERE p.organization_id = $1 AND p.id = ANY($2::uuid[]) AND p.status <> 'convertido'
+       ORDER BY p.created_at ASC`,
+      [org.organization_id, ids]
+    );
+
+    const perUser = Object.fromEntries(userIds.map((id) => [id, 0]));
+    let i = 0;
+    for (const p of current.rows) {
+      const target = userIds[i % userIds.length];
+      i++;
+      await query(`UPDATE crm_prospects SET responsible_user_id = $1, updated_at = NOW() WHERE id = $2`, [target, p.id]);
+      await logProspectActivity({
+        organizationId: org.organization_id, prospectId: p.id, userId: req.userId,
+        type: 'assigned', fromValue: p.owner_name, toValue: names[target],
+      });
+      perUser[target]++;
+    }
+
+    res.json({
+      assigned: current.rows.length,
+      per_user: userIds.map((id) => ({ user_id: id, name: names[id], count: perUser[id] })),
+    });
+  } catch (error) {
+    console.error('[carteira] distribuir:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+export { STATUS_LABELS };
+export default router;
