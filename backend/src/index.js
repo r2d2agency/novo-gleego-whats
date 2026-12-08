@@ -30,6 +30,8 @@ import departmentsRoutes from './routes/departments.js';
 import flowsRoutes from './routes/flows.js';
 import crmRoutes from './routes/crm.js';
 import crmCarteiraRoutes from './routes/crm-carteira.js';
+import apiTokensRoutes from './routes/api-tokens.js';
+import mcpRoutes, { setInternalApiBase } from './mcp/mcp-server.js';
 import crmAutomationRoutes from './routes/crm-automation.js';
 import emailRoutes from './routes/email.js';
 import googleCalendarRoutes from './routes/google-calendar.js';
@@ -1075,6 +1077,8 @@ app.use('/api/quick-replies', quickRepliesRoutes);
 app.use('/api/chatbots', chatbotsRoutes);
 app.use('/api/departments', departmentsRoutes);
 app.use('/api/flows', flowsRoutes);
+app.use('/api/api-tokens', apiTokensRoutes);
+app.use('/api/mcp', mcpRoutes);
 app.use('/api/crm/carteira', crmCarteiraRoutes);
 app.use('/api/crm', crmRoutes);
 app.use('/api/crm/automation', crmAutomationRoutes);
@@ -1207,6 +1211,7 @@ app.get('/ready', (req, res) => {
 });
 
 const server = app.listen(PORT, () => {
+  setInternalApiBase(`http://127.0.0.1:${server.address().port}`);
   console.log(`🚀 Whatsale API listening on port ${PORT} (db init running in background)`);
 });
 

@@ -4447,6 +4447,20 @@ const migrationSteps = [
     CREATE INDEX IF NOT EXISTS idx_crm_prospects_org_phone_key ON crm_prospects (organization_id, phone_key);
     CREATE INDEX IF NOT EXISTS idx_crm_prospects_carteira ON crm_prospects (carteira_id);
   `, critical: false },
+  { name: 'User API Tokens', sql: `
+    CREATE TABLE IF NOT EXISTS user_api_tokens (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID REFERENCES users(id) ON DELETE CASCADE NOT NULL,
+        organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE NOT NULL,
+        name VARCHAR(120) NOT NULL,
+        token_hash VARCHAR(64) NOT NULL UNIQUE,
+        token_prefix VARCHAR(16) NOT NULL,
+        last_used_at TIMESTAMP WITH TIME ZONE,
+        revoked_at TIMESTAMP WITH TIME ZONE,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_user_api_tokens_user ON user_api_tokens (user_id);
+  `, critical: false },
   { name: 'Access Groups', sql: `
     CREATE TABLE IF NOT EXISTS access_groups (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
