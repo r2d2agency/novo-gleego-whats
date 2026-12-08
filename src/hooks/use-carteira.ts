@@ -80,6 +80,11 @@ export interface CarteiraProspect {
   responsible_name?: string | null;
   awaiting_reply: boolean;
   is_overdue: boolean | null;
+  cadence_enrollment_id?: string | null;
+  cadence_name?: string | null;
+  cadence_step?: number | null;
+  cadence_total?: number | null;
+  cadence_next_at?: string | null;
 }
 
 export interface CarteiraList {
@@ -92,7 +97,7 @@ export interface CarteiraList {
 
 export interface ProspectActivity {
   id: string;
-  type: "contact" | "reply" | "note" | "status_change" | "assigned" | "converted";
+  type: "contact" | "reply" | "note" | "status_change" | "assigned" | "converted" | "cadence";
   channel?: string | null;
   outcome?: string | null;
   from_value?: string | null;
@@ -116,6 +121,7 @@ export interface CarteiraFilters {
   bucket?: Bucket | "";
   search?: string;
   source?: string;
+  cadence?: "ativa" | "fora" | "";
   limit?: number;
 }
 
@@ -150,6 +156,60 @@ export function useOrgUsers() {
     queryKey: ["crm-owner-options"],
     queryFn: () => api<Array<{ id: string; name: string }>>("/api/crm/map-users"),
     staleTime: 60000,
+  });
+}
+
+export interface CadenceOptions {
+  sequences: Array<{
+    id: string;
+    name: string;
+    description?: string | null;
+    steps: number;
+    whatsapp_steps: number;
+    active_prospects: number;
+    step_list: Array<{ step_order: number; delay_value: number; delay_unit: string; channel: string; preview?: string | null; template_name?: string | null }>;
+  }>;
+  connections: Array<{ id: string; name: string; provider?: string | null; status?: string | null }>;
+}
+
+export function useCadenceOptions(enabled: boolean) {
+  return useQuery({
+    queryKey: ["carteira", "cadence-options"],
+    queryFn: () => api<CadenceOptions>("/api/crm/carteira/opcoes-cadencia"),
+    enabled,
+    staleTime: 30000,
+  });
+}
+
+export interface PainelRow {
+  key: string | null;
+  label: string;
+  ativos: number;
+  em_cadencia: number;
+  aguardando: number;
+  atrasados: number;
+  sem_proximo: number;
+  contatos: number;
+  contatados: number;
+  responderam: number;
+  convertidos: number;
+  sem_interesse: number;
+  sem_resposta: number;
+}
+
+export interface Painel {
+  days: number;
+  total: Omit<PainelRow, "key" | "label">;
+  by_user: PainelRow[];
+  by_source: PainelRow[];
+}
+
+export function usePainel(days: number, enabled: boolean) {
+  return useQuery({
+    queryKey: ["carteira", "painel", days],
+    queryFn: () => api<Painel>(`/api/crm/carteira/painel?days=${days}`),
+    enabled,
+    refetchInterval: 120000,
   });
 }
 
@@ -205,5 +265,31 @@ export function useCarteiraMutations() {
     onError,
   });
 
-  return { registerContact, update, distribute };
+  const enrollCadence = useMutation({
+    mutationFn: (body: { sequence_id: string; connection_id?: string | null; prospect_ids: string[] }) =>
+      api<{ enrolled: number; skipped: Array<{ name: string; reason: string }>; not_allowed: number; first_send_at: string }>(
+        "/api/crm/carteira/cadencia",
+        { method: "POST", body }
+      ),
+    onSuccess: (r) => {
+      refresh();
+      const extra = [
+        r.skipped.length ? `${r.skipped.length} fora (já respondeu, virou negociação ou foi encerrado)` : "",
+        r.not_allowed ? `${r.not_allowed} de outro responsável` : "",
+      ].filter(Boolean).join(" · ");
+      toast.success(`${r.enrolled} contatos na cadência${extra ? ` · ${extra}` : ""}`);
+    },
+    onError,
+  });
+
+  const stopCadence = useMutation({
+    mutationFn: (id: string) => api<{ stopped: number }>(`/api/crm/carteira/${id}/cadencia/parar`, { method: "POST" }),
+    onSuccess: () => {
+      refresh();
+      toast.success("Cadência parada");
+    },
+    onError,
+  });
+
+  return { registerContact, update, distribute, enrollCadence, stopCadence };
 }

@@ -11,7 +11,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/contexts/AuthContext";
 import {
-  ArrowRight, Building2, CalendarClock, MessageCircle, MessageSquareReply, Phone, StickyNote, UserRound, Repeat, Flag,
+  ArrowRight, Building2, CalendarClock, MessageCircle, MessageSquareReply, Phone, StickyNote, UserRound, Repeat, Flag, StopCircle, Send,
 } from "lucide-react";
 import {
   CHANNELS, OUTCOMES, STATUS_INFO, STATUS_ORDER, CarteiraProspect, ProspectActivity, ProspectStatus,
@@ -24,6 +24,7 @@ interface Props {
   onOpenChange: (open: boolean) => void;
   onRegisterContact: (p: CarteiraProspect) => void;
   onConvert: (p: CarteiraProspect) => void;
+  onCadence: (p: CarteiraProspect) => void;
 }
 
 const channelLabel = (v?: string | null) => CHANNELS.find((c) => c.value === v)?.label || "Contato";
@@ -44,17 +45,19 @@ function describe(a: ProspectActivity) {
       return { icon: UserRound, text: a.to_value ? `Responsável: ${a.to_value}` : "Ficou sem responsável" };
     case "converted":
       return { icon: Flag, text: "Virou negociação" };
+    case "cadence":
+      return { icon: Send, text: a.to_value ? `Cadência: ${a.to_value}` : "Cadência" };
     default:
       return { icon: StickyNote, text: a.type };
   }
 }
 
-export function ProspectDetailSheet({ prospectId, onOpenChange, onRegisterContact, onConvert }: Props) {
+export function ProspectDetailSheet({ prospectId, onOpenChange, onRegisterContact, onConvert, onCadence }: Props) {
   const navigate = useNavigate();
   const { user } = useAuth();
   const { data, isLoading } = useProspectDetail(prospectId);
   const { data: users = [] } = useOrgUsers();
-  const { update } = useCarteiraMutations();
+  const { update, stopCadence } = useCarteiraMutations();
   const [nextAt, setNextAt] = useState("");
   const [nextNote, setNextNote] = useState("");
   const [note, setNote] = useState("");
@@ -205,6 +208,28 @@ export function ProspectDetailSheet({ prospectId, onOpenChange, onRegisterContac
                 ))}
               </div>
             </div>
+
+            {p.cadence_name ? (
+              <div className="space-y-2 rounded-lg border border-violet-200 bg-violet-50/60 p-3">
+                <Label className="flex items-center gap-2 text-violet-800"><Repeat className="h-4 w-4" />Em cadência: {p.cadence_name}</Label>
+                <p className="text-sm">
+                  {Math.min(p.cadence_step || 0, p.cadence_total || 0)} de {p.cadence_total} mensagens enviadas
+                  {(p.cadence_step || 0) >= (p.cadence_total || 0)
+                    ? " · esperando resposta"
+                    : p.cadence_next_at ? ` · próxima ${formatNextAction(p.cadence_next_at)}` : ""}
+                </p>
+                <p className="text-xs text-muted-foreground">Para sozinha se o contato responder.</p>
+                {canEdit && (
+                  <Button size="sm" variant="outline" onClick={() => stopCadence.mutate(p.id)} disabled={stopCadence.isPending}>
+                    <StopCircle className="h-4 w-4 mr-2" />Parar cadência
+                  </Button>
+                )}
+              </div>
+            ) : canEdit && ["novo", "em_contato", "sem_resposta"].includes(p.status) ? (
+              <Button size="sm" variant="outline" onClick={() => onCadence(p)}>
+                <Repeat className="h-4 w-4 mr-2" />Colocar em cadência
+              </Button>
+            ) : null}
 
             {STATUS_INFO[p.status].active && (
               <div className="space-y-2 rounded-lg border p-3 bg-muted/30">

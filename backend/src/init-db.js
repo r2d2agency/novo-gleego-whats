@@ -4352,6 +4352,14 @@ const migrationSteps = [
     );
     CREATE INDEX IF NOT EXISTS idx_crm_prospect_activities_prospect ON crm_prospect_activities (prospect_id, created_at DESC);
   `, critical: false },
+  { name: 'CRM Carteira Cadencia', sql: `
+    ALTER TABLE nurturing_enrollments ADD COLUMN IF NOT EXISTS prospect_id UUID REFERENCES crm_prospects(id) ON DELETE CASCADE;
+    ALTER TABLE nurturing_enrollments ADD COLUMN IF NOT EXISTS connection_id UUID REFERENCES connections(id) ON DELETE SET NULL;
+    ALTER TABLE nurturing_enrollments ADD COLUMN IF NOT EXISTS enrolled_by UUID REFERENCES users(id) ON DELETE SET NULL;
+    ALTER TABLE nurturing_sequence_steps ADD COLUMN IF NOT EXISTS meta_template JSONB;
+    CREATE INDEX IF NOT EXISTS idx_enrollments_prospect ON nurturing_enrollments (prospect_id) WHERE prospect_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_crm_prospect_activities_org_created ON crm_prospect_activities (organization_id, created_at DESC);
+  `, critical: false },
   { name: 'Access Groups', sql: `
     CREATE TABLE IF NOT EXISTS access_groups (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

@@ -51,6 +51,36 @@ export async function logProspectActivity({ organizationId, prospectId, userId =
   );
 }
 
+export const CADENCE_STOP_REASONS = {
+  replied: 'o contato respondeu',
+  manual: 'parada manualmente',
+  status: 'a situação do contato mudou',
+  converted: 'virou negociação',
+  replaced: 'entrou em outra cadência',
+  send_failed: 'erro ao enviar',
+  closed: 'o contato foi encerrado',
+};
+
+/** Para a cadência ativa do prospect, se houver. Devolve quantas parou. */
+export async function stopProspectCadence({ organizationId, prospectId, reason, userId = null }) {
+  const stopped = await query(
+    `UPDATE nurturing_enrollments e
+     SET status = 'exited', pause_reason = $3, next_step_at = NULL, updated_at = NOW()
+     FROM nurturing_sequences s
+     WHERE e.prospect_id = $1 AND e.organization_id = $2 AND e.status IN ('active', 'paused')
+       AND s.id = e.sequence_id
+     RETURNING s.name`,
+    [prospectId, organizationId, reason]
+  );
+  for (const row of stopped.rows) {
+    await logProspectActivity({
+      organizationId, prospectId, userId, type: 'cadence', toValue: row.name,
+      notes: `Cadência "${row.name}" parada: ${CADENCE_STOP_REASONS[reason] || reason}`,
+    });
+  }
+  return stopped.rows.length;
+}
+
 const lastSync = new Map();
 
 /**
@@ -109,7 +139,11 @@ export async function syncProspectConversations(organizationId, { force = false 
     let newContact = null;
     let newReply = null;
 
-    if (lastOut && lastOut > (lastContact || createdAt)) {
+    // Envio da cadência já registrado: o eco da mesma mensagem não conta de novo
+    const sameAsRegistered = lastContact && lastOut && lastOut - lastContact < 120000;
+    if (lastOut && lastOut > (lastContact || createdAt) && sameAsRegistered) {
+      newContact = lastOut;
+    } else if (lastOut && lastOut > (lastContact || createdAt)) {
       newContact = lastOut;
       if (['novo', 'em_contato', 'sem_resposta'].includes(status)) {
         attemptsInc = 1;
@@ -146,6 +180,9 @@ export async function syncProspectConversations(organizationId, { force = false 
         organizationId, prospectId: row.id, type: 'status_change',
         fromValue: row.status, toValue: status, notes: 'Atualizado pela conversa do WhatsApp',
       });
+    }
+    if (newReply) {
+      await stopProspectCadence({ organizationId, prospectId: row.id, reason: 'replied' });
     }
     updated++;
   }
@@ -185,6 +222,7 @@ export async function carryProspectToDeal({ organizationId, prospect, dealId, us
     else if (a.type === 'note') parts.push('Nota');
     else if (a.type === 'status_change') parts.push(`${STATUS_LABELS[a.from_value] || a.from_value} → ${STATUS_LABELS[a.to_value] || a.to_value}`);
     else if (a.type === 'assigned') parts.push(`Responsável: ${a.to_value || 'ninguém'}`);
+    else if (a.type === 'cadence') parts.push('Cadência');
     else continue;
     lines.push(`• ${parts.join(' · ')}${a.notes ? `: ${a.notes}` : ''}`);
   }
@@ -197,6 +235,7 @@ export async function carryProspectToDeal({ organizationId, prospect, dealId, us
     );
   }
 
+  await stopProspectCadence({ organizationId, prospectId: prospect.id, reason: 'converted', userId });
   await query(
     `UPDATE crm_prospects
      SET converted_at = NOW(), converted_deal_id = $1, status = 'convertido',

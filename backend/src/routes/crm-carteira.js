@@ -4,8 +4,9 @@ import { authenticate } from '../middleware/auth.js';
 import { getUserOrg } from './crm.js';
 import {
   PROSPECT_STATUSES, ACTIVE_STATUSES, STATUS_LABELS, CHANNEL_LABELS, OUTCOME_LABELS,
-  phoneKeySql, logProspectActivity, syncProspectConversations,
+  phoneKeySql, logProspectActivity, syncProspectConversations, stopProspectCadence,
 } from '../lib/prospect-carteira.js';
+import { enrollProspects, getCadenceOptions } from '../lib/prospect-cadence.js';
 
 // Carteira do SDR: contatos que ainda não viraram negociação
 const router = express.Router();
@@ -17,14 +18,15 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const TODAY_START = `(date_trunc('day', NOW() AT TIME ZONE 'America/Sao_Paulo') AT TIME ZONE 'America/Sao_Paulo')`;
 const TOMORROW_START = `(${TODAY_START} + INTERVAL '1 day')`;
 const ACTIVE_SQL = `p.status IN ('novo', 'em_contato', 'respondeu', 'qualificado')`;
+const IN_CADENCE_SQL = `EXISTS (SELECT 1 FROM nurturing_enrollments ce WHERE ce.prospect_id = p.id AND ce.status = 'active')`;
 
 // Grupos do "Meu dia" (um contato pode estar em mais de um)
 const BUCKETS = {
   aguardando: `${ACTIVE_SQL} AND p.last_reply_at IS NOT NULL AND p.last_reply_at > COALESCE(p.last_contact_at, '-infinity'::timestamptz)`,
   atrasados: `${ACTIVE_SQL} AND p.next_action_at < ${TODAY_START}`,
   hoje: `${ACTIVE_SQL} AND p.next_action_at >= ${TODAY_START} AND p.next_action_at < ${TOMORROW_START}`,
-  sem_proximo: `${ACTIVE_SQL} AND p.next_action_at IS NULL AND p.status <> 'novo'`,
-  novos: `p.status = 'novo' AND p.next_action_at IS NULL`,
+  sem_proximo: `${ACTIVE_SQL} AND p.next_action_at IS NULL AND p.status <> 'novo' AND NOT ${IN_CADENCE_SQL}`,
+  novos: `p.status = 'novo' AND p.next_action_at IS NULL AND NOT ${IN_CADENCE_SQL}`,
 };
 
 async function loadOrg(req, res) {
@@ -56,6 +58,8 @@ function buildFilter(org, userId, q) {
     params.push(q.status);
     where.push(`p.status = $${params.length}`);
   }
+  if (q.cadence === 'ativa') where.push(IN_CADENCE_SQL);
+  if (q.cadence === 'fora') where.push(`NOT ${IN_CADENCE_SQL}`);
   if (q.source) {
     params.push(q.source);
     where.push(`p.source = $${params.length}`);
@@ -82,7 +86,21 @@ const SELECT_FIELDS = `
   p.converted_at, p.converted_deal_id, p.created_at, p.custom_fields,
   p.responsible_user_id, u.name AS responsible_name,
   (${BUCKETS.aguardando}) AS awaiting_reply,
-  (${ACTIVE_SQL} AND p.next_action_at < ${TODAY_START}) AS is_overdue`;
+  (${ACTIVE_SQL} AND p.next_action_at < ${TODAY_START}) AS is_overdue,
+  cad.enrollment_id AS cadence_enrollment_id, cad.cadence_name, cad.cadence_step, cad.cadence_total, cad.cadence_next_at`;
+
+// Cadência ativa do contato, se houver
+const JOINS = `
+  LEFT JOIN users u ON u.id = p.responsible_user_id
+  LEFT JOIN LATERAL (
+    SELECT e.id AS enrollment_id, s.name AS cadence_name, e.current_step AS cadence_step, e.next_step_at AS cadence_next_at,
+           (SELECT COUNT(*)::int FROM nurturing_sequence_steps st WHERE st.sequence_id = e.sequence_id) AS cadence_total
+    FROM nurturing_enrollments e
+    JOIN nurturing_sequences s ON s.id = e.sequence_id
+    WHERE e.prospect_id = p.id AND e.status = 'active'
+    ORDER BY e.enrolled_at DESC
+    LIMIT 1
+  ) cad ON true`;
 
 // Lista da carteira, com contagem por situação e pelos grupos do "Meu dia"
 router.get('/', async (req, res) => {
@@ -119,8 +137,7 @@ router.get('/', async (req, res) => {
     const total = await query(`SELECT COUNT(*)::int AS n FROM crm_prospects p WHERE ${listWhere}`, params);
     const rows = await query(
       `SELECT ${SELECT_FIELDS}
-       FROM crm_prospects p
-       LEFT JOIN users u ON u.id = p.responsible_user_id
+       FROM crm_prospects p${JOINS}
        WHERE ${listWhere}
        ORDER BY ${order}
        LIMIT ${limit} OFFSET ${offset}`,
@@ -147,8 +164,7 @@ async function getProspect(orgId, id) {
   if (!UUID_RE.test(id)) return null;
   const r = await query(
     `SELECT ${SELECT_FIELDS}
-     FROM crm_prospects p
-     LEFT JOIN users u ON u.id = p.responsible_user_id
+     FROM crm_prospects p${JOINS}
      WHERE p.id = $1 AND p.organization_id = $2`,
     [id, orgId]
   );
@@ -158,6 +174,122 @@ async function getProspect(orgId, id) {
 function canWork(org, userId, prospect) {
   return isManager(org.role) || !prospect.responsible_user_id || prospect.responsible_user_id === userId;
 }
+
+// Cadências (sequências) e conexões disponíveis para a carteira
+router.get('/opcoes-cadencia', async (req, res) => {
+  try {
+    const org = await loadOrg(req, res);
+    if (!org) return;
+    res.json(await getCadenceOptions(org.organization_id));
+  } catch (error) {
+    console.error('[carteira] opcoes-cadencia:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Painel do gestor: números por SDR e por origem no período
+router.get('/painel', async (req, res) => {
+  try {
+    const org = await loadOrg(req, res);
+    if (!org) return;
+    if (!isManager(org.role)) return res.status(403).json({ error: 'Só gestores veem o painel' });
+    await syncProspectConversations(org.organization_id).catch(() => {});
+    const days = [7, 15, 30, 90].includes(Number(req.query.days)) ? Number(req.query.days) : 7;
+
+    const metrics = (groupExpr, labelExpr) => query(
+      `SELECT ${groupExpr} AS key, ${labelExpr} AS label,
+              COUNT(*) FILTER (WHERE ${ACTIVE_SQL})::int AS ativos,
+              COUNT(*) FILTER (WHERE ${IN_CADENCE_SQL})::int AS em_cadencia,
+              COUNT(*) FILTER (WHERE ${BUCKETS.aguardando})::int AS aguardando,
+              COUNT(*) FILTER (WHERE ${BUCKETS.atrasados})::int AS atrasados,
+              COUNT(*) FILTER (WHERE ${BUCKETS.sem_proximo})::int AS sem_proximo,
+              COALESCE(SUM(act.contacts), 0)::int AS contatos,
+              COUNT(*) FILTER (WHERE act.contacts > 0)::int AS contatados,
+              COUNT(*) FILTER (WHERE act.replies > 0)::int AS responderam,
+              COUNT(*) FILTER (WHERE p.converted_at >= NOW() - make_interval(days => $2))::int AS convertidos,
+              COUNT(*) FILTER (WHERE p.status = 'sem_interesse' AND p.status_changed_at >= NOW() - make_interval(days => $2))::int AS sem_interesse,
+              COUNT(*) FILTER (WHERE p.status = 'sem_resposta' AND p.status_changed_at >= NOW() - make_interval(days => $2))::int AS sem_resposta
+       FROM crm_prospects p
+       LEFT JOIN users u ON u.id = p.responsible_user_id
+       LEFT JOIN LATERAL (
+         SELECT COUNT(*) FILTER (WHERE a.type = 'contact') AS contacts,
+                COUNT(*) FILTER (WHERE a.type = 'reply' OR (a.type = 'contact' AND a.outcome IN ('respondeu', 'interessado'))) AS replies
+         FROM crm_prospect_activities a
+         WHERE a.prospect_id = p.id AND a.created_at >= NOW() - make_interval(days => $2)
+       ) act ON true
+       WHERE p.organization_id = $1
+       GROUP BY 1, 2
+       ORDER BY 2 NULLS LAST`,
+      [org.organization_id, days]
+    );
+
+    const byUser = await metrics('p.responsible_user_id', 'u.name');
+    const bySource = await metrics(`COALESCE(NULLIF(p.source, ''), '(sem origem)')`, `COALESCE(NULLIF(p.source, ''), '(sem origem)')`);
+    const sum = (rows) => rows.reduce((acc, r) => {
+      for (const [k, v] of Object.entries(r)) if (typeof v === 'number') acc[k] = (acc[k] || 0) + v;
+      return acc;
+    }, {});
+
+    res.json({
+      days,
+      total: sum(byUser.rows),
+      by_user: byUser.rows.map((r) => ({ ...r, label: r.label || 'Sem responsável' })),
+      by_source: bySource.rows
+        .filter((r) => r.contatados > 0 || r.ativos > 0 || r.convertidos > 0)
+        .sort((a, b) => b.contatados - a.contatados || b.ativos - a.ativos)
+        .slice(0, 15),
+    });
+  } catch (error) {
+    console.error('[carteira] painel:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Colocar contatos numa cadência (sequência de mensagens que para quando respondem)
+router.post('/cadencia', async (req, res) => {
+  try {
+    const org = await loadOrg(req, res);
+    if (!org) return;
+    const ids = Array.isArray(req.body.prospect_ids) ? req.body.prospect_ids.filter((id) => UUID_RE.test(id)) : [];
+    if (ids.length === 0) return res.status(400).json({ error: 'Escolha os contatos' });
+    if (!UUID_RE.test(req.body.sequence_id || '')) return res.status(400).json({ error: 'Escolha a cadência' });
+    if (req.body.connection_id && !UUID_RE.test(req.body.connection_id)) return res.status(400).json({ error: 'Conexão inválida' });
+
+    const rows = await query(
+      `SELECT id, name, phone, email, company_name, source, city, status, responsible_user_id
+       FROM crm_prospects WHERE organization_id = $1 AND id = ANY($2::uuid[])`,
+      [org.organization_id, ids]
+    );
+    const allowed = rows.rows.filter((p) => canWork(org, req.userId, p));
+    const notAllowed = rows.rows.length - allowed.length;
+
+    const result = await enrollProspects({
+      organizationId: org.organization_id, userId: req.userId,
+      sequenceId: req.body.sequence_id, connectionId: req.body.connection_id || null,
+      prospects: allowed,
+    });
+    if (result.error) return res.status(400).json({ error: result.error });
+    res.json({ ...result, not_allowed: notAllowed });
+  } catch (error) {
+    console.error('[carteira] cadencia:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.post('/:id/cadencia/parar', async (req, res) => {
+  try {
+    const org = await loadOrg(req, res);
+    if (!org) return;
+    const prospect = await getProspect(org.organization_id, req.params.id);
+    if (!prospect) return res.status(404).json({ error: 'Contato não encontrado' });
+    if (!canWork(org, req.userId, prospect)) return res.status(403).json({ error: 'Este contato é de outro responsável' });
+    const stopped = await stopProspectCadence({ organizationId: org.organization_id, prospectId: prospect.id, userId: req.userId, reason: 'manual' });
+    res.json({ stopped, prospect: await getProspect(org.organization_id, prospect.id) });
+  } catch (error) {
+    console.error('[carteira] parar cadencia:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
 
 // Detalhe: dados, histórico de contatos e a conversa do WhatsApp, se houver
 router.get('/:id', async (req, res) => {
@@ -273,6 +405,13 @@ router.post('/:id/contato', async (req, res) => {
         type: 'status_change', fromValue: prospect.status, toValue: status,
       });
     }
+    // Respondeu ou saiu da prospecção: a cadência para
+    if (isReply || !['novo', 'em_contato'].includes(status)) {
+      await stopProspectCadence({
+        organizationId: org.organization_id, prospectId: prospect.id, userId: req.userId,
+        reason: isReply ? 'replied' : 'status',
+      });
+    }
     if (!prospect.responsible_user_id) {
       const me = await query('SELECT name FROM users WHERE id = $1', [req.userId]);
       await logProspectActivity({
@@ -367,6 +506,9 @@ router.patch('/:id', async (req, res) => {
     const log = (data) => logProspectActivity({ organizationId: org.organization_id, prospectId: prospect.id, userId: req.userId, ...data });
     if (status !== prospect.status) {
       await log({ type: 'status_change', fromValue: prospect.status, toValue: status, notes: status === 'sem_interesse' ? (b.lost_reason?.toString().trim() || null) : null });
+    }
+    if (status !== prospect.status && !['novo', 'em_contato'].includes(status)) {
+      await stopProspectCadence({ organizationId: org.organization_id, prospectId: prospect.id, userId: req.userId, reason: 'status' });
     }
     if (ownerChanged) await log({ type: 'assigned', fromValue: prospect.responsible_name, toValue: newOwnerName });
     if (b.note?.toString().trim()) await log({ type: 'note', notes: b.note.toString().trim() });

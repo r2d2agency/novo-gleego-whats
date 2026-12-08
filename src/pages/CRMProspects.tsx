@@ -15,20 +15,22 @@ import { Badge } from "@/components/ui/badge";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import {
-  ArrowRight, Building2, CalendarClock, FileSpreadsheet, MessageCircle, MoreHorizontal, Phone, PhoneCall, Plus,
+  ArrowRight, BarChart3, Building2, CalendarClock, Repeat, StopCircle, FileSpreadsheet, MessageCircle, MoreHorizontal, Phone, PhoneCall, Plus,
   Search, Send, Shuffle, Trash2, Upload, Users, X,
 } from "lucide-react";
 import { useProspects } from "@/hooks/use-prospects";
 import { useCRMFunnels } from "@/hooks/use-crm";
 import { useAuth } from "@/contexts/AuthContext";
 import {
-  BUCKET_INFO, BUCKET_ORDER, Bucket, CarteiraProspect, STATUS_INFO, STATUS_ORDER, useCarteira, useOrgUsers,
+  BUCKET_INFO, BUCKET_ORDER, Bucket, CarteiraProspect, STATUS_INFO, STATUS_ORDER, useCarteira, useCarteiraMutations, useOrgUsers,
 } from "@/hooks/use-carteira";
 import ProspectImportDialog from "@/components/crm/ProspectImportDialog";
 import { ProspectCallsDialog } from "@/components/crm/ProspectCallsDialog";
 import { RegisterContactDialog } from "@/components/crm/carteira/RegisterContactDialog";
 import { ProspectDetailSheet } from "@/components/crm/carteira/ProspectDetailSheet";
 import { DistributeDialog } from "@/components/crm/carteira/DistributeDialog";
+import { CadenceDialog } from "@/components/crm/carteira/CadenceDialog";
+import { CarteiraPainel } from "@/components/crm/carteira/CarteiraPainel";
 import { formatAgo, formatNextAction, formatPhone, TEMPERATURES } from "@/components/crm/carteira/carteira-utils";
 
 type ConvertTarget = Pick<CarteiraProspect, "id" | "name" | "phone" | "is_company">;
@@ -52,8 +54,25 @@ function TempDot({ value }: { value?: string | null }) {
   return <span title={t.label} className={cn("inline-block h-2 w-2 rounded-full", t.dot)} />;
 }
 
+const CAN_ENTER_CADENCE = ["novo", "em_contato", "sem_resposta"];
+
+function CadenceBadge({ p }: { p: CarteiraProspect }) {
+  if (!p.cadence_name) return null;
+  const done = Math.min(p.cadence_step || 0, p.cadence_total || 0);
+  const next = p.cadence_next_at ? formatNextAction(p.cadence_next_at) : "";
+  const label = done >= (p.cadence_total || 0) ? "esperando resposta" : `próxima: ${next}`;
+  return (
+    <Badge variant="outline" className="whitespace-nowrap border-violet-300 text-violet-700 bg-violet-50" title={`Cadência "${p.cadence_name}" · ${label}`}>
+      <Repeat className="h-3 w-3 mr-1" />Cadência {done}/{p.cadence_total}
+    </Badge>
+  );
+}
+
 function NextAction({ p }: { p: CarteiraProspect }) {
   if (!STATUS_INFO[p.status].active) return <span className="text-muted-foreground">-</span>;
+  if (!p.next_action_at && p.cadence_name) {
+    return <span className="text-violet-700">{(p.cadence_step || 0) >= (p.cadence_total || 0) ? "Cadência: esperando resposta" : `Cadência: ${formatNextAction(p.cadence_next_at)}`}</span>;
+  }
   if (!p.next_action_at) {
     return <span className="text-muted-foreground">{p.status === "novo" ? "Fazer o 1º contato" : "Sem próximo passo"}</span>;
   }
@@ -69,7 +88,7 @@ export default function CRMProspects() {
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
   const { user } = useAuth();
-  const [tab, setTab] = useState<"dia" | "carteira">(params.get("source") ? "carteira" : "dia");
+  const [tab, setTab] = useState<"dia" | "carteira" | "painel">(params.get("source") ? "carteira" : "dia");
 
   // Meu dia
   const [dayOwner, setDayOwner] = useState("me");
@@ -81,6 +100,7 @@ export default function CRMProspects() {
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState("ativos");
   const [owner, setOwner] = useState("all");
+  const [cadenceFilter, setCadenceFilter] = useState<"" | "ativa" | "fora">("");
   const [limit, setLimit] = useState(100);
   const source = params.get("source") || "";
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -92,10 +112,11 @@ export default function CRMProspects() {
   useEffect(() => {
     setLimit(100);
     setSelectedIds([]);
-  }, [search, status, owner, source]);
+  }, [search, status, owner, source, cadenceFilter]);
 
   const day = useCarteira({ owner: dayOwner, bucket, limit: 200 });
-  const list = useCarteira({ owner, status, search, source, limit });
+  const list = useCarteira({ owner, status, search, source, cadence: cadenceFilter, limit });
+  const { stopCadence } = useCarteiraMutations();
   const unassigned = useCarteira({ owner: "none", status: "ativos", limit: 1 });
   const { data: users = [] } = useOrgUsers();
   const canManage = !!(day.data?.can_manage ?? list.data?.can_manage);
@@ -119,6 +140,7 @@ export default function CRMProspects() {
   const [distributeIds, setDistributeIds] = useState<string[]>([]);
   const [convertingProspect, setConvertingProspect] = useState<ConvertTarget | null>(null);
   const [showBulkConvertDialog, setShowBulkConvertDialog] = useState(false);
+  const [cadenceIds, setCadenceIds] = useState<string[]>([]);
 
   const { createProspect, deleteProspect, convertToDeal, bulkDelete, bulkConvert } = useProspects();
   const { data: funnels } = useCRMFunnels();
@@ -242,6 +264,16 @@ export default function CRMProspects() {
         <DropdownMenuItem onClick={() => setCallProspect(p)}>
           <PhoneCall className="h-4 w-4 mr-2" />Ligações gravadas
         </DropdownMenuItem>
+        {CAN_ENTER_CADENCE.includes(p.status) && !p.cadence_name && (
+          <DropdownMenuItem onClick={() => setCadenceIds([p.id])}>
+            <Repeat className="h-4 w-4 mr-2" />Colocar em cadência
+          </DropdownMenuItem>
+        )}
+        {p.cadence_name && (
+          <DropdownMenuItem onClick={() => stopCadence.mutate(p.id)}>
+            <StopCircle className="h-4 w-4 mr-2" />Parar cadência
+          </DropdownMenuItem>
+        )}
         {p.status !== "convertido" && (
           <DropdownMenuItem onClick={() => openConvertDialog(p)}>
             <ArrowRight className="h-4 w-4 mr-2" />Virar negociação
@@ -279,14 +311,17 @@ export default function CRMProspects() {
           </div>
         </div>
 
-        <Tabs value={tab} onValueChange={(v) => setTab(v as "dia" | "carteira")}>
+        <Tabs value={tab} onValueChange={(v) => setTab(v as "dia" | "carteira" | "painel")}>
           <TabsList>
             <TabsTrigger value="dia"><CalendarClock className="h-4 w-4 mr-2" />Meu dia</TabsTrigger>
             <TabsTrigger value="carteira"><Users className="h-4 w-4 mr-2" />Carteira</TabsTrigger>
+            {canManage && <TabsTrigger value="painel"><BarChart3 className="h-4 w-4 mr-2" />Painel</TabsTrigger>}
           </TabsList>
         </Tabs>
 
-        {tab === "dia" ? (
+        {tab === "painel" && canManage ? (
+          <CarteiraPainel onOpenPerson={(id) => { setDayOwner(id || "none"); setTab("dia"); }} />
+        ) : tab === "dia" ? (
           <div className="space-y-4">
             {canManage && (
               <div className="flex items-center gap-2">
@@ -350,6 +385,7 @@ export default function CRMProspects() {
                           <span className="font-medium">{p.name}</span>
                           {!(p.awaiting_reply && p.status === "respondeu") && <StatusBadge status={p.status} />}
                           {p.awaiting_reply && <Badge className="bg-amber-500 hover:bg-amber-500">Respondeu {formatAgo(p.last_reply_at)}</Badge>}
+                          <CadenceBadge p={p} />
                         </div>
                         <p className="text-sm text-muted-foreground">
                           {formatPhone(p.phone)}
@@ -392,6 +428,14 @@ export default function CRMProspects() {
                   {ownerOptions.map((o) => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}
                 </SelectContent>
               </Select>
+              <Select value={cadenceFilter || "todas"} onValueChange={(v) => setCadenceFilter(v === "todas" ? "" : (v as "ativa" | "fora"))}>
+                <SelectTrigger className="w-full lg:w-48"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="todas">Com e sem cadência</SelectItem>
+                  <SelectItem value="ativa">Em cadência</SelectItem>
+                  <SelectItem value="fora">Fora de cadência</SelectItem>
+                </SelectContent>
+              </Select>
               {source && (
                 <Badge variant="secondary" className="self-center gap-1">
                   Origem: {source}
@@ -432,6 +476,9 @@ export default function CRMProspects() {
                     <Shuffle className="h-4 w-4 mr-2" />Distribuir
                   </Button>
                 )}
+                <Button variant="outline" size="sm" onClick={() => setCadenceIds(selectedIds)}>
+                  <Repeat className="h-4 w-4 mr-2" />Colocar em cadência
+                </Button>
                 <Button variant="outline" size="sm" onClick={() => { setBulkConvertFunnelId(funnels?.[0]?.id || ""); setShowBulkConvertDialog(true); }}>
                   <ArrowRight className="h-4 w-4 mr-2" />Virar negociação
                 </Button>
@@ -502,6 +549,7 @@ export default function CRMProspects() {
                             <div className="flex flex-col items-start gap-1">
                               <StatusBadge status={p.status} />
                               {p.awaiting_reply && <span className="text-xs text-amber-600">Esperando retorno</span>}
+                              <CadenceBadge p={p} />
                             </div>
                           </TableCell>
                           <TableCell className="text-sm">{p.responsible_name || <span className="text-muted-foreground">Sem responsável</span>}</TableCell>
@@ -661,6 +709,14 @@ export default function CRMProspects() {
         onOpenChange={(o) => !o && setDetailId(null)}
         onRegisterContact={(p) => setContactFor(p)}
         onConvert={(p) => openConvertDialog(p)}
+        onCadence={(p) => setCadenceIds([p.id])}
+      />
+
+      <CadenceDialog
+        open={cadenceIds.length > 0}
+        onOpenChange={(o) => !o && setCadenceIds([])}
+        prospectIds={cadenceIds}
+        onDone={() => setSelectedIds([])}
       />
 
       <DistributeDialog
