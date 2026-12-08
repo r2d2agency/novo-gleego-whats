@@ -2650,14 +2650,27 @@ router.post('/:connectionId/sync-chat', authenticate, async (req, res) => {
     // Fetch messages from Evolution API with better error handling
     let messages = [];
     try {
-      messages = await evolutionRequest(`/chat/findMessages/${connection.instance_name}`, 'POST', {
-        where: {
-          key: {
-            remoteJid: remoteJid
-          }
-        },
-        limit: 500 // Limit to prevent overload
-      });
+      // Evolution v1 devolve um array; a v2 devolve { messages: { total, pages, currentPage, records } }
+      // e pagina com `page`/`offset`. Sem tratar a v2 o sync dizia "nenhuma mensagem" mesmo havendo histórico.
+      const MAX_PAGES = 10;
+      for (let page = 1; page <= MAX_PAGES; page++) {
+        const resp = await evolutionRequest(`/chat/findMessages/${connection.instance_name}`, 'POST', {
+          where: { key: { remoteJid } },
+          limit: 500,  // v1
+          offset: 500, // v2: itens por página
+          page,
+        });
+        if (Array.isArray(resp)) { messages = resp; break; }
+        const container = resp?.messages ?? resp;
+        const records = Array.isArray(container?.records) ? container.records
+          : (Array.isArray(container) ? container : []);
+        messages.push(...records);
+        const totalPages = Number(container?.pages) || 1;
+        if (records.length === 0 || page >= totalPages) break;
+        // As páginas vêm da mais recente para a mais antiga: para quando passar do período
+        const oldest = Math.min(...records.map(r => Number(r.messageTimestamp) || Infinity));
+        if (oldest < Math.floor(Date.now() / 1000) - days * 86400) break;
+      }
     } catch (evolutionError) {
       console.error('Evolution API findMessages error:', evolutionError.message);
       // Return a more helpful error message
@@ -2677,7 +2690,7 @@ router.post('/:connectionId/sync-chat', authenticate, async (req, res) => {
     const daysAgoTimestamp = Math.floor(daysAgo.getTime() / 1000);
 
     const filteredMessages = messages.filter(msg => {
-      const msgTimestamp = msg.messageTimestamp || msg.message?.messageTimestamp;
+      const msgTimestamp = Number(msg.messageTimestamp || msg.message?.messageTimestamp);
       return msgTimestamp >= daysAgoTimestamp;
     });
 

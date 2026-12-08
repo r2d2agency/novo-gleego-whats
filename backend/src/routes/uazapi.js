@@ -669,8 +669,24 @@ async function resolveUazapiMedia({ connection, messageId, mediaUrl, mediaMimety
   }
 }
 
-async function persistIncomingMessage(connection, payload) {
+function extractHistoricalTimestamp(payload) {
+  const msg = payload?.message && typeof payload.message === 'object' ? payload.message : payload;
+  const raw = msg?.messageTimestamp ?? payload?.messageTimestamp ?? msg?.timestamp ?? payload?.timestamp ?? msg?.t;
+  if (raw === undefined || raw === null || raw === '') return null;
+  const n = Number(raw);
+  const ms = Number.isFinite(n) ? (n > 1e12 ? n : n * 1000) : new Date(raw).getTime();
+  return Number.isFinite(ms) && ms > 0 ? new Date(ms) : null;
+}
+
+/**
+ * @param {object} options
+ * @param {boolean} [options.historical] - mensagem vinda da sincronização de histórico:
+ *   mantém o horário original, não mexe em não lidas/status de atendimento e não dispara push.
+ */
+async function persistIncomingMessage(connection, payload, options = {}) {
+  const historical = !!options.historical;
   const message = extractMessageData(payload);
+  const messageTimestamp = historical ? (extractHistoricalTimestamp(payload) || new Date()) : null;
 
   // Ignora containers de álbum: as mídias virão em webhooks separados
   if (message.isAlbumContainer) {
@@ -714,7 +730,7 @@ async function persistIncomingMessage(connection, payload) {
       return { skipped: true, reason: 'duplicate' };
     }
 
-    if (message.fromMe) {
+    if (message.fromMe && !historical) {
       // Reconcile webhook echoes from messages sent in the web chat.
       // Sometimes UAZAPI returns one id in the send response and a different id in the webhook;
       // in that case exact message_id dedupe is not enough, so match the recent optimistic row too.
@@ -796,7 +812,7 @@ async function persistIncomingMessage(connection, payload) {
 
     const createdConversation = await query(
       `INSERT INTO conversations (connection_id, remote_jid, contact_name, contact_phone, is_group, group_name, last_message_at, unread_count, attendance_status)
-       VALUES ($1, $2, $3, $4, $5, $6, NOW(), $7, $8)
+       VALUES ($1, $2, $3, $4, $5, $6, COALESCE($9, NOW()), $7, $8)
        RETURNING id`,
       [
         connection.id,
@@ -805,8 +821,9 @@ async function persistIncomingMessage(connection, payload) {
         message.isGroup ? null : message.phone,
         message.isGroup,
         message.isGroup ? message.groupName : null,
-        message.fromMe ? 0 : 1,
+        (message.fromMe || historical) ? 0 : 1,
         message.fromMe ? 'attending' : 'waiting',
+        messageTimestamp,
       ]
     );
     conversationId = createdConversation.rows[0].id;
@@ -818,6 +835,9 @@ async function persistIncomingMessage(connection, payload) {
     } catch (seoErr) {
       console.error('[Sales SEO] Erro UAZAPI (new):', seoErr.message);
     }
+  } else if (historical) {
+    // Histórico: só garante a conversa; last_message_at é recalculado ao final da sincronização.
+    conversationId = conversationResult.rows[0].id;
   } else {
     conversationId = conversationResult.rows[0].id;
     await query(
@@ -887,7 +907,7 @@ async function persistIncomingMessage(connection, payload) {
   if (chatMessagesHasConnectionId) {
     await query(
       `INSERT INTO chat_messages (conversation_id, message_id, content, message_type, media_url, media_mimetype, media_status, from_me, sender_name, sender_phone, status, timestamp, connection_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW(), $12)`,
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, COALESCE($13, NOW()), $12)`,
       [
         conversationId,
         message.messageId,
@@ -900,13 +920,14 @@ async function persistIncomingMessage(connection, payload) {
         message.senderName,
         message.phone,
         message.fromMe ? 'sent' : 'received',
-        connection.id
+        connection.id,
+        messageTimestamp,
       ]
     );
   } else {
     await query(
       `INSERT INTO chat_messages (conversation_id, message_id, content, message_type, media_url, media_mimetype, media_status, from_me, sender_name, sender_phone, status, timestamp)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())`,
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, COALESCE($12, NOW()))`,
       [
         conversationId,
         message.messageId,
@@ -919,6 +940,7 @@ async function persistIncomingMessage(connection, payload) {
         message.senderName,
         message.phone,
         message.fromMe ? 'sent' : 'received',
+        messageTimestamp,
       ]
     );
   }
@@ -954,7 +976,7 @@ async function persistIncomingMessage(connection, payload) {
   }
 
   // Push notification on incoming message (skip own messages); honors per-conversation mute
-  if (!message.fromMe && connection.organization_id) {
+  if (!message.fromMe && !historical && connection.organization_id) {
     (async () => {
       try {
         const convInfo = await query(
@@ -1299,50 +1321,73 @@ router.post('/:connectionId/sync-messages', authenticate, async (req, res) => {
     }
 
     const conn = connResult.rows[0];
-    const { chatId, limit } = req.body || {};
+    const { chatId, limit, days } = req.body || {};
     if (!chatId) return res.status(400).json({ error: 'chatId obrigatório' });
-    
-    const syncLimit = Number(limit) || 100;
-    const out = await uazapiProvider.syncMessages(conn.uazapi_url, conn.uazapi_token, chatId, {
-      limit: syncLimit,
-    });
 
-    if (out.success && Array.isArray(out.messages)) {
-      console.log(`[UAZAPI Sync] Sincronizando ${out.messages.length} mensagens para ${chatId}`);
-      let imported = 0;
-      let skipped = 0;
+    const maxMessages = Math.min(Math.max(Number(limit) || 500, 1), 5000);
+    const daysNum = Number(days) > 0 ? Number(days) : null;
+    const cutoff = daysNum ? Date.now() - daysNum * 24 * 60 * 60 * 1000 : null;
+    const PAGE = 200;
 
-      for (const msg of out.messages) {
-        try {
-          const result = await persistIncomingMessage(conn, msg);
-          if (result.skipped) skipped++;
-          else imported++;
-        } catch (err) {
-          console.error('[UAZAPI Sync] Erro ao persistir mensagem:', err.message);
-          skipped++;
-        }
-      }
-
-      // Update conversation last_message_at
-      await query(
-        `UPDATE conversations SET last_message_at = (
-          SELECT MAX(timestamp) FROM chat_messages WHERE conversation_id IN (
-            SELECT id FROM conversations WHERE connection_id = $1 AND remote_jid = $2
-          )
-        ), updated_at = NOW() WHERE connection_id = $1 AND remote_jid = $2`,
-        [conn.id, chatId]
-      );
-
-      return res.json({
-        success: true,
-        imported,
-        skipped,
-        total: out.messages.length,
-        message: `Sincronização concluída: ${imported} novas mensagens importadas.`
+    // Busca paginada (a UAZAPI devolve da mais recente para a mais antiga)
+    const collected = [];
+    let offset = 0;
+    let reachedCutoff = false;
+    while (collected.length < maxMessages && !reachedCutoff) {
+      const out = await uazapiProvider.syncMessages(conn.uazapi_url, conn.uazapi_token, chatId, {
+        limit: Math.min(PAGE, maxMessages - collected.length),
+        offset,
       });
+      if (!out.success) {
+        console.error('[UAZAPI Sync] Falha ao buscar mensagens:', out.error);
+        if (collected.length === 0) {
+          return res.status(502).json({ error: `Não foi possível buscar o histórico na UAZAPI: ${out.error || 'erro desconhecido'}` });
+        }
+        break;
+      }
+      const page = out.messages || [];
+      for (const m of page) {
+        const ts = extractHistoricalTimestamp(m);
+        if (cutoff && ts && ts.getTime() < cutoff) { reachedCutoff = true; continue; }
+        collected.push(m);
+      }
+      if (page.length === 0 || out.hasMore === false) break;
+      offset = Number.isFinite(Number(out.nextOffset)) ? Number(out.nextOffset) : offset + page.length;
     }
 
-    res.json(out);
+    console.log(`[UAZAPI Sync] ${collected.length} mensagens encontradas para ${chatId}`);
+    let imported = 0;
+    let skipped = 0;
+
+    // Insere da mais antiga para a mais recente
+    collected.sort((a, b) => (extractHistoricalTimestamp(a)?.getTime() || 0) - (extractHistoricalTimestamp(b)?.getTime() || 0));
+    for (const msg of collected) {
+      try {
+        const result = await persistIncomingMessage(conn, msg, { historical: true });
+        if (result.skipped) skipped++;
+        else imported++;
+      } catch (err) {
+        console.error('[UAZAPI Sync] Erro ao persistir mensagem:', err.message);
+        skipped++;
+      }
+    }
+
+    await query(
+      `UPDATE conversations SET last_message_at = COALESCE((
+        SELECT MAX(timestamp) FROM chat_messages WHERE conversation_id = conversations.id
+      ), last_message_at), updated_at = NOW() WHERE connection_id = $1 AND remote_jid = $2`,
+      [conn.id, chatId]
+    );
+
+    return res.json({
+      success: true,
+      imported,
+      skipped,
+      total: collected.length,
+      message: collected.length === 0
+        ? 'Nenhuma mensagem encontrada no WhatsApp para este período (a UAZAPI só guarda o histórico recebido desde a conexão da instância).'
+        : `Sincronização concluída: ${imported} novas mensagens importadas (${skipped} já existiam).`,
+    });
   } catch (e) {
     console.error('[UAZAPI Sync] Erro geral:', e.message);
     res.status(500).json({ error: e.message });
