@@ -11,13 +11,14 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/contexts/AuthContext";
 import {
-  ArrowRight, Building2, CalendarClock, MessageCircle, MessageSquareReply, Phone, StickyNote, UserRound, Repeat, Flag, StopCircle, Send, RotateCcw,
+  ArrowRight, Building2, CalendarClock, MessageCircle, MessageSquareReply, Phone, StickyNote, UserRound, Repeat, Flag, StopCircle, Send, RotateCcw, Layers,
 } from "lucide-react";
 import {
   CHANNELS, OUTCOMES, STATUS_INFO, STATUS_ORDER, CarteiraProspect, ProspectActivity, ProspectStatus,
   useCarteiraMutations, useOrgUsers, useProspectDetail,
 } from "@/hooks/use-carteira";
 import { formatNextAction, formatPhone, fromLocalInput, toLocalInput, TEMPERATURES } from "./carteira-utils";
+import { CarteiraChip } from "./CarteiraBadges";
 
 interface Props {
   prospectId: string | null;
@@ -25,6 +26,7 @@ interface Props {
   onRegisterContact: (p: CarteiraProspect) => void;
   onConvert: (p: CarteiraProspect) => void;
   onCadence: (p: CarteiraProspect) => void;
+  onOpenProspect?: (id: string) => void;
 }
 
 const channelLabel = (v?: string | null) => CHANNELS.find((c) => c.value === v)?.label || "Contato";
@@ -49,12 +51,14 @@ function describe(a: ProspectActivity) {
       return { icon: Send, text: a.to_value ? `Cadência: ${a.to_value}` : "Cadência" };
     case "reactivated":
       return { icon: RotateCcw, text: "Voltou para a fila" };
+    case "carteira":
+      return { icon: Layers, text: a.notes?.startsWith("Copiado") ? `Copiado da carteira ${a.from_value || ""}` : `Carteira: ${a.from_value || "?"} → ${a.to_value || "?"}` };
     default:
       return { icon: StickyNote, text: a.type };
   }
 }
 
-export function ProspectDetailSheet({ prospectId, onOpenChange, onRegisterContact, onConvert, onCadence }: Props) {
+export function ProspectDetailSheet({ prospectId, onOpenChange, onRegisterContact, onConvert, onCadence, onOpenProspect }: Props) {
   const navigate = useNavigate();
   const { user } = useAuth();
   const { data, isLoading } = useProspectDetail(prospectId);
@@ -104,7 +108,8 @@ export function ProspectDetailSheet({ prospectId, onOpenChange, onRegisterContac
                 {p.name}
                 <Badge variant="outline" className={STATUS_INFO[p.status].className}>{STATUS_INFO[p.status].label}</Badge>
               </SheetTitle>
-              <SheetDescription className="flex flex-wrap gap-x-3 gap-y-1">
+              <SheetDescription className="flex flex-wrap gap-x-3 gap-y-1 items-center">
+                <CarteiraChip name={p.carteira_name} color={p.carteira_color} />
                 <span>{formatPhone(p.phone)}</span>
                 {p.company_name && <span className="inline-flex items-center gap-1"><Building2 className="h-3.5 w-3.5" />{p.company_name}</span>}
                 {p.source && <span>Origem: {p.source}</span>}
@@ -132,6 +137,28 @@ export function ProspectDetailSheet({ prospectId, onOpenChange, onRegisterContac
                 </Button>
               )}
             </div>
+
+            {(p.other_carteiras?.length || 0) > 0 && (
+              <div className="rounded-lg border border-sky-200 bg-sky-50/60 p-3 space-y-2">
+                <p className="text-sm font-medium flex items-center gap-2 text-sky-800">
+                  <Layers className="h-4 w-4" />Este contato também está em outra carteira
+                </p>
+                {p.other_carteiras!.map((o) => (
+                  <button
+                    key={o.prospect_id}
+                    type="button"
+                    disabled={!onOpenProspect}
+                    onClick={() => onOpenProspect?.(o.prospect_id)}
+                    className="w-full flex items-center gap-2 text-sm text-left rounded-md bg-background border px-2 py-1.5 hover:bg-muted disabled:cursor-default"
+                  >
+                    <span className="h-2 w-2 rounded-full shrink-0" style={{ backgroundColor: o.color || "#6366f1" }} />
+                    <span className="font-medium">{o.name}</span>
+                    <Badge variant="outline" className={cn("ml-auto", STATUS_INFO[o.status]?.className)}>{STATUS_INFO[o.status]?.label || o.status}</Badge>
+                    <span className="text-xs text-muted-foreground">{o.responsible_name || "sem responsável"}</span>
+                  </button>
+                ))}
+              </div>
+            )}
 
             {!data?.can_edit && (
               <p className="text-sm text-muted-foreground rounded-md border p-2">

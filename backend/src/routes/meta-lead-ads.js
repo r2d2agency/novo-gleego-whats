@@ -366,7 +366,7 @@ async function processLeadEvent(eventId, organizationId = null) {
       const p = await query(
         `INSERT INTO crm_prospects (organization_id, name, phone, email, city, state, source, custom_fields, assigned_to)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-         ON CONFLICT (organization_id, phone) DO UPDATE SET
+         ON CONFLICT (carteira_id, phone) DO UPDATE SET
            name = COALESCE(NULLIF(EXCLUDED.name, ''), crm_prospects.name),
            email = COALESCE(NULLIF(EXCLUDED.email, ''), crm_prospects.email),
            city = COALESCE(NULLIF(EXCLUDED.city, ''), crm_prospects.city),

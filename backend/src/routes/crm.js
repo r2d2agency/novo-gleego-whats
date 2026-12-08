@@ -8,7 +8,7 @@ import { runCardActions } from '../lib/crm-card-actions.js';
 import { runStageNotifications } from '../lib/crm-notifications.js';
 import { logInfo, logError } from '../logger.js';
 import { normalizeBrazilDateTime } from '../lib/timezone.js';
-import { carryProspectToDeal } from '../lib/prospect-carteira.js';
+import { carryProspectToDeal, phoneKeySql, resolveCarteira } from '../lib/prospect-carteira.js';
 
 const router = express.Router();
 const publicRouter = express.Router();
@@ -3307,6 +3307,8 @@ router.post('/prospects', async (req, res) => {
     if (!name || !phone) {
       return res.status(400).json({ error: 'Name and phone are required' });
     }
+    const carteiraId = await resolveCarteira(org, req.body.carteira_id);
+    if (carteiraId === undefined) return res.status(400).json({ error: 'Carteira não encontrada' });
 
     // Normalize phone
     let normalizedPhone = phone.replace(/\D/g, '').replace(/^0+/, '');
@@ -3314,18 +3316,23 @@ router.post('/prospects', async (req, res) => {
       normalizedPhone = '55' + normalizedPhone;
     }
 
-    // Check duplicate
+    // O mesmo telefone pode estar em outras carteiras, mas só uma vez em cada
     const existing = await query(
-      `SELECT id FROM crm_prospects WHERE organization_id = $1 AND phone = $2`,
+      `SELECT p.id, c.name AS carteira_name FROM crm_prospects p LEFT JOIN crm_carteiras c ON c.id = p.carteira_id
+       WHERE p.organization_id = $1 AND (p.phone = $2 OR p.phone_key = ${phoneKeySql('$2::text')})`,
       [org.organization_id, normalizedPhone]
     );
-    if (existing.rows.length > 0) {
-      return res.status(409).json({ error: 'Prospect com este telefone já existe' });
+    const sameCarteira = await query(
+      `SELECT 1 FROM crm_prospects WHERE carteira_id = $1 AND (phone = $2 OR phone_key = ${phoneKeySql('$2::text')})`,
+      [carteiraId, normalizedPhone]
+    );
+    if (sameCarteira.rows.length > 0) {
+      return res.status(409).json({ error: 'Este telefone já está nesta carteira' });
     }
 
     const result = await query(
-      `INSERT INTO crm_prospects (organization_id, name, phone, source, city, state, address, zip_code, is_company, created_by, responsible_user_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10)
+      `INSERT INTO crm_prospects (organization_id, name, phone, source, city, state, address, zip_code, is_company, created_by, responsible_user_id, carteira_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11)
        RETURNING *`,
       [
         org.organization_id, 
@@ -3337,10 +3344,11 @@ router.post('/prospects', async (req, res) => {
         address?.trim() || null,
         zip_code?.trim() || null,
         is_company === true,
-        req.userId
+        req.userId,
+        carteiraId
       ]
     );
-    res.status(201).json(result.rows[0]);
+    res.status(201).json({ ...result.rows[0], other_carteiras: existing.rows.map((r) => r.carteira_name) });
   } catch (error) {
     console.error('Error creating prospect:', error);
     res.status(500).json({ error: error.message });
@@ -3358,15 +3366,25 @@ router.post('/prospects/bulk', async (req, res) => {
       return res.status(400).json({ error: 'Prospects array is required' });
     }
 
-    // Get existing phones
+    const carteiraId = await resolveCarteira(org, req.body.carteira_id);
+    if (carteiraId === undefined) return res.status(400).json({ error: 'Carteira não encontrada' });
+
+    // Telefones já nesta carteira (duplicados) e em outras carteiras (entram, mas avisamos)
     const existingResult = await query(
-      `SELECT phone FROM crm_prospects WHERE organization_id = $1`,
+      `SELECT phone, phone_key, carteira_id FROM crm_prospects WHERE organization_id = $1`,
       [org.organization_id]
     );
-    const existingPhones = new Set(existingResult.rows.map(r => r.phone));
+    const existingPhones = new Set();
+    const otherKeys = new Set();
+    for (const r of existingResult.rows) {
+      if (r.carteira_id === carteiraId) { existingPhones.add(r.phone); if (r.phone_key) existingPhones.add('k:' + r.phone_key); }
+      else if (r.phone_key) otherKeys.add(r.phone_key);
+    }
+    const keyOf = (ph) => (ph.startsWith('55') && (ph.length === 12 || ph.length === 13)) ? ph.slice(2, 4) + ph.slice(-8) : ph;
 
     let created = 0;
     let duplicates = 0;
+    let inOtherCarteiras = 0;
 
     for (const p of prospects) {
       if (!p.name || !p.phone) continue;
@@ -3376,7 +3394,7 @@ router.post('/prospects/bulk', async (req, res) => {
         normalizedPhone = '55' + normalizedPhone;
       }
 
-      if (existingPhones.has(normalizedPhone)) {
+      if (existingPhones.has(normalizedPhone) || existingPhones.has('k:' + keyOf(normalizedPhone))) {
         duplicates++;
         continue;
       }
@@ -3392,8 +3410,8 @@ router.post('/prospects/bulk', async (req, res) => {
 
       try {
         await query(
-          `INSERT INTO crm_prospects (organization_id, name, phone, source, city, state, address, zip_code, is_company, custom_fields, created_by)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+          `INSERT INTO crm_prospects (organization_id, name, phone, source, city, state, address, zip_code, is_company, custom_fields, created_by, carteira_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
           [
             org.organization_id, 
             p.name.trim(), 
@@ -3405,10 +3423,13 @@ router.post('/prospects/bulk', async (req, res) => {
             p.zip_code?.trim() || null,
             p.is_company === true || p.is_company === 'true' || p.is_company === '1',
             JSON.stringify(customFields),
-            req.userId
+            req.userId,
+            carteiraId
           ]
         );
         existingPhones.add(normalizedPhone);
+        existingPhones.add('k:' + keyOf(normalizedPhone));
+        if (otherKeys.has(keyOf(normalizedPhone))) inOtherCarteiras++;
         created++;
       } catch (err) {
         if (err.code === '23505') {
@@ -3419,7 +3440,7 @@ router.post('/prospects/bulk', async (req, res) => {
       }
     }
 
-    res.json({ created, duplicates });
+    res.json({ created, duplicates, in_other_carteiras: inOtherCarteiras });
   } catch (error) {
     console.error('Error bulk creating prospects:', error);
     res.status(500).json({ error: error.message });

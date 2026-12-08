@@ -55,6 +55,38 @@ export const OUTCOMES = [
 
 export type Temperature = "frio" | "morno" | "quente";
 
+/** O mesmo contato (mesmo telefone) em outra carteira */
+export interface OtherCarteira {
+  prospect_id: string;
+  carteira_id: string;
+  name: string;
+  color?: string | null;
+  status: ProspectStatus;
+  responsible_name?: string | null;
+}
+
+export interface Carteira {
+  id: string;
+  name: string;
+  description?: string | null;
+  color: string;
+  is_default: boolean;
+  default_funnel_id?: string | null;
+  default_funnel_name?: string | null;
+  members: Array<{ user_id: string; name: string }>;
+  total: number;
+  ativos: number;
+  meus: number;
+}
+
+export interface CarteiraPayload {
+  name: string;
+  description?: string | null;
+  color?: string;
+  default_funnel_id?: string | null;
+  member_ids?: string[];
+}
+
 export interface CarteiraProspect {
   id: string;
   name: string;
@@ -85,6 +117,11 @@ export interface CarteiraProspect {
   cadence_step?: number | null;
   cadence_total?: number | null;
   cadence_next_at?: string | null;
+  carteira_id?: string | null;
+  carteira_name?: string | null;
+  carteira_color?: string | null;
+  carteira_funnel_id?: string | null;
+  other_carteiras?: OtherCarteira[];
 }
 
 export interface CarteiraList {
@@ -97,7 +134,7 @@ export interface CarteiraList {
 
 export interface ProspectActivity {
   id: string;
-  type: "contact" | "reply" | "note" | "status_change" | "assigned" | "converted" | "cadence" | "reactivated";
+  type: "contact" | "reply" | "note" | "status_change" | "assigned" | "converted" | "cadence" | "reactivated" | "carteira";
   channel?: string | null;
   outcome?: string | null;
   from_value?: string | null;
@@ -116,6 +153,7 @@ export interface ProspectDetail {
 }
 
 export interface CarteiraFilters {
+  carteira?: string;
   owner?: string;
   status?: string;
   bucket?: Bucket | "";
@@ -204,10 +242,18 @@ export interface Painel {
   by_source: PainelRow[];
 }
 
-export function usePainel(days: number, enabled: boolean) {
+export function useCarteiras() {
   return useQuery({
-    queryKey: ["carteira", "painel", days],
-    queryFn: () => api<Painel>(`/api/crm/carteira/painel?days=${days}`),
+    queryKey: ["carteira", "carteiras"],
+    queryFn: () => api<{ carteiras: Carteira[]; can_manage: boolean }>("/api/crm/carteira/carteiras"),
+    staleTime: 30000,
+  });
+}
+
+export function usePainel(days: number, enabled: boolean, carteira = "") {
+  return useQuery({
+    queryKey: ["carteira", "painel", days, carteira],
+    queryFn: () => api<Painel>(`/api/crm/carteira/painel?days=${days}${carteira ? `&carteira=${carteira}` : ""}`),
     enabled,
     refetchInterval: 120000,
   });
@@ -249,7 +295,7 @@ export function useCarteiraMutations() {
   });
 
   const distribute = useMutation({
-    mutationFn: (body: { user_ids: string[]; prospect_ids?: string[]; only_unassigned?: boolean }) =>
+    mutationFn: (body: { user_ids: string[]; prospect_ids?: string[]; only_unassigned?: boolean; carteira_id?: string }) =>
       api<{ assigned: number; per_user: Array<{ name: string; count: number }> }>(
         "/api/crm/carteira/distribuir",
         { method: "POST", body }
@@ -291,5 +337,43 @@ export function useCarteiraMutations() {
     onError,
   });
 
-  return { registerContact, update, distribute, enrollCadence, stopCadence };
+  const saveCarteira = useMutation({
+    mutationFn: ({ id, ...body }: CarteiraPayload & { id?: string }): Promise<{ ok?: boolean; id?: string }> =>
+      id
+        ? api<{ ok: boolean }>(`/api/crm/carteira/carteiras/${id}`, { method: "PUT", body })
+        : api<{ id: string }>("/api/crm/carteira/carteiras", { method: "POST", body }),
+    onSuccess: (_r, v) => {
+      refresh();
+      toast.success(v.id ? "Carteira atualizada" : "Carteira criada");
+    },
+    onError,
+  });
+
+  const deleteCarteira = useMutation({
+    mutationFn: (id: string) => api<{ ok: boolean }>(`/api/crm/carteira/carteiras/${id}`, { method: "DELETE" }),
+    onSuccess: () => {
+      refresh();
+      toast.success("Carteira excluída");
+    },
+    onError,
+  });
+
+  const moveProspects = useMutation({
+    mutationFn: (body: { prospect_ids: string[]; carteira_id: string; mode: "move" | "copy" }) =>
+      api<{ mode: "move" | "copy"; done: number; already_there: number; not_allowed: number }>(
+        "/api/crm/carteira/mover",
+        { method: "POST", body }
+      ),
+    onSuccess: (r) => {
+      refresh();
+      const extra = [
+        r.already_there ? `${r.already_there} já estavam nela` : "",
+        r.not_allowed ? `${r.not_allowed} de outro responsável` : "",
+      ].filter(Boolean).join(" · ");
+      toast.success(`${r.done} ${r.done === 1 ? "contato" : "contatos"} ${r.mode === "copy" ? "copiados" : "movidos"}${extra ? ` · ${extra}` : ""}`);
+    },
+    onError,
+  });
+
+  return { registerContact, update, distribute, enrollCadence, stopCadence, saveCarteira, deleteCarteira, moveProspects };
 }

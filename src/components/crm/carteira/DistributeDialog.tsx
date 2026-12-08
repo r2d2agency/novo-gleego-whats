@@ -11,11 +11,12 @@ interface Props {
   /** Contatos selecionados; vazio = todos os ativos sem responsável */
   prospectIds: string[];
   unassignedCount: number;
+  carteiraId?: string;
   onDone?: () => void;
 }
 
 /** Distribuir contatos da carteira entre os SDRs, em rodízio. */
-export function DistributeDialog({ open, onOpenChange, prospectIds, unassignedCount, onDone }: Props) {
+export function DistributeDialog({ open, onOpenChange, prospectIds, unassignedCount, carteiraId, onDone }: Props) {
   const { data: users = [] } = useOrgUsers();
   const { distribute } = useCarteiraMutations();
   const [selected, setSelected] = useState<string[]>([]);
@@ -31,7 +32,7 @@ export function DistributeDialog({ open, onOpenChange, prospectIds, unassignedCo
     await distribute.mutateAsync(
       prospectIds.length > 0
         ? { user_ids: selected, prospect_ids: prospectIds }
-        : { user_ids: selected, only_unassigned: true }
+        : { user_ids: selected, only_unassigned: true, carteira_id: carteiraId || undefined }
     );
     onOpenChange(false);
     onDone?.();

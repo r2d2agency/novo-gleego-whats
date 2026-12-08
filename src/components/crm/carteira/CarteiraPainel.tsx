@@ -18,12 +18,13 @@ function Warn({ n }: { n: number }) {
 
 interface Props {
   onOpenPerson: (userId: string | null) => void;
+  carteira?: string;
 }
 
 /** Painel do gestor: como cada SDR e cada origem estão indo no período. */
-export function CarteiraPainel({ onOpenPerson }: Props) {
+export function CarteiraPainel({ onOpenPerson, carteira = "" }: Props) {
   const [days, setDays] = useState(7);
-  const { data, isLoading } = usePainel(days, true);
+  const { data, isLoading } = usePainel(days, true, carteira);
   const t = data?.total;
 
   const kpis = t

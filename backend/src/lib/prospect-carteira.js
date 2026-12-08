@@ -42,6 +42,26 @@ export const phoneKeySql = (expr) =>
           || right(regexp_replace(COALESCE(${expr}, ''), '\\D', '', 'g'), 8)
      ELSE regexp_replace(COALESCE(${expr}, ''), '\\D', '', 'g') END)`;
 
+/** A carteira "Geral" da organização (criada na primeira vez). */
+export async function ensureDefaultCarteira(orgId) {
+  const r = await query(`SELECT id FROM crm_carteiras WHERE organization_id = $1 AND is_default LIMIT 1`, [orgId]);
+  if (r.rows[0]) return r.rows[0].id;
+  await query(
+    `INSERT INTO crm_carteiras (organization_id, name, is_default) VALUES ($1, 'Geral', true) ON CONFLICT DO NOTHING`,
+    [orgId]
+  );
+  const again = await query(`SELECT id FROM crm_carteiras WHERE organization_id = $1 AND is_default LIMIT 1`, [orgId]);
+  return again.rows[0].id;
+}
+
+/** Carteira escolhida ao cadastrar: vazia = Geral; de outra organização = undefined. */
+export async function resolveCarteira(org, carteiraId) {
+  if (!carteiraId) return ensureDefaultCarteira(org.organization_id);
+  if (!/^[0-9a-f-]{36}$/i.test(carteiraId)) return undefined;
+  const r = await query(`SELECT id FROM crm_carteiras WHERE id = $1 AND organization_id = $2`, [carteiraId, org.organization_id]);
+  return r.rows[0]?.id;
+}
+
 export async function logProspectActivity({ organizationId, prospectId, userId = null, type, channel = null, outcome = null, fromValue = null, toValue = null, notes = null, createdAt = null }) {
   await query(
     `INSERT INTO crm_prospect_activities

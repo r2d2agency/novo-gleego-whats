@@ -34,9 +34,10 @@ interface CreateProspectData {
   address?: string;
   zip_code?: string;
   is_company?: boolean;
+  carteira_id?: string;
 }
 
-async function createProspect(data: CreateProspectData): Promise<Prospect> {
+async function createProspect(data: CreateProspectData): Promise<Prospect & { other_carteiras?: string[] }> {
   const res = await fetch(`${API_URL}/api/crm/prospects`, {
     method: "POST",
     headers: {
@@ -55,9 +56,10 @@ async function createProspect(data: CreateProspectData): Promise<Prospect> {
 interface BulkCreateData {
   prospects: Array<Record<string, string>>;
   createFields?: Array<{ field_key: string; field_label: string; field_type?: string }>;
+  carteira_id?: string;
 }
 
-async function bulkCreateProspects(data: BulkCreateData): Promise<{ created: number; duplicates: number }> {
+async function bulkCreateProspects(data: BulkCreateData): Promise<{ created: number; duplicates: number; in_other_carteiras?: number }> {
   const res = await fetch(`${API_URL}/api/crm/prospects/bulk`, {
     method: "POST",
     headers: {
@@ -172,10 +174,14 @@ export function useProspects() {
 
   const createMutation = useMutation({
     mutationFn: createProspect,
-    onSuccess: () => {
+    onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ["crm-prospects"] });
       queryClient.invalidateQueries({ queryKey: ["carteira"] });
-      toast.success("Prospect criado com sucesso");
+      if (data.other_carteiras?.length) {
+        toast.info(`Contato criado. Ele também está na carteira ${data.other_carteiras.join(", ")}`);
+      } else {
+        toast.success("Contato criado");
+      }
     },
     onError: (err: Error) => {
       toast.error(err.message);
@@ -188,7 +194,10 @@ export function useProspects() {
       queryClient.invalidateQueries({ queryKey: ["crm-prospects"] });
       queryClient.invalidateQueries({ queryKey: ["carteira"] });
       queryClient.invalidateQueries({ queryKey: ["crm-prospect-fields"] });
-      toast.success(`${data.created} prospects importados. ${data.duplicates} duplicados ignorados.`);
+      toast.success(
+        `${data.created} contatos importados. ${data.duplicates} já estavam nesta carteira e foram ignorados.`
+        + (data.in_other_carteiras ? ` ${data.in_other_carteiras} também estão em outra carteira.` : "")
+      );
     },
     onError: (err: Error) => {
       toast.error(err.message);

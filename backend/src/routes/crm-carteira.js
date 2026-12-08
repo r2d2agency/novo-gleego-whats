@@ -4,7 +4,7 @@ import { authenticate } from '../middleware/auth.js';
 import { getUserOrg } from './crm.js';
 import {
   PROSPECT_STATUSES, ACTIVE_STATUSES, STATUS_LABELS, CHANNEL_LABELS, OUTCOME_LABELS,
-  phoneKeySql, logProspectActivity, syncProspectConversations, stopProspectCadence,
+  phoneKeySql, logProspectActivity, syncProspectConversations, stopProspectCadence, ensureDefaultCarteira,
 } from '../lib/prospect-carteira.js';
 import { enrollProspects, getCadenceOptions } from '../lib/prospect-cadence.js';
 
@@ -38,10 +38,31 @@ async function loadOrg(req, res) {
   return org;
 }
 
-/** Filtros comuns (responsável, situação, busca, origem) */
+/**
+ * Carteiras que a pessoa enxerga: gestor vê todas; os demais veem as carteiras abertas (sem membros),
+ * as que participam e os contatos de que são responsáveis.
+ */
+function carteiraVisibility(org, userId, params) {
+  if (isManager(org.role)) return null;
+  params.push(userId);
+  const u = '$' + params.length;
+  return `(p.carteira_id IS NULL OR p.responsible_user_id = ${u} OR p.carteira_id IN (
+    SELECT c.id FROM crm_carteiras c
+    WHERE c.organization_id = p.organization_id
+      AND (NOT EXISTS (SELECT 1 FROM crm_carteira_members m WHERE m.carteira_id = c.id)
+           OR EXISTS (SELECT 1 FROM crm_carteira_members m WHERE m.carteira_id = c.id AND m.user_id = ${u}))))`;
+}
+
+/** Filtros comuns (carteira, responsável, situação, busca, origem) */
 function buildFilter(org, userId, q) {
   const params = [org.organization_id];
   const where = ['p.organization_id = $1'];
+  const vis = carteiraVisibility(org, userId, params);
+  if (vis) where.push(vis);
+  if (UUID_RE.test(q.carteira || '')) {
+    params.push(q.carteira);
+    where.push('p.carteira_id = $' + params.length);
+  }
   const owner = q.owner || 'all';
   if (owner === 'me') {
     params.push(userId);
@@ -85,6 +106,14 @@ const SELECT_FIELDS = `
   p.last_contact_at, p.last_reply_at, p.lost_reason, p.status_changed_at,
   p.converted_at, p.converted_deal_id, p.created_at, p.custom_fields,
   p.responsible_user_id, u.name AS responsible_name,
+  p.carteira_id, car.name AS carteira_name, car.color AS carteira_color, car.default_funnel_id AS carteira_funnel_id,
+  (SELECT COALESCE(json_agg(json_build_object(
+            'prospect_id', o2.id, 'carteira_id', c2.id, 'name', c2.name, 'color', c2.color,
+            'status', o2.status, 'responsible_name', u2.name) ORDER BY c2.name), '[]'::json)
+     FROM crm_prospects o2
+     JOIN crm_carteiras c2 ON c2.id = o2.carteira_id
+     LEFT JOIN users u2 ON u2.id = o2.responsible_user_id
+    WHERE o2.organization_id = p.organization_id AND o2.phone_key = p.phone_key AND o2.id <> p.id) AS other_carteiras,
   (${BUCKETS.aguardando}) AS awaiting_reply,
   (${ACTIVE_SQL} AND p.next_action_at < ${TODAY_START}) AS is_overdue,
   cad.enrollment_id AS cadence_enrollment_id, cad.cadence_name, cad.cadence_step, cad.cadence_total, cad.cadence_next_at`;
@@ -92,6 +121,7 @@ const SELECT_FIELDS = `
 // Cadência ativa do contato, se houver
 const JOINS = `
   LEFT JOIN users u ON u.id = p.responsible_user_id
+  LEFT JOIN crm_carteiras car ON car.id = p.carteira_id
   LEFT JOIN LATERAL (
     SELECT e.id AS enrollment_id, s.name AS cadence_name, e.current_step AS cadence_step, e.next_step_at AS cadence_next_at,
            (SELECT COUNT(*)::int FROM nurturing_sequence_steps st WHERE st.sequence_id = e.sequence_id) AS cadence_total
@@ -187,6 +217,248 @@ router.get('/opcoes-cadencia', async (req, res) => {
   }
 });
 
+// ================= Carteiras (listas de trabalho com nome) =================
+const COLOR_RE = /^#[0-9a-f]{6}$/i;
+
+/** A pessoa pode usar esta carteira? Gestor sempre; os demais se ela é aberta ou se participam. */
+async function canUseCarteira(org, userId, carteiraId) {
+  const r = await query(
+    `SELECT c.id,
+            EXISTS (SELECT 1 FROM crm_carteira_members m WHERE m.carteira_id = c.id) AS has_members,
+            EXISTS (SELECT 1 FROM crm_carteira_members m WHERE m.carteira_id = c.id AND m.user_id = $3) AS is_member
+       FROM crm_carteiras c WHERE c.id = $1 AND c.organization_id = $2`,
+    [carteiraId, org.organization_id, userId]
+  );
+  const c = r.rows[0];
+  if (!c) return false;
+  return isManager(org.role) || !c.has_members || c.is_member;
+}
+
+async function validateCarteiraBody(org, b, { partial = false } = {}) {
+  const out = {};
+  if (!partial || b.name !== undefined) {
+    const name = b.name?.toString().trim();
+    if (!name) return { error: 'Dê um nome para a carteira' };
+    if (name.length > 120) return { error: 'Nome muito longo' };
+    out.name = name;
+  }
+  if (b.description !== undefined) out.description = b.description?.toString().trim() || null;
+  if (b.color !== undefined) {
+    if (b.color && !COLOR_RE.test(b.color)) return { error: 'Cor inválida' };
+    out.color = b.color || '#6366f1';
+  }
+  if (b.default_funnel_id !== undefined) {
+    const fid = b.default_funnel_id || null;
+    if (fid) {
+      if (!UUID_RE.test(fid)) return { error: 'Funil inválido' };
+      const ok = await query(`SELECT 1 FROM crm_funnels WHERE id = $1 AND organization_id = $2`, [fid, org.organization_id]);
+      if (!ok.rows[0]) return { error: 'Funil não encontrado' };
+    }
+    out.default_funnel_id = fid;
+  }
+  let members;
+  if (b.member_ids !== undefined) {
+    members = Array.isArray(b.member_ids) ? [...new Set(b.member_ids.filter((id) => UUID_RE.test(id)))] : [];
+    if (members.length) {
+      const ok = await query(
+        `SELECT user_id FROM organization_members WHERE organization_id = $1 AND user_id = ANY($2::uuid[])`,
+        [org.organization_id, members]
+      );
+      if (ok.rows.length !== members.length) return { error: 'Alguma pessoa escolhida não faz parte da organização' };
+    }
+  }
+  return { fields: out, members };
+}
+
+async function saveMembers(carteiraId, members) {
+  if (members === undefined) return;
+  await query(`DELETE FROM crm_carteira_members WHERE carteira_id = $1 AND NOT (user_id = ANY($2::uuid[]))`, [carteiraId, members]);
+  for (const uid of members) {
+    await query(
+      `INSERT INTO crm_carteira_members (carteira_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+      [carteiraId, uid]
+    );
+  }
+}
+
+// Carteiras que a pessoa enxerga, com quem participa e quantos contatos tem
+router.get('/carteiras', async (req, res) => {
+  try {
+    const org = await loadOrg(req, res);
+    if (!org) return;
+    await ensureDefaultCarteira(org.organization_id);
+    const r = await query(
+      `SELECT c.id, c.name, c.description, c.color, c.is_default, c.default_funnel_id, f.name AS default_funnel_name,
+              c.created_at,
+              COALESCE((SELECT json_agg(json_build_object('user_id', m.user_id, 'name', u.name) ORDER BY u.name)
+                          FROM crm_carteira_members m JOIN users u ON u.id = m.user_id
+                         WHERE m.carteira_id = c.id), '[]'::json) AS members,
+              (SELECT COUNT(*)::int FROM crm_prospects p WHERE p.carteira_id = c.id) AS total,
+              (SELECT COUNT(*)::int FROM crm_prospects p WHERE p.carteira_id = c.id AND ${ACTIVE_SQL}) AS ativos,
+              (SELECT COUNT(*)::int FROM crm_prospects p WHERE p.carteira_id = c.id AND p.responsible_user_id = $2 AND ${ACTIVE_SQL}) AS meus
+         FROM crm_carteiras c
+         LEFT JOIN crm_funnels f ON f.id = c.default_funnel_id
+        WHERE c.organization_id = $1
+          AND ($3::boolean
+               OR NOT EXISTS (SELECT 1 FROM crm_carteira_members m WHERE m.carteira_id = c.id)
+               OR EXISTS (SELECT 1 FROM crm_carteira_members m WHERE m.carteira_id = c.id AND m.user_id = $2)
+               OR EXISTS (SELECT 1 FROM crm_prospects p WHERE p.carteira_id = c.id AND p.responsible_user_id = $2))
+        ORDER BY c.is_default DESC, c.name ASC`,
+      [org.organization_id, req.userId, isManager(org.role)]
+    );
+    res.json({ carteiras: r.rows, can_manage: isManager(org.role) });
+  } catch (error) {
+    console.error('[carteira] carteiras:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.post('/carteiras', async (req, res) => {
+  try {
+    const org = await loadOrg(req, res);
+    if (!org) return;
+    if (!isManager(org.role)) return res.status(403).json({ error: 'Só gestores criam carteiras' });
+    await ensureDefaultCarteira(org.organization_id);
+    const v = await validateCarteiraBody(org, req.body || {});
+    if (v.error) return res.status(400).json({ error: v.error });
+    const dup = await query(
+      `SELECT 1 FROM crm_carteiras WHERE organization_id = $1 AND lower(name) = lower($2)`,
+      [org.organization_id, v.fields.name]
+    );
+    if (dup.rows[0]) return res.status(409).json({ error: 'Já existe uma carteira com esse nome' });
+    const r = await query(
+      `INSERT INTO crm_carteiras (organization_id, name, description, color, default_funnel_id, created_by)
+       VALUES ($1, $2, $3, COALESCE($4, '#6366f1'), $5, $6) RETURNING id`,
+      [org.organization_id, v.fields.name, v.fields.description ?? null, v.fields.color ?? null,
+       v.fields.default_funnel_id ?? null, req.userId]
+    );
+    await saveMembers(r.rows[0].id, v.members ?? []);
+    res.status(201).json({ id: r.rows[0].id });
+  } catch (error) {
+    console.error('[carteira] criar carteira:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.put('/carteiras/:cid', async (req, res) => {
+  try {
+    const org = await loadOrg(req, res);
+    if (!org) return;
+    if (!isManager(org.role)) return res.status(403).json({ error: 'Só gestores editam carteiras' });
+    if (!UUID_RE.test(req.params.cid)) return res.status(404).json({ error: 'Carteira não encontrada' });
+    const cur = await query(`SELECT id FROM crm_carteiras WHERE id = $1 AND organization_id = $2`, [req.params.cid, org.organization_id]);
+    if (!cur.rows[0]) return res.status(404).json({ error: 'Carteira não encontrada' });
+    const v = await validateCarteiraBody(org, req.body || {}, { partial: true });
+    if (v.error) return res.status(400).json({ error: v.error });
+    if (v.fields.name) {
+      const dup = await query(
+        `SELECT 1 FROM crm_carteiras WHERE organization_id = $1 AND lower(name) = lower($2) AND id <> $3`,
+        [org.organization_id, v.fields.name, req.params.cid]
+      );
+      if (dup.rows[0]) return res.status(409).json({ error: 'Já existe uma carteira com esse nome' });
+    }
+    const entries = Object.entries(v.fields);
+    if (entries.length) {
+      await query(
+        `UPDATE crm_carteiras SET ${entries.map(([k], i) => `${k} = $${i + 2}`).join(', ')}, updated_at = NOW() WHERE id = $1`,
+        [req.params.cid, ...entries.map(([, val]) => val)]
+      );
+    }
+    await saveMembers(req.params.cid, v.members);
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('[carteira] editar carteira:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.delete('/carteiras/:cid', async (req, res) => {
+  try {
+    const org = await loadOrg(req, res);
+    if (!org) return;
+    if (!isManager(org.role)) return res.status(403).json({ error: 'Só gestores excluem carteiras' });
+    if (!UUID_RE.test(req.params.cid)) return res.status(404).json({ error: 'Carteira não encontrada' });
+    const cur = await query(
+      `SELECT c.is_default, (SELECT COUNT(*)::int FROM crm_prospects p WHERE p.carteira_id = c.id) AS total
+         FROM crm_carteiras c WHERE c.id = $1 AND c.organization_id = $2`,
+      [req.params.cid, org.organization_id]
+    );
+    const c = cur.rows[0];
+    if (!c) return res.status(404).json({ error: 'Carteira não encontrada' });
+    if (c.is_default) return res.status(400).json({ error: 'A carteira Geral não pode ser excluída' });
+    if (c.total > 0) {
+      return res.status(400).json({ error: `Esta carteira tem ${c.total} ${c.total === 1 ? 'contato' : 'contatos'}. Mova os contatos para outra carteira antes de excluir.` });
+    }
+    await query(`DELETE FROM crm_carteiras WHERE id = $1`, [req.params.cid]);
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('[carteira] excluir carteira:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Mover contatos para outra carteira, ou copiar (o mesmo contato passa a estar nas duas)
+router.post('/mover', async (req, res) => {
+  try {
+    const org = await loadOrg(req, res);
+    if (!org) return;
+    const mode = req.body.mode === 'copy' ? 'copy' : 'move';
+    const target = req.body.carteira_id;
+    if (!UUID_RE.test(target || '')) return res.status(400).json({ error: 'Escolha a carteira' });
+    if (!(await canUseCarteira(org, req.userId, target))) return res.status(403).json({ error: 'Você não participa desta carteira' });
+    const ids = Array.isArray(req.body.prospect_ids) ? req.body.prospect_ids.filter((id) => UUID_RE.test(id)) : [];
+    if (ids.length === 0) return res.status(400).json({ error: 'Escolha os contatos' });
+
+    const tgt = await query(`SELECT name FROM crm_carteiras WHERE id = $1`, [target]);
+    const targetName = tgt.rows[0].name;
+    const rows = await query(
+      `SELECT p.*, c.name AS carteira_name FROM crm_prospects p LEFT JOIN crm_carteiras c ON c.id = p.carteira_id
+        WHERE p.organization_id = $1 AND p.id = ANY($2::uuid[])`,
+      [org.organization_id, ids]
+    );
+    let done = 0, alreadyThere = 0, notAllowed = 0;
+    for (const p of rows.rows) {
+      if (p.carteira_id === target) { alreadyThere++; continue; }
+      if (mode === 'move' && !canWork(org, req.userId, p)) { notAllowed++; continue; }
+      const exists = await query(
+        `SELECT 1 FROM crm_prospects WHERE carteira_id = $1 AND (phone = $2 OR phone_key = $3) LIMIT 1`,
+        [target, p.phone, p.phone_key]
+      );
+      if (exists.rows[0]) { alreadyThere++; continue; }
+
+      if (mode === 'move') {
+        await query(`UPDATE crm_prospects SET carteira_id = $1, updated_at = NOW() WHERE id = $2`, [target, p.id]);
+        await logProspectActivity({
+          organizationId: org.organization_id, prospectId: p.id, userId: req.userId, type: 'carteira',
+          fromValue: p.carteira_name, toValue: targetName,
+        });
+      } else {
+        const ins = await query(
+          `INSERT INTO crm_prospects
+             (organization_id, carteira_id, name, phone, email, company_name, source, city, state, address, zip_code,
+              is_company, custom_fields, created_by, responsible_user_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+           ON CONFLICT (carteira_id, phone) DO NOTHING
+           RETURNING id`,
+          [org.organization_id, target, p.name, p.phone, p.email, p.company_name, p.source, p.city, p.state,
+           p.address, p.zip_code, p.is_company, JSON.stringify(p.custom_fields || {}), req.userId,
+           isManager(org.role) ? null : req.userId]
+        );
+        if (!ins.rows[0]) { alreadyThere++; continue; }
+        await logProspectActivity({
+          organizationId: org.organization_id, prospectId: ins.rows[0].id, userId: req.userId, type: 'carteira',
+          fromValue: p.carteira_name, toValue: targetName, notes: `Copiado da carteira ${p.carteira_name || ''}`.trim(),
+        });
+      }
+      done++;
+    }
+    res.json({ mode, done, already_there: alreadyThere, not_allowed: notAllowed });
+  } catch (error) {
+    console.error('[carteira] mover:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
 // Painel do gestor: números por SDR e por origem no período
 router.get('/painel', async (req, res) => {
   try {
@@ -217,10 +489,10 @@ router.get('/painel', async (req, res) => {
          FROM crm_prospect_activities a
          WHERE a.prospect_id = p.id AND a.created_at >= NOW() - make_interval(days => $2)
        ) act ON true
-       WHERE p.organization_id = $1
+       WHERE p.organization_id = $1 AND ($3::uuid IS NULL OR p.carteira_id = $3::uuid)
        GROUP BY 1, 2
        ORDER BY 2 NULLS LAST`,
-      [org.organization_id, days]
+      [org.organization_id, days, UUID_RE.test(req.query.carteira || '') ? req.query.carteira : null]
     );
 
     const byUser = await metrics('p.responsible_user_id', 'u.name');
@@ -544,8 +816,9 @@ router.post('/distribuir', async (req, res) => {
       const r = await query(
         `SELECT id FROM crm_prospects WHERE organization_id = $1 AND responsible_user_id IS NULL
            AND status IN ('novo', 'em_contato', 'respondeu', 'qualificado')
+           AND ($2::uuid IS NULL OR carteira_id = $2::uuid)
          ORDER BY created_at ASC`,
-        [org.organization_id]
+        [org.organization_id, UUID_RE.test(req.body.carteira_id || '') ? req.body.carteira_id : null]
       );
       ids = r.rows.map((x) => x.id);
     } else {

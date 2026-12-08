@@ -4366,6 +4366,87 @@ const migrationSteps = [
     CREATE INDEX IF NOT EXISTS idx_crm_deals_reactivate ON crm_deals (reactivate_at) WHERE reactivate_at IS NOT NULL AND reactivated_at IS NULL;
     CREATE INDEX IF NOT EXISTS idx_crm_prospects_sem_resposta ON crm_prospects (status_changed_at) WHERE status = 'sem_resposta';
   `, critical: false },
+  { name: 'CRM Carteiras', sql: `
+    CREATE TABLE IF NOT EXISTS crm_carteiras (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE NOT NULL,
+        name VARCHAR(120) NOT NULL,
+        description TEXT,
+        color VARCHAR(20) DEFAULT '#6366f1',
+        is_default BOOLEAN DEFAULT false,
+        default_funnel_id UUID REFERENCES crm_funnels(id) ON DELETE SET NULL,
+        created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_crm_carteiras_default ON crm_carteiras (organization_id) WHERE is_default;
+    CREATE INDEX IF NOT EXISTS idx_crm_carteiras_org ON crm_carteiras (organization_id);
+    CREATE TABLE IF NOT EXISTS crm_carteira_members (
+        carteira_id UUID REFERENCES crm_carteiras(id) ON DELETE CASCADE NOT NULL,
+        user_id UUID REFERENCES users(id) ON DELETE CASCADE NOT NULL,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        PRIMARY KEY (carteira_id, user_id)
+    );
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS carteira_id UUID REFERENCES crm_carteiras(id) ON DELETE CASCADE;
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS phone_key VARCHAR(30);
+
+    -- Contato sem carteira entra na "Geral" da organização; a chave do telefone acha o mesmo contato em outras carteiras
+    CREATE OR REPLACE FUNCTION crm_prospect_before_write() RETURNS trigger AS $fn$
+    DECLARE cid UUID;
+    BEGIN
+      NEW.phone_key := (CASE WHEN left(regexp_replace(COALESCE(NEW.phone, ''), '[^0-9]', '', 'g'), 2) = '55'
+          AND length(regexp_replace(COALESCE(NEW.phone, ''), '[^0-9]', '', 'g')) IN (12, 13)
+     THEN substring(regexp_replace(COALESCE(NEW.phone, ''), '[^0-9]', '', 'g') from 3 for 2)
+          || right(regexp_replace(COALESCE(NEW.phone, ''), '[^0-9]', '', 'g'), 8)
+     ELSE regexp_replace(COALESCE(NEW.phone, ''), '[^0-9]', '', 'g') END);
+      IF NEW.carteira_id IS NULL THEN
+        SELECT id INTO cid FROM crm_carteiras WHERE organization_id = NEW.organization_id AND is_default LIMIT 1;
+        IF cid IS NULL THEN
+          INSERT INTO crm_carteiras (organization_id, name, is_default) VALUES (NEW.organization_id, 'Geral', true)
+          ON CONFLICT DO NOTHING RETURNING id INTO cid;
+          IF cid IS NULL THEN
+            SELECT id INTO cid FROM crm_carteiras WHERE organization_id = NEW.organization_id AND is_default LIMIT 1;
+          END IF;
+        END IF;
+        NEW.carteira_id := cid;
+      END IF;
+      RETURN NEW;
+    END
+    $fn$ LANGUAGE plpgsql;
+    DROP TRIGGER IF EXISTS trg_crm_prospect_before_write ON crm_prospects;
+    CREATE TRIGGER trg_crm_prospect_before_write BEFORE INSERT OR UPDATE OF phone, carteira_id ON crm_prospects
+      FOR EACH ROW EXECUTE FUNCTION crm_prospect_before_write();
+
+    INSERT INTO crm_carteiras (organization_id, name, is_default)
+      SELECT DISTINCT p.organization_id, 'Geral', true FROM crm_prospects p
+      WHERE NOT EXISTS (SELECT 1 FROM crm_carteiras c WHERE c.organization_id = p.organization_id AND c.is_default)
+      ON CONFLICT DO NOTHING;
+    UPDATE crm_prospects p SET carteira_id = c.id
+      FROM crm_carteiras c WHERE c.organization_id = p.organization_id AND c.is_default AND p.carteira_id IS NULL;
+    UPDATE crm_prospects SET phone_key = (CASE WHEN left(regexp_replace(COALESCE(phone, ''), '[^0-9]', '', 'g'), 2) = '55'
+          AND length(regexp_replace(COALESCE(phone, ''), '[^0-9]', '', 'g')) IN (12, 13)
+     THEN substring(regexp_replace(COALESCE(phone, ''), '[^0-9]', '', 'g') from 3 for 2)
+          || right(regexp_replace(COALESCE(phone, ''), '[^0-9]', '', 'g'), 8)
+     ELSE regexp_replace(COALESCE(phone, ''), '[^0-9]', '', 'g') END) WHERE phone_key IS NULL;
+
+    -- O mesmo telefone pode estar em mais de uma carteira, mas só uma vez em cada
+    DO $drop$
+    DECLARE r RECORD;
+    BEGIN
+      FOR r IN
+        SELECT con.conname FROM pg_constraint con
+        WHERE con.conrelid = 'crm_prospects'::regclass AND con.contype = 'u'
+          AND (SELECT array_agg(a.attname::text ORDER BY a.attname) FROM pg_attribute a
+               WHERE a.attrelid = con.conrelid AND a.attnum = ANY(con.conkey)) = ARRAY['organization_id', 'phone']
+      LOOP
+        EXECUTE format('ALTER TABLE crm_prospects DROP CONSTRAINT %I', r.conname);
+      END LOOP;
+    END
+    $drop$;
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_crm_prospects_carteira_phone ON crm_prospects (carteira_id, phone);
+    CREATE INDEX IF NOT EXISTS idx_crm_prospects_org_phone_key ON crm_prospects (organization_id, phone_key);
+    CREATE INDEX IF NOT EXISTS idx_crm_prospects_carteira ON crm_prospects (carteira_id);
+  `, critical: false },
   { name: 'Access Groups', sql: `
     CREATE TABLE IF NOT EXISTS access_groups (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

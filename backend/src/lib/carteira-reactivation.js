@@ -103,7 +103,7 @@ async function reactivateLostDeals() {
            (organization_id, name, phone, email, company_name, source, responsible_user_id, status,
             status_changed_at, next_action_at, next_action_note, created_by)
          VALUES ($1, $2, $3, $4, $5, 'Reativação', $6, 'novo', NOW(), NOW(), $7, $6)
-         ON CONFLICT (organization_id, phone) DO UPDATE
+         ON CONFLICT (carteira_id, phone) DO UPDATE
            SET status = 'novo', status_changed_at = NOW(), next_action_at = NOW(),
                next_action_note = EXCLUDED.next_action_note, converted_at = NULL, updated_at = NOW()
          RETURNING id`,

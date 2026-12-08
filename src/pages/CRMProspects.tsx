@@ -16,14 +16,18 @@ import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import {
   ArrowRight, BarChart3, Building2, CalendarClock, Repeat, StopCircle, FileSpreadsheet, MessageCircle, MoreHorizontal, Phone, PhoneCall, Plus,
-  Search, Send, Shuffle, Trash2, Upload, Users, X,
+  Search, Send, Shuffle, Trash2, Upload, Users, X, Layers, Settings2, Copy,
 } from "lucide-react";
 import { useProspects } from "@/hooks/use-prospects";
 import { useCRMFunnels } from "@/hooks/use-crm";
 import { useAuth } from "@/contexts/AuthContext";
 import {
   BUCKET_INFO, BUCKET_ORDER, Bucket, CarteiraProspect, STATUS_INFO, STATUS_ORDER, useCarteira, useCarteiraMutations, useOrgUsers,
+  useCarteiras,
 } from "@/hooks/use-carteira";
+import { CarteiraChip, OtherCarteirasBadge } from "@/components/crm/carteira/CarteiraBadges";
+import { CarteirasDialog } from "@/components/crm/carteira/CarteirasDialog";
+import { MoveCarteiraDialog } from "@/components/crm/carteira/MoveCarteiraDialog";
 import ProspectImportDialog from "@/components/crm/ProspectImportDialog";
 import { ProspectCallsDialog } from "@/components/crm/ProspectCallsDialog";
 import { RegisterContactDialog } from "@/components/crm/carteira/RegisterContactDialog";
@@ -33,7 +37,8 @@ import { CadenceDialog } from "@/components/crm/carteira/CadenceDialog";
 import { CarteiraPainel } from "@/components/crm/carteira/CarteiraPainel";
 import { formatAgo, formatNextAction, formatPhone, TEMPERATURES } from "@/components/crm/carteira/carteira-utils";
 
-type ConvertTarget = Pick<CarteiraProspect, "id" | "name" | "phone" | "is_company">;
+type ConvertTarget = Pick<CarteiraProspect, "id" | "name" | "phone" | "is_company" | "carteira_funnel_id">;
+const CARTEIRA_KEY = "carteira:selected";
 
 const BUCKET_STYLE: Record<Bucket, string> = {
   aguardando: "text-amber-600",
@@ -89,6 +94,26 @@ export default function CRMProspects() {
   const [params, setParams] = useSearchParams();
   const { user } = useAuth();
   const [tab, setTab] = useState<"dia" | "carteira" | "painel">(params.get("source") ? "carteira" : "dia");
+  const carteiras = useCarteiras();
+  const carteiraList = carteiras.data?.carteiras || [];
+  const [carteira, setCarteiraState] = useState<string>(() => params.get("carteira") ?? localStorage.getItem(CARTEIRA_KEY) ?? "");
+  const setCarteira = (id: string) => {
+    setCarteiraState(id);
+    localStorage.setItem(CARTEIRA_KEY, id);
+    if (id) params.set("carteira", id); else params.delete("carteira");
+    setParams(params, { replace: true });
+  };
+  // Carteira salva que não existe mais (ou que a pessoa não vê): volta para todas
+  useEffect(() => {
+    if (carteira && carteiras.data && !carteiraList.some((c) => c.id === carteira)) setCarteira("");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [carteiras.data]);
+  const currentCarteira = carteiraList.find((c) => c.id === carteira);
+  const multi = carteiraList.length > 1;
+  const [showCarteiras, setShowCarteiras] = useState(false);
+  const [moveIds, setMoveIds] = useState<string[]>([]);
+  const [moveMode, setMoveMode] = useState<"move" | "copy">("move");
+  const openMove = (ids: string[], mode: "move" | "copy") => { setMoveMode(mode); setMoveIds(ids); };
 
   // Meu dia
   const [dayOwner, setDayOwner] = useState("me");
@@ -112,12 +137,12 @@ export default function CRMProspects() {
   useEffect(() => {
     setLimit(100);
     setSelectedIds([]);
-  }, [search, status, owner, source, cadenceFilter]);
+  }, [search, status, owner, source, cadenceFilter, carteira]);
 
-  const day = useCarteira({ owner: dayOwner, bucket, limit: 200 });
-  const list = useCarteira({ owner, status, search, source, cadence: cadenceFilter, limit });
+  const day = useCarteira({ carteira, owner: dayOwner, bucket, limit: 200 });
+  const list = useCarteira({ carteira, owner, status, search, source, cadence: cadenceFilter, limit });
   const { stopCadence } = useCarteiraMutations();
-  const unassigned = useCarteira({ owner: "none", status: "ativos", limit: 1 });
+  const unassigned = useCarteira({ carteira, owner: "none", status: "ativos", limit: 1 });
   const { data: users = [] } = useOrgUsers();
   const canManage = !!(day.data?.can_manage ?? list.data?.can_manage);
 
@@ -145,7 +170,7 @@ export default function CRMProspects() {
   const { createProspect, deleteProspect, convertToDeal, bulkDelete, bulkConvert } = useProspects();
   const { data: funnels } = useCRMFunnels();
 
-  const emptyProspect = { name: "", phone: "", source: "", city: "", state: "", address: "", zip_code: "", is_company: false };
+  const emptyProspect = { name: "", phone: "", source: "", city: "", state: "", address: "", zip_code: "", is_company: false, carteira_id: "" };
   const [newProspect, setNewProspect] = useState(emptyProspect);
   const [convertForm, setConvertForm] = useState({ funnel_id: "", title: "", create_company: false, company_name: "", owner_id: "" });
   const [bulkConvertFunnelId, setBulkConvertFunnelId] = useState("");
@@ -159,7 +184,7 @@ export default function CRMProspects() {
       toast.error("Nome e telefone são obrigatórios");
       return;
     }
-    await createProspect.mutateAsync(newProspect);
+    await createProspect.mutateAsync({ ...newProspect, carteira_id: newProspect.carteira_id || carteira || undefined });
     setNewProspect(emptyProspect);
     setShowAddDialog(false);
   };
@@ -179,7 +204,7 @@ export default function CRMProspects() {
   const openConvertDialog = (p: ConvertTarget) => {
     setConvertingProspect(p);
     setConvertForm({
-      funnel_id: funnels?.[0]?.id || "",
+      funnel_id: p.carteira_funnel_id || currentCarteira?.default_funnel_id || funnels?.[0]?.id || "",
       title: p.name,
       create_company: p.is_company || false,
       company_name: p.is_company ? p.name : "",
@@ -279,6 +304,16 @@ export default function CRMProspects() {
             <ArrowRight className="h-4 w-4 mr-2" />Virar negociação
           </DropdownMenuItem>
         )}
+        {multi && (
+          <>
+            <DropdownMenuItem onClick={() => openMove([p.id], "move")}>
+              <Layers className="h-4 w-4 mr-2" />Mover para outra carteira
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={() => openMove([p.id], "copy")}>
+              <Copy className="h-4 w-4 mr-2" />Copiar para outra carteira
+            </DropdownMenuItem>
+          </>
+        )}
         <DropdownMenuItem className="text-destructive" onClick={() => handleDelete(p.id)}>
           <Trash2 className="h-4 w-4 mr-2" />Excluir
         </DropdownMenuItem>
@@ -291,9 +326,37 @@ export default function CRMProspects() {
       <div className="space-y-4">
         {/* Cabeçalho */}
         <div className="flex flex-col sm:flex-row gap-3 sm:items-center justify-between">
-          <div>
+          <div className="space-y-1.5">
             <h1 className="text-lg lg:text-2xl font-bold">Carteira</h1>
-            <p className="text-sm text-muted-foreground">Contatos em prospecção, antes de virar negociação</p>
+            <div className="flex items-center gap-2 flex-wrap">
+              {multi ? (
+                <Select value={carteira || "all"} onValueChange={(v) => setCarteira(v === "all" ? "" : v)}>
+                  <SelectTrigger className="w-64 h-9">
+                    <Layers className="h-4 w-4 mr-2 shrink-0" />
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">Todas as carteiras</SelectItem>
+                    {carteiraList.map((c) => (
+                      <SelectItem key={c.id} value={c.id}>
+                        <span className="flex items-center gap-2">
+                          <span className="h-2 w-2 rounded-full" style={{ backgroundColor: c.color }} />
+                          {c.name}
+                          <span className="text-xs text-muted-foreground">{c.meus > 0 ? `· ${c.meus} meus` : `· ${c.ativos}`}</span>
+                        </span>
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              ) : (
+                <p className="text-sm text-muted-foreground">Contatos em prospecção, antes de virar negociação</p>
+              )}
+              {canManage && (
+                <Button variant="ghost" size="sm" onClick={() => setShowCarteiras(true)}>
+                  <Settings2 className="h-4 w-4 mr-1" />{multi ? "Carteiras" : "Criar carteiras"}
+                </Button>
+              )}
+            </div>
           </div>
           <div className="flex gap-2 flex-wrap">
             {canManage && (unassigned.data?.total || 0) > 0 && (
@@ -305,7 +368,7 @@ export default function CRMProspects() {
             <Button variant="outline" onClick={() => setShowImport(true)}>
               <Upload className="h-4 w-4 mr-2" />Importar
             </Button>
-            <Button onClick={() => setShowAddDialog(true)}>
+            <Button onClick={() => { setNewProspect({ ...emptyProspect, carteira_id: carteira }); setShowAddDialog(true); }}>
               <Plus className="h-4 w-4 mr-2" />Novo contato
             </Button>
           </div>
@@ -320,7 +383,7 @@ export default function CRMProspects() {
         </Tabs>
 
         {tab === "painel" && canManage ? (
-          <CarteiraPainel onOpenPerson={(id) => { setDayOwner(id || "none"); setTab("dia"); }} />
+          <CarteiraPainel carteira={carteira} onOpenPerson={(id) => { setDayOwner(id || "none"); setTab("dia"); }} />
         ) : tab === "dia" ? (
           <div className="space-y-4">
             {canManage && (
@@ -386,6 +449,8 @@ export default function CRMProspects() {
                           {!(p.awaiting_reply && p.status === "respondeu") && <StatusBadge status={p.status} />}
                           {p.awaiting_reply && <Badge className="bg-amber-500 hover:bg-amber-500">Respondeu {formatAgo(p.last_reply_at)}</Badge>}
                           <CadenceBadge p={p} />
+                          {multi && !carteira && <CarteiraChip name={p.carteira_name} color={p.carteira_color} />}
+                          <OtherCarteirasBadge p={p} />
                         </div>
                         <p className="text-sm text-muted-foreground">
                           {formatPhone(p.phone)}
@@ -479,9 +544,14 @@ export default function CRMProspects() {
                 <Button variant="outline" size="sm" onClick={() => setCadenceIds(selectedIds)}>
                   <Repeat className="h-4 w-4 mr-2" />Colocar em cadência
                 </Button>
-                <Button variant="outline" size="sm" onClick={() => { setBulkConvertFunnelId(funnels?.[0]?.id || ""); setShowBulkConvertDialog(true); }}>
+                <Button variant="outline" size="sm" onClick={() => { setBulkConvertFunnelId(currentCarteira?.default_funnel_id || funnels?.[0]?.id || ""); setShowBulkConvertDialog(true); }}>
                   <ArrowRight className="h-4 w-4 mr-2" />Virar negociação
                 </Button>
+                {multi && (
+                  <Button variant="outline" size="sm" onClick={() => openMove(selectedIds, "move")}>
+                    <Layers className="h-4 w-4 mr-2" />Outra carteira
+                  </Button>
+                )}
                 <Button variant="outline" size="sm" onClick={handleExportToCampaign}>
                   <Send className="h-4 w-4 mr-2" />Criar campanha
                 </Button>
@@ -541,6 +611,12 @@ export default function CRMProspects() {
                               <span className="font-medium">{p.name}</span>
                               {p.is_company && <Building2 className="h-3.5 w-3.5 text-blue-600" />}
                             </div>
+                            {((multi && !carteira) || (p.other_carteiras?.length || 0) > 0) && (
+                              <div className="flex flex-wrap gap-1 my-1">
+                                {multi && !carteira && <CarteiraChip name={p.carteira_name} color={p.carteira_color} />}
+                                <OtherCarteirasBadge p={p} />
+                              </div>
+                            )}
                             <p className="text-xs text-muted-foreground">
                               {formatPhone(p.phone)}{p.source ? ` · ${p.source}` : ""}
                             </p>
@@ -617,7 +693,19 @@ export default function CRMProspects() {
               <Checkbox id="is_company" checked={newProspect.is_company} onCheckedChange={(c) => setNewProspect((p) => ({ ...p, is_company: c as boolean }))} />
               <Label htmlFor="is_company" className="text-sm cursor-pointer">É uma empresa (será criada ao virar negociação)</Label>
             </div>
-            <p className="text-xs text-muted-foreground">O contato entra na sua carteira, com você como responsável.</p>
+            {multi && (
+              <div className="space-y-2 border-t pt-4">
+                <Label>Carteira</Label>
+                <Select
+                  value={newProspect.carteira_id || carteiraList.find((c) => c.is_default)?.id || ""}
+                  onValueChange={(v) => setNewProspect((p) => ({ ...p, carteira_id: v }))}
+                >
+                  <SelectTrigger><SelectValue /></SelectTrigger>
+                  <SelectContent>{carteiraList.map((c) => <SelectItem key={c.id} value={c.id}>{c.name}</SelectItem>)}</SelectContent>
+                </Select>
+              </div>
+            )}
+            <p className="text-xs text-muted-foreground">O contato fica com você como responsável. Se o telefone já estiver em outra carteira, ele entra mesmo assim e aparece o aviso.</p>
             <div className="flex justify-end gap-2 pt-2">
               <Button variant="outline" onClick={() => setShowAddDialog(false)}>Cancelar</Button>
               <Button onClick={handleAddProspect} disabled={createProspect.isPending}>{createProspect.isPending ? "Salvando..." : "Salvar"}</Button>
@@ -700,7 +788,7 @@ export default function CRMProspects() {
         </DialogContent>
       </Dialog>
 
-      <ProspectImportDialog open={showImport} onOpenChange={setShowImport} />
+      <ProspectImportDialog open={showImport} onOpenChange={setShowImport} carteiraId={carteira} />
 
       <RegisterContactDialog prospect={contactFor} onOpenChange={(o) => !o && setContactFor(null)} />
 
@@ -710,6 +798,7 @@ export default function CRMProspects() {
         onRegisterContact={(p) => setContactFor(p)}
         onConvert={(p) => openConvertDialog(p)}
         onCadence={(p) => setCadenceIds([p.id])}
+        onOpenProspect={(id) => setDetailId(id)}
       />
 
       <CadenceDialog
@@ -724,6 +813,18 @@ export default function CRMProspects() {
         onOpenChange={setShowDistribute}
         prospectIds={distributeIds}
         unassignedCount={unassigned.data?.total || 0}
+        carteiraId={carteira}
+        onDone={() => setSelectedIds([])}
+      />
+
+      <CarteirasDialog open={showCarteiras} onOpenChange={setShowCarteiras} />
+
+      <MoveCarteiraDialog
+        open={moveIds.length > 0}
+        onOpenChange={(o) => !o && setMoveIds([])}
+        prospectIds={moveIds}
+        fromCarteiraId={moveIds.length === 1 ? [...items, ...dayItems].find((x) => x.id === moveIds[0])?.carteira_id || carteira : carteira}
+        initialMode={moveMode}
         onDone={() => setSelectedIds([])}
       />
 
