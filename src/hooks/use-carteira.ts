@@ -97,7 +97,7 @@ export interface CarteiraList {
 
 export interface ProspectActivity {
   id: string;
-  type: "contact" | "reply" | "note" | "status_change" | "assigned" | "converted" | "cadence";
+  type: "contact" | "reply" | "note" | "status_change" | "assigned" | "converted" | "cadence" | "reactivated";
   channel?: string | null;
   outcome?: string | null;
   from_value?: string | null;

@@ -4360,6 +4360,12 @@ const migrationSteps = [
     CREATE INDEX IF NOT EXISTS idx_enrollments_prospect ON nurturing_enrollments (prospect_id) WHERE prospect_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_crm_prospect_activities_org_created ON crm_prospect_activities (organization_id, created_at DESC);
   `, critical: false },
+  { name: 'CRM Reativacao', sql: `
+    ALTER TABLE crm_deals ADD COLUMN IF NOT EXISTS reactivate_at TIMESTAMP WITH TIME ZONE;
+    ALTER TABLE crm_deals ADD COLUMN IF NOT EXISTS reactivated_at TIMESTAMP WITH TIME ZONE;
+    CREATE INDEX IF NOT EXISTS idx_crm_deals_reactivate ON crm_deals (reactivate_at) WHERE reactivate_at IS NOT NULL AND reactivated_at IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_crm_prospects_sem_resposta ON crm_prospects (status_changed_at) WHERE status = 'sem_resposta';
+  `, critical: false },
   { name: 'Access Groups', sql: `
     CREATE TABLE IF NOT EXISTS access_groups (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

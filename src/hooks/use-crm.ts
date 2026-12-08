@@ -119,6 +119,10 @@ export interface CRMDeal {
   inactivity_hours?: number;
   inactivity_color?: string;
   pending_tasks: number;
+  overdue_tasks?: number | string;
+  next_task_at?: string | null;
+  reactivate_at?: string | null;
+  reactivated_at?: string | null;
   upcoming_meetings?: number;
   scheduled_messages?: number;
   project_count?: number;

@@ -564,12 +564,13 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
      });
    };
 
-   const handleConfirmLoss = (reasonId: string, description: string) => {
+   const handleConfirmLoss = (reasonId: string, description: string, reactivateInDays: number | null) => {
      updateDeal.mutate({ 
        id: deal.id, 
        status: 'lost',
        loss_reason_id: reasonId,
-       lost_reason: description
+       lost_reason: description,
+       reactivate_in_days: reactivateInDays ?? 0
      } as any);
      setLossDialogOpen(false);
    };

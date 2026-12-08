@@ -115,7 +115,7 @@ export function CadenceDialog({ open, onOpenChange, prospectIds, onDone }: Props
             <ul className="text-sm text-muted-foreground space-y-1.5">
               <li className="flex gap-2"><CheckCircle2 className="h-4 w-4 text-green-600 shrink-0 mt-0.5" />Para sozinha quando o contato responde, e ele aparece em "Responderam".</li>
               <li className="flex gap-2"><Clock className="h-4 w-4 shrink-0 mt-0.5" />Envia de segunda a sexta, das 8h às 18h. Fora disso, espera o próximo horário.</li>
-              <li className="flex gap-2"><Clock className="h-4 w-4 shrink-0 mt-0.5" />Sem resposta 2 dias depois da última mensagem, o contato vai para "Sem resposta".</li>
+              <li className="flex gap-2"><Clock className="h-4 w-4 shrink-0 mt-0.5" />Sem resposta 2 dias depois da última mensagem, o contato vai para "Sem resposta" e volta para a fila 30 dias depois.</li>
             </ul>
           </div>
         )}

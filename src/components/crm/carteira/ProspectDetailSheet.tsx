@@ -11,7 +11,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/contexts/AuthContext";
 import {
-  ArrowRight, Building2, CalendarClock, MessageCircle, MessageSquareReply, Phone, StickyNote, UserRound, Repeat, Flag, StopCircle, Send,
+  ArrowRight, Building2, CalendarClock, MessageCircle, MessageSquareReply, Phone, StickyNote, UserRound, Repeat, Flag, StopCircle, Send, RotateCcw,
 } from "lucide-react";
 import {
   CHANNELS, OUTCOMES, STATUS_INFO, STATUS_ORDER, CarteiraProspect, ProspectActivity, ProspectStatus,
@@ -47,6 +47,8 @@ function describe(a: ProspectActivity) {
       return { icon: Flag, text: "Virou negociação" };
     case "cadence":
       return { icon: Send, text: a.to_value ? `Cadência: ${a.to_value}` : "Cadência" };
+    case "reactivated":
+      return { icon: RotateCcw, text: "Voltou para a fila" };
     default:
       return { icon: StickyNote, text: a.type };
   }

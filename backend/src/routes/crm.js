@@ -1002,6 +1002,8 @@ router.get('/funnels/:funnelId/deals', async (req, res) => {
         s.inactivity_color,
         g.name as group_name,
         (SELECT COUNT(*) FROM crm_tasks WHERE deal_id = d.id AND status = 'pending') as pending_tasks,
+        (SELECT COUNT(*) FROM crm_tasks WHERE deal_id = d.id AND status = 'pending' AND due_date < NOW()) as overdue_tasks,
+        (SELECT MIN(due_date) FROM crm_tasks WHERE deal_id = d.id AND status = 'pending' AND due_date >= NOW()) as next_task_at,
         (SELECT COUNT(*) FROM google_calendar_events WHERE crm_deal_id = d.id AND event_start > NOW() AND sync_status = 'synced') as upcoming_meetings,
         (SELECT COUNT(*) 
          FROM scheduled_messages sm
@@ -1271,7 +1273,8 @@ router.put('/deals/:id', async (req, res) => {
     if (!org) return res.status(403).json({ error: 'No organization' });
 
     const { stage_id, title, value, probability, expected_close_date, description, 
-            tags, owner_id, group_id, status, lost_reason, loss_reason_id, company_id, custom_fields } = req.body;
+            tags, owner_id, group_id, status, lost_reason, loss_reason_id, company_id, custom_fields,
+            reactivate_in_days } = req.body;
 
     // Get current deal for history
     const current = await query(`SELECT * FROM crm_deals WHERE id = $1`, [req.params.id]);
@@ -1309,6 +1312,20 @@ router.put('/deals/:id', async (req, res) => {
       updates.push(`won_at = NOW()`);
     } else if (status === 'lost') {
       updates.push(`lost_at = NOW()`);
+    }
+
+    // Perdido pode voltar para a Carteira depois de N dias; reaberto ou ganho cancela a volta
+    if (status === 'lost' && reactivate_in_days !== undefined) {
+      const days = parseInt(reactivate_in_days, 10);
+      if (Number.isFinite(days) && days > 0 && days <= 730) {
+        updates.push(`reactivate_at = NOW() + make_interval(days => $${paramIndex}::int)`, 'reactivated_at = NULL');
+        values.push(days);
+        paramIndex++;
+      } else {
+        updates.push('reactivate_at = NULL');
+      }
+    } else if (status !== undefined && status !== 'lost' && current.rows[0].reactivate_at) {
+      updates.push('reactivate_at = NULL');
     }
 
     values.push(req.params.id, org.organization_id);
@@ -1402,7 +1419,7 @@ router.put('/deals/:id', async (req, res) => {
       await query(
         `INSERT INTO crm_deal_history (deal_id, user_id, action, from_value, to_value, notes) 
          VALUES ($1, $2, 'status_changed', $3, 'lost', $4)`,
-        [req.params.id, req.userId, current.rows[0].status, `Motivo: ${reasonName}${lost_reason ? `. ${lost_reason}` : ''}`]
+        [req.params.id, req.userId, current.rows[0].status, `Motivo: ${reasonName}${lost_reason ? `. ${lost_reason}` : ''}${result.rows[0]?.reactivate_at ? `. Volta para a Carteira em ${new Date(result.rows[0].reactivate_at).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' })}` : ''}`]
       );
     }
 

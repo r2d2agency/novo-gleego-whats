@@ -79,6 +79,7 @@ import { syncTodaysDueBoletos, checkPaymentStatusUpdates } from './asaas-auto-sy
 import { executeCRMAutomations } from './crm-automation-scheduler.js';
 import { processEmailQueue } from './email-scheduler.js';
 import { executeNurturing } from './nurturing-scheduler.js';
+import { executeCarteiraReactivation } from './lib/carteira-reactivation.js';
 import { executeTaskReminders } from './task-reminder-scheduler.js';
 import { executeSecretaryFollowups } from './secretary-followup-scheduler.js';
 import { executeSecretaryDigest } from './secretary-digest-scheduler.js';
@@ -1328,6 +1329,17 @@ initDatabase().then((ok) => {
         await executeNurturing();
       } catch (error) {
         console.error('🔄 [CRON] Error executing nurturing sequences:', error);
+      }
+    }, {
+      timezone: 'America/Sao_Paulo'
+    });
+
+    // Carteira: "Sem resposta" e negociações perdidas voltam para a fila - a cada hora
+    cron.schedule('15 * * * *', async () => {
+      try {
+        await executeCarteiraReactivation();
+      } catch (error) {
+        console.error('[CRON] Error reactivating carteira:', error);
       }
     }, {
       timezone: 'America/Sao_Paulo'

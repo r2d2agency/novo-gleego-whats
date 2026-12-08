@@ -5,9 +5,10 @@ import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { CRMDeal } from "@/hooks/use-crm";
 import { cn } from "@/lib/utils";
-import { Building2, User, Clock, AlertTriangle, CheckSquare, Trophy, XCircle, Pause, Video, CalendarClock, Flame, Thermometer, Snowflake, TrendingUp, TrendingDown, Activity, FolderKanban, Webhook, MessageSquareWarning, ThumbsUp, ThumbsDown, Play, Zap, FileText } from "lucide-react";
-import { differenceInHours, parseISO } from "date-fns";
+import { Building2, User, Clock, AlertTriangle, CheckSquare, Trophy, XCircle, Pause, Video, CalendarClock, Flame, Thermometer, Snowflake, TrendingUp, TrendingDown, Activity, FolderKanban, Webhook, MessageSquareWarning, ThumbsUp, ThumbsDown, Play, Zap, FileText, CalendarX2, RotateCcw } from "lucide-react";
+import { differenceInHours, format, parseISO } from "date-fns";
 import { analyzeDeal } from "./PredictiveAnalytics";
+import { dealActionFlags } from "./deal-action";
 
 interface DealCardProps {
   deal: CRMDeal & { lead_score?: number; lead_score_label?: string };
@@ -26,6 +27,8 @@ export const DealCard = forwardRef<HTMLDivElement, DealCardProps>(
     // Convert pending_tasks to number (comes as string from API)
     const pendingTasksCount = Number(deal.pending_tasks) || 0;
     const hasPendingTasks = pendingTasksCount > 0;
+    const actionFlags = dealActionFlags(deal);
+    const nextTaskLabel = deal.next_task_at ? format(parseISO(deal.next_task_at), "dd/MM HH:mm") : null;
     
     // Upcoming meetings count
     const upcomingMeetingsCount = Number(deal.upcoming_meetings) || 0;
@@ -83,7 +86,8 @@ export const DealCard = forwardRef<HTMLDivElement, DealCardProps>(
       if (isLost) return "#ef4444";
       if (isPaused) return "#9ca3af";
       if (isInactive) return deal.inactivity_color || "#ef4444";
-      if (hasPendingTasks) return "#f59e0b";
+      if (actionFlags.overdue > 0) return "#ef4444";
+      if (actionFlags.noNextStep) return "#f59e0b";
       return undefined;
     };
 
@@ -268,6 +272,26 @@ export const DealCard = forwardRef<HTMLDivElement, DealCardProps>(
           </div>
         )}
 
+        {/* Sem próximo passo: nenhuma tarefa, reunião ou mensagem agendada */}
+        {actionFlags.noNextStep && (
+          <div className="flex items-center gap-1.5 text-xs text-amber-700 dark:text-amber-400 mb-2 bg-amber-50 dark:bg-amber-950/30 rounded px-2 py-1">
+            <CalendarX2 className="h-3.5 w-3.5 shrink-0" />
+            <span>Sem próximo passo</span>
+          </div>
+        )}
+
+        {/* Volta para a Carteira */}
+        {isLost && (deal.reactivated_at || deal.reactivate_at) && (
+          <div className="flex items-center gap-1.5 text-xs text-muted-foreground mb-2">
+            <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+            <span>
+              {deal.reactivated_at
+                ? "Voltou para a Carteira"
+                : `Volta para a Carteira em ${format(parseISO(deal.reactivate_at!), "dd/MM/yyyy")}`}
+            </span>
+          </div>
+        )}
+
         {/* Loss Reason */}
         {isLost && deal.lost_reason && (
           <div className="flex items-start gap-1.5 text-xs text-red-600 dark:text-red-400 mb-2 bg-red-50 dark:bg-red-950/30 rounded px-2 py-1.5">
@@ -402,13 +426,26 @@ export const DealCard = forwardRef<HTMLDivElement, DealCardProps>(
 
             {/* Pending tasks - highlighted */}
             {hasPendingTasks && !isWon && !isLost && (
-              <Badge 
-                variant="secondary" 
-                className="text-[10px] px-1.5 bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400 flex items-center gap-0.5"
-              >
-                <CheckSquare className="h-3 w-3" />
-                <span>{pendingTasksCount}</span>
-              </Badge>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Badge 
+                    variant="secondary" 
+                    className={cn(
+                      "text-[10px] px-1.5 flex items-center gap-0.5",
+                      actionFlags.overdue > 0
+                        ? "bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400"
+                        : "bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400"
+                    )}
+                  >
+                    <CheckSquare className="h-3 w-3" />
+                    <span>{pendingTasksCount}</span>
+                  </Badge>
+                </TooltipTrigger>
+                <TooltipContent side="top">
+                  {actionFlags.overdue > 0 && <p>{actionFlags.overdue} {actionFlags.overdue === 1 ? "tarefa atrasada" : "tarefas atrasadas"}</p>}
+                  <p>{nextTaskLabel ? `Próxima tarefa: ${nextTaskLabel}` : `${pendingTasksCount} ${pendingTasksCount === 1 ? "tarefa pendente" : "tarefas pendentes"}`}</p>
+                </TooltipContent>
+              </Tooltip>
             )}
 
             {/* Inactivity warning - hide for closed deals */}

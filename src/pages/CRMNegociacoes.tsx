@@ -10,9 +10,10 @@ import { DealFormDialog } from "@/components/crm/DealFormDialog";
 import { FunnelEditorDialog } from "@/components/crm/FunnelEditorDialog";
 import { WinCelebration } from "@/components/crm/WinCelebration";
 import { LossReasonDialog } from "@/components/crm/LossReasonDialog";
+import { DealActionFilter, dealActionFlags, matchesActionFilter } from "@/components/crm/deal-action";
 import { useCRMFunnels, useCRMFunnel, useCRMDeals, useCRMGroups, useCRMGroupMembers, useCRMDealMutations, useCRMDeal, CRMDeal, CRMFunnel } from "@/hooks/use-crm";
 import { api } from "@/lib/api";
-import { Plus, Settings, Loader2, Filter, User, Users, ArrowUpDown, CalendarIcon, X, LayoutGrid, List, Trophy, XCircle, Pause, CheckSquare, Trash2, ArrowRightLeft, UserPlus, Search } from "lucide-react";
+import { Plus, Settings, Loader2, Filter, User, Users, ArrowUpDown, CalendarIcon, X, LayoutGrid, List, Trophy, XCircle, Pause, CheckSquare, Trash2, ArrowRightLeft, UserPlus, Search, BellRing } from "lucide-react";
 import { useAuth } from "@/contexts/AuthContext";
 import { parseISO, format, startOfDay, endOfDay, isWithinInterval } from "date-fns";
 import { ptBR } from "date-fns/locale";
@@ -68,6 +69,7 @@ export default function CRMNegociacoes() {
   const [endDate, setEndDate] = useState<Date | undefined>(undefined);
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [searchTerm, setSearchTerm] = useState("");
+  const [actionFilter, setActionFilter] = useState<DealActionFilter>("all");
   
   // Selection mode
   const [selectionMode, setSelectionMode] = useState(false);
@@ -133,7 +135,7 @@ export default function CRMNegociacoes() {
   }, [updateDeal, dealsByStage]);
 
    // Handle confirmed loss with reason
-   const handleConfirmLoss = useCallback((reasonId: string, description: string) => {
+   const handleConfirmLoss = useCallback((reasonId: string, description: string, reactivateInDays: number | null) => {
      if (!pendingLossDeal) return;
      
      updateDeal.mutate({ 
@@ -141,6 +143,7 @@ export default function CRMNegociacoes() {
        status: 'lost',
        loss_reason_id: reasonId,
        lost_reason: description,
+       reactivate_in_days: reactivateInDays ?? 0,
        stage_id: pendingLossDeal.stageId
      } as any, {
       onSuccess: () => {
@@ -189,6 +192,12 @@ export default function CRMNegociacoes() {
         filtered = filtered.filter(d => d.status === statusFilter);
       }
       
+      // O que precisa de ação: sem próximo passo, tarefa atrasada, parado
+      if (actionFilter !== "all") {
+        const now = new Date();
+        filtered = filtered.filter(d => matchesActionFilter(d, actionFilter, now));
+      }
+
       // Filter by search term
       if (searchTerm) {
         const lowerSearch = searchTerm.toLowerCase();
@@ -237,7 +246,25 @@ export default function CRMNegociacoes() {
       acc[stageId] = filtered;
       return acc;
     }, {} as Record<string, CRMDeal[]>);
-  }, [dealsByStage, ownerFilter, groupFilter, sortOrder, user?.id, startDate, endDate, dateFilterType, statusFilter]);
+  }, [dealsByStage, ownerFilter, groupFilter, sortOrder, user?.id, startDate, endDate, dateFilterType, statusFilter, actionFilter, searchTerm]);
+
+  // Quantas negociações em aberto deste funil precisam de ação (para o filtro)
+  const actionCounts = useMemo(() => {
+    const counts = { needs_action: 0, no_next_step: 0, overdue: 0, stale: 0 };
+    const now = new Date();
+    Object.values(dealsByStage || {}).flat().forEach((d) => {
+      const deal = d as CRMDeal;
+      if (ownerFilter === "mine" && deal.owner_id !== user?.id) return;
+      if (ownerFilter !== "all" && ownerFilter !== "mine" && deal.owner_id !== ownerFilter) return;
+      if (groupFilter !== "all" && deal.group_id !== groupFilter) return;
+      const f = dealActionFlags(deal, now);
+      if (f.needsAction) counts.needs_action++;
+      if (f.noNextStep) counts.no_next_step++;
+      if (f.overdue > 0) counts.overdue++;
+      if (f.stale) counts.stale++;
+    });
+    return counts;
+  }, [dealsByStage, ownerFilter, groupFilter, user?.id]);
 
   const handleToggleSelect = useCallback((dealId: string) => {
     setSelectedDeals(prev => {
@@ -455,6 +482,21 @@ export default function CRMNegociacoes() {
                     {member.name}
                   </SelectItem>
                 ))}
+              </SelectContent>
+            </Select>
+
+            {/* Precisa de ação */}
+            <Select value={actionFilter} onValueChange={(v) => setActionFilter(v as DealActionFilter)}>
+              <SelectTrigger className={cn("w-[220px]", actionFilter !== "all" && "border-amber-500 text-amber-700 dark:text-amber-400")}>
+                <BellRing className="h-4 w-4 mr-2" />
+                <SelectValue placeholder="Ação" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">Todas as negociações</SelectItem>
+                <SelectItem value="needs_action">Precisa de ação ({actionCounts.needs_action})</SelectItem>
+                <SelectItem value="no_next_step">Sem próximo passo ({actionCounts.no_next_step})</SelectItem>
+                <SelectItem value="overdue">Tarefa atrasada ({actionCounts.overdue})</SelectItem>
+                <SelectItem value="stale">Parada ({actionCounts.stale})</SelectItem>
               </SelectContent>
             </Select>
 
