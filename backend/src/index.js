@@ -29,6 +29,7 @@ import chatbotsRoutes from './routes/chatbots.js';
 import departmentsRoutes from './routes/departments.js';
 import flowsRoutes from './routes/flows.js';
 import crmRoutes from './routes/crm.js';
+import { phoneVariants } from './lib/crm-conversation.js';
 import crmCarteiraRoutes from './routes/crm-carteira.js';
 import apiTokensRoutes from './routes/api-tokens.js';
 import mcpRoutes, { setInternalApiBase } from './mcp/mcp-server.js';
@@ -787,10 +788,15 @@ app.post('/api/meta/webhook', async (req, res) => {
 
             // Find or create conversation (using conversations table with contact_phone/remote_jid)
             let convResult = await dbQuery(
-              `SELECT id FROM conversations 
-               WHERE connection_id = $1 AND (contact_phone = $2 OR remote_jid = $3)
+              `SELECT id FROM conversations
+               WHERE connection_id = $1
+                 AND COALESCE(is_group, false) = false
+                 AND (contact_phone = ANY($2::text[]) OR remote_jid = ANY($3::text[]))
+               ORDER BY last_message_at DESC NULLS LAST
                LIMIT 1`,
-              [connection.id, normalizedPhone, remoteJid]
+              // Mesmo contato pode estar salvo com/sem 55 e com/sem o 9º dígito
+              // (a Meta envia sem o 9; templates/campanhas salvavam com o 9).
+              [connection.id, phoneVariants(normalizedPhone), phoneVariants(normalizedPhone).map((v) => `${v}@s.whatsapp.net`)]
             );
 
             if (convResult.rows.length === 0) {
