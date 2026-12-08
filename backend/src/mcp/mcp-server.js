@@ -46,20 +46,29 @@ function makeApi(userId, email) {
 
 const lastTouch = new Map();
 
+const WHERE_TOKENS = 'Gere um novo em Minha Conta > Ajustes > aba IA > Acesso do Claude ao CRM.';
+
+/** Devolve o contexto do usuário ou { denied: motivo } */
 async function authenticateToken(req) {
-  const h = req.headers.authorization || '';
-  const token = h.startsWith('Bearer ') ? h.slice(7).trim() : '';
-  if (!token.startsWith('gw_')) return null;
+  const h = (req.headers.authorization || '').trim();
+  if (!h) return { denied: `Sem token: envie o cabeçalho "Authorization: Bearer gw_...". ${WHERE_TOKENS}` };
+  const token = /^bearer\s+/i.test(h) ? h.replace(/^bearer\s+/i, '').trim() : '';
+  if (!token) return { denied: 'Cabeçalho Authorization deve ser "Bearer gw_..."' };
+  if (!token.startsWith('gw_')) return { denied: `Isto não é um token do Claude (começa com gw_). ${WHERE_TOKENS}` };
+  if (!/^gw_[0-9a-f]{48}$/.test(token)) {
+    return { denied: `Token incompleto ou com caracteres a mais (tem ${token.length} caracteres, o certo são 51). Copie de novo. ${WHERE_TOKENS}` };
+  }
   const r = await query(
-    `SELECT t.id, t.user_id, u.name, u.email
+    `SELECT t.id, t.user_id, t.revoked_at, u.name, u.email
        FROM user_api_tokens t JOIN users u ON u.id = t.user_id
-      WHERE t.token_hash = $1 AND t.revoked_at IS NULL`,
+      WHERE t.token_hash = $1`,
     [hashApiToken(token)]
   );
   const row = r.rows[0];
-  if (!row) return null;
+  if (!row) return { denied: `Token não encontrado (começa com ${token.slice(0, 10)}). ${WHERE_TOKENS}` };
+  if (row.revoked_at) return { denied: `Este token foi revogado. ${WHERE_TOKENS}` };
   const org = await getUserOrg(row.user_id);
-  if (!org) return null;
+  if (!org) return { denied: 'O dono deste token não faz parte de nenhuma organização' };
 
   const now = Date.now();
   if ((lastTouch.get(row.id) || 0) < now - 60_000) {
@@ -136,15 +145,18 @@ async function handleMessage(ctx, msg) {
   }
 }
 
-function unauthorized(res) {
+function unauthorized(res, reason) {
   res.set('WWW-Authenticate', 'Bearer realm="gleego-crm", error="invalid_token"');
-  return res.status(401).json(rpcError(null, -32001, 'Token inválido ou revogado. Gere um novo em Minha Conta > Ajustes > aba IA > Acesso do Claude ao CRM.'));
+  return res.status(401).json(rpcError(null, -32001, reason));
 }
 
 router.post('/', async (req, res) => {
   try {
     const ctx = await authenticateToken(req);
-    if (!ctx) return unauthorized(res);
+    if (ctx.denied) {
+      console.warn('[mcp] acesso negado:', ctx.denied.split('.')[0]);
+      return unauthorized(res, ctx.denied);
+    }
 
     const body = req.body;
     if (Array.isArray(body)) {
