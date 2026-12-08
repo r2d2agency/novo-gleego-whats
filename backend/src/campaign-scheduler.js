@@ -4,6 +4,7 @@ import * as uazapiProvider from './lib/uazapi-provider.js';
 import { executeFlow } from './lib/flow-executor.js';
 import { sendMetaTemplate } from './lib/meta-template-send.js';
 import { logDispatch } from './lib/campaign-dispatch-log.js';
+import { ensureContactConversation } from './lib/crm-conversation.js';
 // Translation map for common Evolution API errors
 const errorTranslations = {
   'not a whatsapp number': 'Número não é WhatsApp',
@@ -424,23 +425,11 @@ export async function executeCampaignMessages() {
 
             // Persist a chat_messages row so the conversation has history
             try {
-              const remoteJid = msg.phone.includes('@') ? msg.phone : `${msg.phone}@s.whatsapp.net`;
-              let conv = await query(
-                `SELECT id FROM conversations WHERE connection_id = $1 AND remote_jid = $2`,
-                [msg.connection_id, remoteJid]
-              );
-              let convId;
-              if (conv.rows.length === 0) {
-                const newConv = await query(
-                  `INSERT INTO conversations (connection_id, remote_jid, contact_name, contact_phone, last_message_at, updated_at)
-                   VALUES ($1, $2, $3, $4, NOW(), NOW())
-                   RETURNING id`,
-                  [msg.connection_id, remoteJid, msg.contact_name || '', msg.phone]
-                );
-                convId = newConv.rows[0].id;
-              } else {
-                convId = conv.rows[0].id;
-              }
+              // Procura a conversa do contato considerando com/sem 55 e com/sem o 9º dígito.
+              // A Meta costuma devolver o número SEM o 9 (ex.: 554799998888); antes o template
+              // era salvo numa conversa separada (com o 9) e "sumia" da conversa do contato.
+              const convId = await ensureContactConversation(msg.connection_id, msg.phone, msg.contact_name || '');
+              if (!convId) throw new Error('telefone inválido para salvar histórico');
               await query(
                 `INSERT INTO chat_messages (conversation_id, message_id, from_me, content, message_type, status, timestamp)
                  VALUES ($1, $2, true, $3, 'text', 'sent', NOW())`,
