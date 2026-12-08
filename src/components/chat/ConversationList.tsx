@@ -393,6 +393,54 @@ export function ConversationList({
     }
   };
 
+  const handleMergePhoneDuplicates = async () => {
+    setDeleting(true);
+    try {
+      type Preview = {
+        groups: number;
+        conversations_to_merge: number;
+        items: Array<{ contact_name: string; keep: { phone: string }; merge: Array<{ phone: string; messages: number }> }>;
+      };
+      const preview = await api<Preview>('/api/chat/conversations/merge-phone-duplicates', {
+        method: 'POST',
+        body: { dry_run: true },
+      });
+      if (!preview.groups) {
+        toast({ title: "Nada para juntar", description: "Nenhum contato com conversas duplicadas pelo 9º dígito." });
+        return;
+      }
+      const sample = preview.items.slice(0, 10).map(g =>
+        `• ${g.contact_name || g.keep.phone}: ${g.merge.map(m => `${m.phone} (${m.messages} msg)`).join(', ')} → ${g.keep.phone}`
+      ).join('\n');
+      const more = preview.items.length > 10 ? `\n... e mais ${preview.items.length - 10} contato(s)` : '';
+      const ok = window.confirm(
+        `${preview.groups} contato(s) têm conversas duplicadas (com/sem o 9º dígito).\n\n${sample}${more}\n\n` +
+        `As mensagens serão movidas para a conversa mais recente de cada contato e as duplicadas serão arquivadas (nada é apagado). Continuar?`
+      );
+      if (!ok) return;
+
+      const result = await api<{ message: string; errors?: Array<{ contact: string }> }>(
+        '/api/chat/conversations/merge-phone-duplicates',
+        { method: 'POST', body: {}, timeoutMs: 300000 }
+      );
+      toast({
+        title: "Conversas juntadas",
+        description: result.errors?.length
+          ? `${result.message} ${result.errors.length} contato(s) não puderam ser juntados.`
+          : result.message,
+      });
+      onRefresh();
+    } catch (error: any) {
+      toast({
+        title: "Erro ao juntar duplicadas",
+        description: error.message || "Não foi possível juntar as conversas",
+        variant: "destructive"
+      });
+    } finally {
+      setDeleting(false);
+    }
+  };
+
   const handleFinishStaleMeta = async () => {
     setDeleting(true);
     try {
@@ -529,6 +577,10 @@ export function ConversationList({
                   <DropdownMenuItem onClick={handleCleanupDuplicates} disabled={deleting}>
                     <Sparkles className="h-4 w-4 mr-2" />
                     Limpar duplicadas (@lid)
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onClick={handleMergePhoneDuplicates} disabled={deleting}>
+                    <Sparkles className="h-4 w-4 mr-2" />
+                    Juntar duplicadas (9º dígito)
                   </DropdownMenuItem>
                   <DropdownMenuItem onClick={handleFinishStaleMeta} disabled={deleting}>
                     <Clock className="h-4 w-4 mr-2" />

@@ -4,6 +4,7 @@ import { authenticate } from '../middleware/auth.js';
 import { getUserConnections, getUserOrganization } from '../lib/user-connections.js';
 import * as whatsappProvider from '../lib/whatsapp-provider.js';
 import { buildTemplateComponents, resolveParamValue } from '../lib/meta-template-send.js';
+import { findPhoneDuplicates, mergePhoneDuplicates } from '../lib/merge-phone-duplicates.js';
 import { startAgentSession, stopAgentSession, getActiveAgentSession, pauseSessionForHumanReply, setHumanTakeover, triggerAgentFirstMessage } from '../lib/ai-agent-processor.js';
 import path from 'path';
 import fs from 'fs';
@@ -1814,6 +1815,41 @@ router.delete('/conversations/:id', authenticate, async (req, res) => {
   } catch (error) {
     console.error('Delete conversation error:', error);
     res.status(500).json({ error: 'Erro ao excluir conversa' });
+  }
+});
+
+// Junta conversas do mesmo contato separadas pelo formato do número (55 / 9º dígito). Admin only.
+// body: { dry_run?: boolean } — dry_run devolve só a prévia, sem alterar nada.
+router.post('/conversations/merge-phone-duplicates', authenticate, async (req, res) => {
+  try {
+    const roleCheck = await query(
+      `SELECT om.role FROM organization_members om WHERE om.user_id = $1`,
+      [req.userId]
+    );
+    const userRole = roleCheck.rows[0]?.role;
+    if (!userRole || !['owner', 'admin'].includes(userRole)) {
+      return res.status(403).json({ error: 'Apenas administradores podem executar esta ação' });
+    }
+
+    const connectionIds = await getUserConnections(req.userId);
+    if (req.body?.dry_run) {
+      const groups = await findPhoneDuplicates(connectionIds);
+      return res.json({
+        dry_run: true,
+        groups: groups.length,
+        conversations_to_merge: groups.reduce((n, g) => n + g.merge.length, 0),
+        items: groups,
+      });
+    }
+
+    const result = await mergePhoneDuplicates(connectionIds);
+    res.json({
+      ...result,
+      message: `${result.merged} conversa(s) duplicada(s) juntada(s) em ${result.groups} contato(s); ${result.messages_moved} mensagem(ns) movida(s).`,
+    });
+  } catch (error) {
+    console.error('Merge phone duplicates error:', error);
+    res.status(500).json({ error: 'Erro ao juntar conversas duplicadas' });
   }
 });
 
