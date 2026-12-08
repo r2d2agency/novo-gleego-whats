@@ -544,7 +544,9 @@ const Chat = () => {
       }
       
       setMessages(msgs);
-      setHasMoreMessages(msgs.length >= 500);
+      // Com filtro de período ativo, pode haver mensagens mais antigas no banco:
+      // sempre oferece "Carregar anteriores" (ele desliga sozinho quando não houver mais).
+      setHasMoreMessages(msgs.length >= 500 || (historyDays > 0 && msgs.length > 0));
 
       // Mark as read
       if (conversation.unread_count > 0) {
@@ -656,6 +658,7 @@ const Chat = () => {
       
       setMessages(dedupeMessages([...olderMsgs, ...messages]));
       setHasMoreMessages(olderMsgs.length >= 500);
+      if (olderMsgs.length === 0) toast.info('Não há mensagens mais antigas salvas nesta conversa');
     } catch (error) {
       console.error('Error loading more messages:', error);
     } finally {
@@ -808,8 +811,11 @@ const Chat = () => {
       // Refresh messages and conversations - use the day range that was just synced
       // (and a higher limit), otherwise this silently falls back to the default
       // last-50-messages view and the newly imported history never becomes visible.
-      setHistoryDays(days);
-      const msgs = await getMessages(selectedConversation.id, { days, limit: 500 });
+      // Nunca reduz o período exibido (ex.: sincronizar "1 dia" escondia todo o resto
+      // do histórico em todas as conversas). Só amplia, e "Exibir tudo" (0) é mantido.
+      const effectiveDays = historyDays === 0 ? 0 : Math.max(historyDays, days);
+      setHistoryDays(effectiveDays);
+      const msgs = await getMessages(selectedConversation.id, { days: effectiveDays, limit: 500 });
       setMessages(msgs);
       loadConversations();
 

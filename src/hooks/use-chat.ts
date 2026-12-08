@@ -498,8 +498,8 @@ export const useChat = () => {
         url = `/api/uazapi/${params.connectionId}/sync-messages`;
         body = {
           chatId: params.remoteJid,
-          limit: (params.days ?? 30) * 500, // Aumentado para garantir histórico longo (30 dias padrão)
-          days: params.days ?? 30, // Enviando também o parâmetro days caso o backend suporte
+          limit: 5000, // teto; o backend para ao atingir o período em `days`
+          days: params.days ?? 30,
         };
      } else if (params.provider === 'wapi') {
        // W-API uses a different sync flow, but we can call sync-conversations for the whole instance
@@ -508,13 +508,18 @@ export const useChat = () => {
        body = {};
      }
  
-     const data = await api<{ imported: number; skipped?: number; total?: number; message?: string }>(
+     const data = await api<{ success?: boolean; error?: string; imported: number; skipped?: number; total?: number; message?: string }>(
        url,
        {
          method: 'POST',
          body,
+         timeoutMs: 300000, // sincronização longa: não cortar no timeout padrão
        }
      );
+     // Alguns provedores respondem 200 com { success: false } — antes isso aparecia como "sucesso" silencioso.
+     if (data && data.success === false) {
+       throw new Error(data.error || data.message || 'Falha ao sincronizar histórico');
+     }
      return data;
    }, []);
 

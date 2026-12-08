@@ -1088,17 +1088,23 @@ export async function syncChats(baseUrl, token, { limit = 200, onlyGroups, onlyC
  *
  * @param {string} chatId - JID do chat (ex: 5511999999999@s.whatsapp.net)
  */
-export async function syncMessages(baseUrl, token, chatId, { limit = 100, fromMe } = {}) {
+export async function syncMessages(baseUrl, token, chatId, { limit = 100, offset = 0, fromMe } = {}) {
   const body = {
     chatid: chatId,
     limit,
+    offset,
   };
   if (typeof fromMe === 'boolean') body.fromMe = fromMe;
 
   const r = await uazapiFetch(baseUrl, '/message/find', { method: 'POST', token, body, timeout: 30000 });
   if (!r.ok) return { success: false, error: r.data?.error || `HTTP ${r.status}`, messages: [] };
   const messages = Array.isArray(r.data) ? r.data : (r.data?.messages || r.data?.data || []);
-  return { success: true, messages };
+  return {
+    success: true,
+    messages,
+    hasMore: Array.isArray(r.data) ? undefined : r.data?.hasMore,
+    nextOffset: Array.isArray(r.data) ? undefined : r.data?.nextOffset,
+  };
 }
 
 /**

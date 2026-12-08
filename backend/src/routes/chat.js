@@ -2003,8 +2003,18 @@ router.get('/conversations/:id/messages', authenticate, async (req, res) => {
         params.push(before);
         paramIndex++;
       } else if (days && parseInt(days) > 0) {
-        // If days is provided, we filter messages from the last N days
-        sql += ` AND m.timestamp >= NOW() - ($${paramIndex} || ' days')::interval`;
+        // Filtra pelos últimos N dias, mas SEMPRE inclui pelo menos as 50 mensagens mais
+        // recentes da conversa. Sem isso, uma conversa parada há mais de N dias aparecia
+        // vazia (as mensagens continuam no banco, só não eram exibidas).
+        sql += ` AND (
+          m.timestamp >= NOW() - ($${paramIndex}::int * INTERVAL '1 day')
+          OR m.id IN (
+            SELECT id FROM chat_messages
+            WHERE conversation_id = $1
+            ORDER BY timestamp DESC
+            LIMIT 50
+          )
+        )`;
         params.push(parseInt(days));
         paramIndex++;
       }
