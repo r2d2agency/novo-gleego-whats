@@ -35,6 +35,7 @@ import { ProspectDetailSheet } from "@/components/crm/carteira/ProspectDetailShe
 import { DistributeDialog } from "@/components/crm/carteira/DistributeDialog";
 import { CadenceDialog } from "@/components/crm/carteira/CadenceDialog";
 import { CarteiraPainel } from "@/components/crm/carteira/CarteiraPainel";
+import { HelpInfo } from "@/components/HelpInfo";
 import { formatAgo, formatNextAction, formatPhone, TEMPERATURES } from "@/components/crm/carteira/carteira-utils";
 
 type ConvertTarget = Pick<CarteiraProspect, "id" | "name" | "phone" | "is_company" | "carteira_funnel_id">;
@@ -60,6 +61,38 @@ function TempDot({ value }: { value?: string | null }) {
 }
 
 const CAN_ENTER_CADENCE = ["novo", "em_contato", "sem_resposta"];
+
+const TAB_HELP: Record<"dia" | "carteira" | "painel", { title: string; steps: string[]; tip: string }> = {
+  dia: {
+    title: "Meu dia: o que fazer hoje",
+    steps: [
+      "Os quadros de cima separam seus contatos por prioridade. Comece por \"Responderam\": são pessoas esperando seu retorno.",
+      "Depois veja \"Atrasados\" e \"Para hoje\", que têm um próximo passo marcado.",
+      "Clique no contato para ver o histórico. Use \"Registrar contato\" depois de cada ligação ou mensagem e marque o próximo passo.",
+      "Quem não tem próximo passo aparece em \"Sem próximo passo\". Agende algo ou coloque em cadência.",
+    ],
+    tip: "Meta do dia: zerar \"Responderam\", \"Atrasados\" e \"Para hoje\".",
+  },
+  carteira: {
+    title: "Carteira: todos os contatos",
+    steps: [
+      "Use a busca e os filtros para achar contatos. Os filtros coloridos têm leads; os apagados estão vazios.",
+      "Marque vários contatos na caixinha para agir em lote: colocar em cadência, virar negociação, distribuir ou criar campanha.",
+      "No menu \"...\" de cada linha você registra contato, abre a conversa, coloca em cadência ou transforma em negociação.",
+      "Quando o contato tiver interesse real, use \"Virar negociação\": ele vira um card no funil com todo o histórico.",
+    ],
+    tip: "Cadência: envia mensagens automáticas em sequência e para sozinha quando o contato responde.",
+  },
+  painel: {
+    title: "Painel: acompanhamento do time",
+    steps: [
+      "Mostra quantos contatos cada pessoa tem e como estão andando.",
+      "Clique numa pessoa para abrir o \"Meu dia\" dela e ver o que está pendente.",
+      "Use \"Distribuir\" no topo para dividir os contatos sem responsável entre o time.",
+    ],
+    tip: "Só gestores veem esta aba.",
+  },
+};
 
 function CadenceBadge({ p }: { p: CarteiraProspect }) {
   if (!p.cadence_name) return null;
@@ -374,13 +407,16 @@ export default function CRMProspects() {
           </div>
         </div>
 
-        <Tabs value={tab} onValueChange={(v) => setTab(v as "dia" | "carteira" | "painel")}>
-          <TabsList>
-            <TabsTrigger value="dia"><CalendarClock className="h-4 w-4 mr-2" />Meu dia</TabsTrigger>
-            <TabsTrigger value="carteira"><Users className="h-4 w-4 mr-2" />Carteira</TabsTrigger>
-            {canManage && <TabsTrigger value="painel"><BarChart3 className="h-4 w-4 mr-2" />Painel</TabsTrigger>}
-          </TabsList>
-        </Tabs>
+        <div className="flex items-center gap-2">
+          <Tabs value={tab} onValueChange={(v) => setTab(v as "dia" | "carteira" | "painel")}>
+            <TabsList>
+              <TabsTrigger value="dia"><CalendarClock className="h-4 w-4 mr-2" />Meu dia</TabsTrigger>
+              <TabsTrigger value="carteira"><Users className="h-4 w-4 mr-2" />Carteira</TabsTrigger>
+              {canManage && <TabsTrigger value="painel"><BarChart3 className="h-4 w-4 mr-2" />Painel</TabsTrigger>}
+            </TabsList>
+          </Tabs>
+          <HelpInfo {...TAB_HELP[tab === "painel" && !canManage ? "dia" : tab]} />
+        </div>
 
         {tab === "painel" && canManage ? (
           <CarteiraPainel carteira={carteira} onOpenPerson={(id) => { setDayOwner(id || "none"); setTab("dia"); }} />
@@ -522,8 +558,12 @@ export default function CRMProspects() {
                     type="button"
                     onClick={() => setStatus(s.value)}
                     className={cn(
-                      "px-3 py-1.5 rounded-full border text-sm",
-                      status === s.value ? "bg-primary text-primary-foreground border-primary" : "bg-background hover:bg-muted"
+                      "px-3 py-1.5 rounded-full border text-sm transition-colors",
+                      status === s.value
+                        ? "bg-primary text-primary-foreground border-primary"
+                        : n
+                          ? cn(STATUS_INFO[s.value as keyof typeof STATUS_INFO]?.className || "bg-primary/10 text-primary border-primary/30", "font-medium hover:opacity-80")
+                          : "bg-background text-muted-foreground hover:bg-muted"
                     )}
                   >
                     {s.label}{n !== null ? ` (${n})` : ""}

@@ -21,6 +21,7 @@ import {
   FolderOpen, Users, X
 } from 'lucide-react';
 import { FlowEditorFullscreen } from '@/components/flows/FlowEditorFullscreen';
+import { HelpInfo } from '@/components/HelpInfo';
 import { FlowExecutionLogs } from '@/components/flows/FlowExecutionLogs';
 import { FlowMonitorDialog } from '@/components/flows/FlowMonitorDialog';
 import { api } from '@/lib/api';
@@ -247,6 +248,16 @@ export default function Fluxos() {
             <h1 className="text-3xl font-bold tracking-tight flex items-center gap-2">
               <GitBranch className="h-8 w-8 text-primary" />
               Fluxos
+              <HelpInfo
+                title="Fluxos (chatbot)"
+                steps={[
+                  "Fluxo é uma conversa automática: o robô manda mensagem, mostra menu, pergunta, e o caminho muda conforme a resposta do contato.",
+                  "Crie um fluxo e abra o editor para montar os blocos: Mensagem, Menu, Condição, Aguardar resposta, IA, Transferir para atendente e Fim.",
+                  "Ligue o gatilho por palavra-chave para o fluxo começar sozinho quando o contato mandar aquela palavra.",
+                  "Teste mandando a palavra-chave de outro número antes de liberar para os clientes.",
+                ]}
+                tip="Fluxo serve para atender quem chega ou responde. Para correr atrás de quem não respondeu, use a Cadência (Sequências)."
+              />
             </h1>
             <p className="text-muted-foreground">Crie fluxos visuais de automação para seus chatbots</p>
           </div>

@@ -6,6 +6,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useCadenceOptions, useCarteiraMutations } from "@/hooks/use-carteira";
 import { CheckCircle2, Clock, MessageCircle, Mail } from "lucide-react";
+import { HelpInfo } from "@/components/HelpInfo";
 
 interface Props {
   open: boolean;
@@ -44,7 +45,20 @@ export function CadenceDialog({ open, onOpenChange, prospectIds, onDone }: Props
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-lg">
         <DialogHeader>
-          <DialogTitle>Colocar em cadência</DialogTitle>
+          <DialogTitle className="flex items-center gap-2">
+            Colocar em cadência
+            <HelpInfo
+              title="Como funciona a cadência"
+              steps={[
+                "Primeiro crie a cadência em Sequências: uma lista de mensagens com o tempo de espera entre cada uma.",
+                "Aqui, escolha a cadência e o número de WhatsApp que vai enviar.",
+                "O sistema manda as mensagens sozinho, de segunda a sexta, das 8h às 18h.",
+                "Se o contato responder, a cadência para e ele aparece em \"Responderam\" no Meu dia para você continuar a conversa.",
+                "Sem resposta 2 dias depois da última mensagem, ele vai para \"Sem resposta\" e volta para a fila em 30 dias.",
+              ]}
+              tip="Número da API oficial (Meta) só envia template aprovado. Escolha o template em cada mensagem da sequência."
+            />
+          </DialogTitle>
           <DialogDescription>
             {prospectIds.length === 1 ? "1 contato vai" : `${prospectIds.length} contatos vão`} receber as mensagens da cadência automaticamente.
           </DialogDescription>
