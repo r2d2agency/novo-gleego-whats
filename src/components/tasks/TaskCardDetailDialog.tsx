@@ -13,7 +13,7 @@ import { Calendar as CalendarComponent } from "@/components/ui/calendar";
 import {
   TaskCardDetail, TaskChecklist, ChecklistTemplate,
   useTaskCardDetail, useTaskCardMutations, useChecklistMutations,
-  useTaskAttachmentMutations, useTaskCommentMutations, useChecklistTemplates,
+  useTaskAttachmentMutations, useTaskCommentMutations, useChecklistTemplates, useCardApproval,
 } from "@/hooks/use-task-boards";
 import { useUpload } from "@/hooks/use-upload";
 import { useAuth } from "@/contexts/AuthContext";
@@ -58,6 +58,9 @@ export function TaskCardDetailDialog({ cardId, boardId, isGlobal, open, onOpenCh
   const checklistMut = useChecklistMutations(cardId);
   const attachMut = useTaskAttachmentMutations(cardId);
   const commentMut = useTaskCommentMutations(cardId);
+  const approval = useCardApproval(cardId, boardId);
+  const [approvalNote, setApprovalNote] = useState("");
+  const [askingApproval, setAskingApproval] = useState(false);
   const { data: templates } = useChecklistTemplates();
   const { uploadFile, isUploading } = useUpload();
   const { user } = useAuth();
@@ -672,6 +675,37 @@ export function TaskCardDetailDialog({ cardId, boardId, isGlobal, open, onOpenCh
                       {card.client_visible === false ? <EyeOff className="h-4 w-4 shrink-0" /> : <Eye className="h-4 w-4 shrink-0 text-primary" />}
                       <span>{card.client_visible === false ? "Escondido do cliente. Clique para mostrar." : "O cliente vê este card no link dele."}</span>
                     </button>
+                  )}
+                  {card.board_client_portal && card.client_visible !== false && (
+                    <div className="rounded-md border p-2 space-y-2">
+                      <p className="text-xs font-medium">Aprovação do cliente</p>
+                      {card.approval_status === "pending" && (
+                        <div className="space-y-1">
+                          <Badge className="bg-amber-500/15 text-amber-700 border-amber-500/30 text-[10px]">Aguardando o cliente</Badge>
+                          {card.approval_note && <p className="text-xs text-muted-foreground break-words">{card.approval_note}</p>}
+                          <Button variant="ghost" size="sm" className="h-7 text-xs px-2" onClick={() => approval.cancel.mutate()}>Cancelar pedido</Button>
+                        </div>
+                      )}
+                      {card.approval_status === "approved" && <Badge className="bg-emerald-500/15 text-emerald-700 border-emerald-500/30 text-[10px]">Aprovado pelo cliente</Badge>}
+                      {card.approval_status === "changes_requested" && <Badge className="bg-red-500/15 text-red-700 border-red-500/30 text-[10px]">Cliente pediu ajuste (veja os comentários)</Badge>}
+                      {card.approval_status !== "pending" && (askingApproval ? (
+                        <div className="space-y-1">
+                          <Textarea value={approvalNote} onChange={e => setApprovalNote(e.target.value)} rows={2} className="text-xs" placeholder="O que o cliente precisa conferir? (opcional)" />
+                          <div className="flex gap-1">
+                            <Button size="sm" className="h-7 text-xs" disabled={approval.request.isPending}
+                              onClick={() => approval.request.mutate(approvalNote, { onSuccess: () => { setAskingApproval(false); setApprovalNote(""); } })}>
+                              Enviar
+                            </Button>
+                            <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => setAskingApproval(false)}>Cancelar</Button>
+                          </div>
+                        </div>
+                      ) : (
+                        <Button variant="outline" size="sm" className="h-7 text-xs w-full" onClick={() => setAskingApproval(true)}>
+                          {card.approval_status ? "Pedir aprovação de novo" : "Pedir aprovação"}
+                        </Button>
+                      ))}
+                      <p className="text-[10px] text-muted-foreground">O cliente vê em destaque no link e é avisado no WhatsApp, se ligado.</p>
+                    </div>
                   )}
                   {/* Status */}
                   <div>

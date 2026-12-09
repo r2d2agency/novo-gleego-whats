@@ -48,7 +48,8 @@ export default defineConfig(({ mode }) => ({
         ]
       },
       workbox: {
-        navigateFallbackDenylist: [/^\/api\//, /^\/uploads\//, /^\/auth$/, /^\/~oauth/],
+        // Links públicos (cliente sem login) sempre buscam a versão nova no servidor, nunca a cópia guardada
+        navigateFallbackDenylist: [/^\/api\//, /^\/uploads\//, /^\/auth$/, /^\/~oauth/, /^\/t\//, /^\/p\//, /^\/f\//, /^\/proposta\//, /^\/assinar\//, /^\/verificar\//],
         importScripts: ['/push-sw.js?version=2026-11-23'],
         maximumFileSizeToCacheInBytes: 10 * 1024 * 1024,
         globPatterns: ["**/*.{js,css,html,ico,png,svg,woff,woff2}"],

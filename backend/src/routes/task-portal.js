@@ -48,8 +48,10 @@ const clean = (v, max) => (v === undefined || v === null ? '' : String(v)).trim(
 async function loadBoard(token) {
   if (!token || token.length < 20) return null;
   const r = await query(
-    `SELECT b.id, b.organization_id, b.name, b.client_name, b.created_by
+    `SELECT b.id, b.organization_id, b.name, b.client_name, b.created_by, b.client_logo_url, b.client_welcome,
+            u.name AS team_name
        FROM task_boards b
+       LEFT JOIN users u ON u.id = b.created_by
       WHERE b.client_portal_token = $1 AND b.client_portal_enabled = true`,
     [token]
   );
@@ -70,6 +72,8 @@ async function visibleColumns(boardId) {
 const CARD_FIELDS = `
   tc.id, tc.column_id, tc.title, tc.description, tc.priority, tc.due_date, tc.status, tc.completed_at,
   tc.client_requested, tc.requester_name, tc.requester_department, tc.created_at, tc.updated_at, tc.position,
+  tc.client_event_at, tc.client_event, tc.approval_status, tc.approval_note, tc.approval_requested_at, tc.approval_answered_at,
+  (SELECT split_part(u.name, ' ', 1) FROM users u WHERE u.id = tc.assigned_to) AS responsible,
   (SELECT COUNT(*) FROM task_card_checklist_items i JOIN task_card_checklists cl ON cl.id = i.checklist_id WHERE cl.card_id = tc.id)::int AS checklist_total,
   (SELECT COUNT(*) FROM task_card_checklist_items i JOIN task_card_checklists cl ON cl.id = i.checklist_id WHERE cl.card_id = tc.id AND i.is_completed)::int AS checklist_done,
   (SELECT COUNT(*) FROM task_card_attachments a WHERE a.card_id = tc.id AND (a.client_visible OR a.from_client))::int AS attachment_count,
@@ -115,7 +119,13 @@ router.get('/:token', async (req, res) => {
       [board.id, columns.map((c) => c.id)]
     );
     res.json({
-      board: { name: board.name, client_name: board.client_name },
+      board: {
+        name: board.name,
+        client_name: board.client_name,
+        logo_url: board.client_logo_url,
+        welcome: board.client_welcome,
+        team_name: board.team_name,
+      },
       columns,
       cards: cards.rows,
     });
@@ -258,6 +268,40 @@ router.post('/:token/cards/:id/comments', async (req, res) => {
   } catch (error) {
     logError('[task-portal] comment', error);
     res.status(500).json({ error: 'Erro ao enviar' });
+  }
+});
+
+// Resposta do cliente a um pedido de aprovação
+router.post('/:token/cards/:id/approval', async (req, res) => {
+  try {
+    const board = await loadBoard(req.params.token);
+    if (!board) return res.status(404).json({ error: 'Link inválido ou desativado' });
+    if (tooMany(req.params.token)) return res.status(429).json({ error: 'Muitos envios seguidos. Tente de novo em 1 minuto.' });
+    const card = await visibleCard(board, req.params.id);
+    if (!card) return res.status(404).json({ error: 'Card não encontrado' });
+    if (card.approval_status !== 'pending') return res.status(400).json({ error: 'Este card não está aguardando aprovação' });
+    const decision = req.body?.decision;
+    if (!['approve', 'changes'].includes(decision)) return res.status(400).json({ error: 'Escolha aprovar ou pedir ajuste' });
+    const name = clean(req.body?.author_name, 120);
+    const note = clean(req.body?.note, 5000);
+    if (!name) return res.status(400).json({ error: 'Informe seu nome' });
+    if (decision === 'changes' && !note) return res.status(400).json({ error: 'Conte o que precisa ajustar' });
+    await query(
+      `UPDATE task_cards SET approval_status = $2, approval_answered_at = NOW(), updated_at = NOW() WHERE id = $1`,
+      [card.id, decision === 'approve' ? 'approved' : 'changes_requested']
+    );
+    const content = decision === 'approve' ? `✅ Aprovado${note ? `: ${note}` : ''}` : `✏️ Pediu ajuste: ${note}`;
+    await query(
+      `INSERT INTO task_card_comments (card_id, user_id, content, visibility, from_client, author_name)
+       VALUES ($1, NULL, $2, 'client', true, $3)`,
+      [card.id, content, name]
+    );
+    const full = await query(`SELECT id, assigned_to FROM task_cards WHERE id = $1`, [card.id]);
+    notifyTeam(board, full.rows[0], decision === 'approve' ? `${name} aprovou "${card.title}"` : `${name} pediu ajuste em "${card.title}"`, note || 'Aprovado');
+    res.json({ ok: true });
+  } catch (error) {
+    logError('[task-portal] approval', error);
+    res.status(500).json({ error: 'Erro ao registrar a resposta' });
   }
 });
 

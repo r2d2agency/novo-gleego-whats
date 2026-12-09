@@ -72,6 +72,15 @@ function MiniTaskCard({ card, isDragging, onClick }: { card: TaskCard; isDraggin
         );
       })()}
 
+      {card.approval_status && (
+        <span className={cn("inline-flex items-center gap-1 text-[10px] font-medium px-1.5 py-0.5 rounded-full mb-1.5 w-fit",
+          card.approval_status === "pending" && "bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400",
+          card.approval_status === "approved" && "bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-400",
+          card.approval_status === "changes_requested" && "bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400")}>
+          {card.approval_status === "pending" ? "Aguardando aprovação" : card.approval_status === "approved" ? "Aprovado pelo cliente" : "Cliente pediu ajuste"}
+        </span>
+      )}
+
       <div className="flex items-start gap-1.5 mb-1">
         {card.status === 'completed' ? (
           <CheckSquare className="h-4 w-4 text-green-500 shrink-0 mt-0.5" />

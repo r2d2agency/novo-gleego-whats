@@ -4,6 +4,7 @@ import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
 import { logInfo, logError } from '../logger.js';
 import { normalizeBrazilDateTime } from '../lib/timezone.js';
+import { recordClientEvent } from '../lib/task-client-events.js';
 
 const router = express.Router();
 router.use(authenticate);
@@ -157,6 +158,19 @@ router.use(authenticate);
       `ALTER TABLE task_card_comments ADD COLUMN IF NOT EXISTS author_name VARCHAR(120)`,
       `ALTER TABLE task_card_attachments ADD COLUMN IF NOT EXISTS client_visible BOOLEAN DEFAULT false`,
       `ALTER TABLE task_card_attachments ADD COLUMN IF NOT EXISTS from_client BOOLEAN DEFAULT false`,
+      `ALTER TABLE task_boards ADD COLUMN IF NOT EXISTS client_logo_url TEXT`,
+      `ALTER TABLE task_boards ADD COLUMN IF NOT EXISTS client_welcome TEXT`,
+      `ALTER TABLE task_boards ADD COLUMN IF NOT EXISTS client_whatsapp VARCHAR(255)`,
+      `ALTER TABLE task_boards ADD COLUMN IF NOT EXISTS client_notify_enabled BOOLEAN DEFAULT false`,
+      `ALTER TABLE task_boards ADD COLUMN IF NOT EXISTS client_notify_connection_id UUID`,
+      `ALTER TABLE task_boards ADD COLUMN IF NOT EXISTS client_portal_origin VARCHAR(255)`,
+      `ALTER TABLE task_cards ADD COLUMN IF NOT EXISTS client_event_at TIMESTAMPTZ`,
+      `ALTER TABLE task_cards ADD COLUMN IF NOT EXISTS client_event VARCHAR(255)`,
+      `ALTER TABLE task_cards ADD COLUMN IF NOT EXISTS client_notified_at TIMESTAMPTZ`,
+      `ALTER TABLE task_cards ADD COLUMN IF NOT EXISTS approval_status VARCHAR(20)`,
+      `ALTER TABLE task_cards ADD COLUMN IF NOT EXISTS approval_note TEXT`,
+      `ALTER TABLE task_cards ADD COLUMN IF NOT EXISTS approval_requested_at TIMESTAMPTZ`,
+      `ALTER TABLE task_cards ADD COLUMN IF NOT EXISTS approval_answered_at TIMESTAMPTZ`,
     ]) {
       try { await query(sql); } catch (e) { logError('[TaskBoards] portal column', e); }
     }
@@ -372,16 +386,32 @@ router.post('/boards/:id/client-portal', async (req, res) => {
     if (board.created_by !== req.userId && !canManage(org.role)) {
       return res.status(403).json({ error: 'Só quem criou o quadro ou um gestor pode compartilhar com o cliente' });
     }
-    const { enabled, client_name, regenerate } = req.body || {};
+    const body = req.body || {};
+    // Só letras e números: link do WhatsApp nunca corta no meio
     let token = board.client_portal_token;
-    if (!token || regenerate === true) token = crypto.randomBytes(24).toString('base64url');
+    if (!token || body.regenerate === true) token = crypto.randomBytes(20).toString('hex');
+    if (body.client_notify_connection_id) {
+      const c = await query(`SELECT id FROM connections WHERE id = $1 AND organization_id = $2`, [body.client_notify_connection_id, org.organization_id]);
+      if (!c.rows[0]) return res.status(400).json({ error: 'Conexão inválida' });
+    }
+    const origin = /^https?:\/\/[^/\s]+$/.test(String(req.headers.origin || '')) ? req.headers.origin : null;
+    const sets = ['client_portal_token = $2', 'updated_at = NOW()'];
+    const params = [board.id, token];
+    const set = (col, val) => { params.push(val); sets.push(`${col} = $${params.length}`); };
+    const text = (v, max) => (v === null ? null : String(v).trim().slice(0, max) || null);
+    if (typeof body.enabled === 'boolean') set('client_portal_enabled', body.enabled);
+    if (body.client_name !== undefined) set('client_name', text(body.client_name, 255));
+    if (body.client_logo_url !== undefined) set('client_logo_url', text(body.client_logo_url, 2000));
+    if (body.client_welcome !== undefined) set('client_welcome', text(body.client_welcome, 2000));
+    if (body.client_whatsapp !== undefined) set('client_whatsapp', text(body.client_whatsapp, 255));
+    if (typeof body.client_notify_enabled === 'boolean') set('client_notify_enabled', body.client_notify_enabled);
+    if (body.client_notify_connection_id !== undefined) set('client_notify_connection_id', body.client_notify_connection_id || null);
+    if (origin) set('client_portal_origin', origin);
     const r = await query(
-      `UPDATE task_boards SET client_portal_token = $1,
-              client_portal_enabled = COALESCE($2, client_portal_enabled),
-              client_name = CASE WHEN $3::boolean THEN NULLIF(TRIM($4::text), '') ELSE client_name END,
-              updated_at = NOW()
-        WHERE id = $5 RETURNING id, client_portal_token, client_portal_enabled, client_name`,
-      [token, typeof enabled === 'boolean' ? enabled : null, client_name !== undefined, client_name ?? null, board.id]
+      `UPDATE task_boards SET ${sets.join(', ')} WHERE id = $1
+        RETURNING id, client_portal_token, client_portal_enabled, client_name, client_logo_url, client_welcome,
+                  client_whatsapp, client_notify_enabled, client_notify_connection_id`,
+      params
     );
     res.json(r.rows[0]);
   } catch (error) {
@@ -730,6 +760,8 @@ router.put('/cards/:id', async (req, res) => {
 router.post('/cards/:id/move', async (req, res) => {
   try {
     const { column_id, position, board_id } = req.body;
+    const before = await query(`SELECT column_id FROM task_cards WHERE id = $1`, [req.params.id]);
+    const previousColumn = before.rows[0]?.column_id;
 
     if (board_id) {
       // Moving to another board - get first column
@@ -783,7 +815,55 @@ router.post('/cards/:id/move', async (req, res) => {
       console.error('Error syncing CRM task from card move:', syncErr);
     }
 
+    // Avisa o cliente do portal quando o card muda de etapa
+    if (!board_id && column_id && previousColumn && column_id !== previousColumn) {
+      const col = await query(`SELECT COALESCE(NULLIF(client_label, ''), name) AS label FROM task_board_columns WHERE id = $1`, [column_id]);
+      await recordClientEvent(req.params.id, `agora está em "${col.rows[0]?.label || 'outra etapa'}"`);
+    }
+
     res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Pedir aprovação do cliente (aparece em destaque no portal e avisa no WhatsApp)
+router.post('/cards/:id/request-approval', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'Sem organização' });
+    const note = String(req.body?.note || '').trim().slice(0, 2000) || null;
+    const r = await query(
+      `UPDATE task_cards tc SET approval_status = 'pending', approval_note = $1, approval_requested_at = NOW(),
+              approval_answered_at = NULL, updated_at = NOW()
+         FROM task_boards b
+        WHERE tc.id = $2 AND tc.organization_id = $3 AND b.id = tc.board_id AND b.client_portal_enabled = true
+        RETURNING tc.id`,
+      [note, req.params.id, org.organization_id]
+    );
+    if (!r.rows[0]) return res.status(400).json({ error: 'Ligue o link do cliente neste quadro para pedir aprovação' });
+    await query(
+      `INSERT INTO task_card_comments (card_id, user_id, content, visibility) VALUES ($1, $2, $3, 'client')`,
+      [req.params.id, req.userId, `📝 Pedido de aprovação${note ? `: ${note}` : ''}`]
+    );
+    await recordClientEvent(req.params.id, 'aguarda a sua aprovação', { force: true });
+    res.json({ ok: true });
+  } catch (error) {
+    logError('[TaskBoards] request approval', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Cancelar o pedido de aprovação
+router.delete('/cards/:id/request-approval', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'Sem organização' });
+    await query(
+      `UPDATE task_cards SET approval_status = NULL, approval_note = NULL WHERE id = $1 AND organization_id = $2 AND approval_status = 'pending'`,
+      [req.params.id, org.organization_id]
+    );
+    res.json({ ok: true });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -1005,6 +1085,7 @@ router.patch('/attachments/:id', async (req, res) => {
       [req.body?.client_visible === true, req.params.id, org.organization_id]
     );
     if (!r.rows[0]) return res.status(404).json({ error: 'Anexo não encontrado' });
+    if (r.rows[0].client_visible) await recordClientEvent(r.rows[0].card_id, 'tem um arquivo novo para você');
     res.json(r.rows[0]);
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -1030,6 +1111,7 @@ router.post('/cards/:cardId/comments', async (req, res) => {
        VALUES ($1, $2, $3, $4) RETURNING *`,
       [req.params.cardId, req.userId, content, visibility === 'client' ? 'client' : 'internal']
     );
+    if (visibility === 'client') await recordClientEvent(req.params.cardId, 'a equipe deixou uma mensagem');
     const comment = await query(
       `SELECT c.*, u.name as user_name FROM task_card_comments c
        LEFT JOIN users u ON u.id = c.user_id WHERE c.id = $1`,

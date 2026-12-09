@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -7,19 +7,30 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
 import { api, API_URL } from "@/lib/api";
 import { toast } from "sonner";
-import { CalendarDays, CheckCircle2, FileText, Loader2, MessageSquare, Paperclip, Plus, Send, X } from "lucide-react";
+import {
+  AlertTriangle, Bell, CalendarDays, CheckCircle2, Clock, FileText, Loader2, MessageSquare, Paperclip,
+  Plus, Search, Send, ThumbsUp, User, X,
+} from "lucide-react";
 
 type Column = { id: string; name: string; color: string; position: number; is_done_column: boolean };
+type Approval = "pending" | "approved" | "changes_requested" | null;
 type PortalCard = {
   id: string; column_id: string; title: string; description: string | null; priority: string;
   due_date: string | null; status: string; completed_at: string | null; client_requested: boolean;
   requester_name: string | null; requester_department: string | null; created_at: string; updated_at: string;
   checklist_total: number; checklist_done: number; attachment_count: number; comment_count: number;
+  client_event_at: string | null; client_event: string | null; responsible: string | null;
+  approval_status: Approval; approval_note: string | null; approval_requested_at: string | null; approval_answered_at: string | null;
 };
-type PortalData = { board: { name: string; client_name: string | null }; columns: Column[]; cards: PortalCard[] };
+type PortalData = {
+  board: { name: string; client_name: string | null; logo_url: string | null; welcome: string | null; team_name: string | null };
+  columns: Column[];
+  cards: PortalCard[];
+};
 type Attachment = { id: string; file_url: string; file_name: string | null; file_type: string | null; from_client: boolean; created_at: string };
 type Comment = { id: string; content: string; created_at: string; from_client: boolean; author: string };
 type CardDetail = PortalCard & { comments: Comment[]; attachments: Attachment[] };
@@ -27,9 +38,36 @@ type Uploaded = { url: string; filename: string; mimetype: string; size: number 
 
 const NAME_KEY = "portal-tarefas:nome";
 const ACCEPT = "image/*,video/*,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.zip";
-const fullUrl = (u: string) => (/^https?:\/\//.test(u) ? u : `${API_URL}${u}`);
+const DAY = 86400e3;
+const fullUrl = (u: string) => (/^(https?:\/\/|data:|blob:)/.test(u) ? u : `${API_URL}${u}`);
 const when = (d: string | null) => (d ? new Date(d).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : "");
 const day = (d: string | null) => (d ? new Date(d).toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit", year: "numeric" }) : "");
+const shortDay = (d: string | null) => (d ? new Date(d).toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit" }) : "");
+
+type Period = "todos" | "7" | "30" | "90" | "mes" | "custom";
+type Situation = "todos" | "abertos" | "concluidos" | "aprovacao" | "novidades" | "atrasados";
+
+/** Cards que o cliente já abriu, para marcar o que é novidade */
+function useSeen(token: string) {
+  const key = `portal-tarefas:visto:${token}`;
+  const [seen, setSeen] = useState<Record<string, number>>(() => {
+    try { return JSON.parse(localStorage.getItem(key) || "{}"); } catch { return {}; }
+  });
+  const markSeen = useCallback((id: string) => {
+    setSeen((prev) => {
+      const next = { ...prev, [id]: Date.now() };
+      localStorage.setItem(key, JSON.stringify(next));
+      return next;
+    });
+  }, [key]);
+  // Sem registro de visita, conta como novidade o que aconteceu nos últimos 7 dias
+  const isNew = useCallback((c: PortalCard) => {
+    if (!c.client_event_at) return false;
+    const base = seen[c.id] ?? Date.now() - 7 * DAY;
+    return new Date(c.client_event_at).getTime() > base;
+  }, [seen]);
+  return { isNew, markSeen };
+}
 
 async function uploadFiles(token: string, files: File[]): Promise<Uploaded[]> {
   if (!files.length) return [];
@@ -83,6 +121,28 @@ function AttachmentView({ a }: { a: Attachment }) {
   );
 }
 
+function ApprovalBadge({ status }: { status: Approval }) {
+  if (!status) return null;
+  const cfg = {
+    pending: ["Aguardando sua aprovação", "bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300"],
+    approved: ["Aprovado", "bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300"],
+    changes_requested: ["Ajuste pedido", "bg-red-100 text-red-800 dark:bg-red-900/40 dark:text-red-300"],
+  }[status];
+  return <span className={cn("inline-flex rounded-full px-2 py-0.5 text-[10px] font-semibold", cfg[1])}>{cfg[0]}</span>;
+}
+
+function Stat({ label, value, tone, onClick, active }: { label: string; value: string | number; tone?: string; onClick?: () => void; active?: boolean }) {
+  return (
+    <button
+      type="button" onClick={onClick} disabled={!onClick}
+      className={cn("rounded-lg border bg-background p-3 text-left transition", onClick && "hover:border-primary/50", active && "border-primary ring-1 ring-primary")}
+    >
+      <p className={cn("text-2xl font-bold leading-none", tone)}>{value}</p>
+      <p className="mt-1 text-xs text-muted-foreground">{label}</p>
+    </button>
+  );
+}
+
 export default function PortalTarefas() {
   const { token = "" } = useParams();
   const qc = useQueryClient();
@@ -92,17 +152,78 @@ export default function PortalTarefas() {
     refetchInterval: 30000,
     retry: false,
   });
+  const { isNew, markSeen } = useSeen(token);
   const [openCard, setOpenCard] = useState<string | null>(null);
   const [newOpen, setNewOpen] = useState(false);
+  const [period, setPeriod] = useState<Period>("todos");
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
+  const [situation, setSituation] = useState<Situation>("todos");
+  const [search, setSearch] = useState("");
 
-  const title = data?.board.client_name || data?.board.name || "Seus pedidos";
-  useEffect(() => { document.title = `${title} · Pedidos`; }, [title]);
+  const doneCols = useMemo(() => new Set((data?.columns || []).filter((c) => c.is_done_column).map((c) => c.id)), [data]);
+  const isDone = useCallback((c: PortalCard) => doneCols.has(c.column_id), [doneCols]);
+  const isLate = useCallback((c: PortalCard) => !!c.due_date && !isDone(c) && new Date(c.due_date).getTime() < Date.now(), [isDone]);
+
+  // Período (pela data do pedido)
+  const inPeriod = useMemo(() => {
+    const now = new Date();
+    let start = 0;
+    let end = Infinity;
+    if (period === "7" || period === "30" || period === "90") start = now.getTime() - Number(period) * DAY;
+    if (period === "mes") start = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+    if (period === "custom") {
+      if (from) start = new Date(`${from}T00:00:00`).getTime();
+      if (to) end = new Date(`${to}T23:59:59`).getTime();
+    }
+    return (data?.cards || []).filter((c) => {
+      const t = new Date(c.created_at).getTime();
+      return t >= start && t <= end;
+    });
+  }, [data, period, from, to]);
+
+  const visible = useMemo(() => {
+    const term = search.trim().toLowerCase();
+    return inPeriod.filter((c) => {
+      if (term && !`${c.title} ${c.description || ""} ${c.requester_name || ""}`.toLowerCase().includes(term)) return false;
+      switch (situation) {
+        case "abertos": return !isDone(c);
+        case "concluidos": return isDone(c);
+        case "aprovacao": return c.approval_status === "pending";
+        case "novidades": return isNew(c);
+        case "atrasados": return isLate(c);
+        default: return true;
+      }
+    });
+  }, [inPeriod, search, situation, isDone, isNew, isLate]);
+
+  const stats = useMemo(() => {
+    const done = inPeriod.filter(isDone);
+    const times = done.filter((c) => c.completed_at).map((c) => new Date(c.completed_at!).getTime() - new Date(c.created_at).getTime());
+    const avg = times.length ? times.reduce((a, b) => a + b, 0) / times.length / DAY : null;
+    return {
+      total: inPeriod.length,
+      open: inPeriod.length - done.length,
+      done: done.length,
+      late: inPeriod.filter(isLate).length,
+      approval: (data?.cards || []).filter((c) => c.approval_status === "pending").length,
+      news: (data?.cards || []).filter(isNew).length,
+      avg: avg === null ? "—" : avg < 1 ? "< 1 dia" : `${avg.toFixed(avg < 10 ? 1 : 0).replace(".", ",")} dias`,
+    };
+  }, [inPeriod, data, isDone, isLate, isNew]);
 
   const byColumn = useMemo(() => {
     const m: Record<string, PortalCard[]> = {};
-    for (const c of data?.cards || []) (m[c.column_id] ||= []).push(c);
+    for (const c of visible) (m[c.column_id] ||= []).push(c);
     return m;
-  }, [data]);
+  }, [visible]);
+
+  const title = data?.board.client_name || data?.board.name || "Seus pedidos";
+  const alerts = stats.approval + stats.news;
+  useEffect(() => { document.title = `${alerts ? `(${alerts}) ` : ""}${title} · Pedidos`; }, [title, alerts]);
+
+  const open = (id: string) => { setOpenCard(id); markSeen(id); };
+  const toggleSituation = (s: Situation) => setSituation((cur) => (cur === s ? "todos" : s));
 
   if (isLoading) {
     return <div className="flex min-h-screen items-center justify-center"><Loader2 className="h-8 w-8 animate-spin text-muted-foreground" /></div>;
@@ -118,24 +239,96 @@ export default function PortalTarefas() {
     );
   }
 
-  const total = data.cards.length;
-  const done = data.cards.filter((c) => data.columns.find((col) => col.id === c.column_id)?.is_done_column).length;
-
   return (
     <div className="min-h-screen bg-muted/30">
       <header className="border-b bg-background">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-4">
-          <div className="min-w-0">
-            <h1 className="truncate text-xl font-bold">{title}</h1>
-            <p className="text-sm text-muted-foreground">
-              {total} {total === 1 ? "pedido" : "pedidos"}{done ? ` · ${done} concluído${done === 1 ? "" : "s"}` : ""} · atualiza sozinho
-            </p>
+        <div className="mx-auto flex max-w-7xl flex-wrap items-start justify-between gap-4 px-4 py-4">
+          <div className="flex min-w-0 items-start gap-3">
+            {data.board.logo_url && (
+              <img src={fullUrl(data.board.logo_url)} alt={title} className="h-14 w-14 shrink-0 rounded-lg border bg-white object-contain p-1" />
+            )}
+            <div className="min-w-0">
+              <h1 className="truncate text-xl font-bold">{title}</h1>
+              {data.board.welcome && <p className="mt-0.5 max-w-2xl whitespace-pre-wrap text-sm text-muted-foreground">{data.board.welcome}</p>}
+              {data.board.team_name && (
+                <p className="mt-1 inline-flex items-center gap-1 text-xs text-muted-foreground"><User className="h-3 w-3" />Atendimento: {data.board.team_name}</p>
+              )}
+            </div>
           </div>
           <Button onClick={() => setNewOpen(true)}><Plus className="h-4 w-4 mr-2" />Nova solicitação</Button>
         </div>
       </header>
 
-      <main className="mx-auto max-w-7xl px-4 py-4">
+      <main className="mx-auto max-w-7xl space-y-4 px-4 py-4">
+        {(stats.approval > 0 || stats.news > 0) && (
+          <div className="flex flex-wrap gap-2">
+            {stats.approval > 0 && (
+              <button type="button" onClick={() => setSituation("aprovacao")}
+                className="inline-flex items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm font-medium text-amber-900 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+                <ThumbsUp className="h-4 w-4" />
+                {stats.approval} {stats.approval === 1 ? "pedido aguarda" : "pedidos aguardam"} sua aprovação
+              </button>
+            )}
+            {stats.news > 0 && (
+              <button type="button" onClick={() => setSituation("novidades")}
+                className="inline-flex items-center gap-2 rounded-lg border border-blue-300 bg-blue-50 px-3 py-2 text-sm font-medium text-blue-900 hover:bg-blue-100 dark:border-blue-800 dark:bg-blue-950/40 dark:text-blue-200">
+                <Bell className="h-4 w-4" />
+                {stats.news} {stats.news === 1 ? "pedido com novidade" : "pedidos com novidade"}
+              </button>
+            )}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-end gap-2">
+          <div className="relative min-w-[200px] flex-1">
+            <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
+            <Input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Buscar pedido" className="pl-8" />
+          </div>
+          <Select value={period} onValueChange={(v) => setPeriod(v as Period)}>
+            <SelectTrigger className="w-[170px]" aria-label="Período"><CalendarDays className="h-4 w-4 mr-1" /><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="todos">Todo o período</SelectItem>
+              <SelectItem value="7">Últimos 7 dias</SelectItem>
+              <SelectItem value="30">Últimos 30 dias</SelectItem>
+              <SelectItem value="90">Últimos 90 dias</SelectItem>
+              <SelectItem value="mes">Este mês</SelectItem>
+              <SelectItem value="custom">Escolher datas</SelectItem>
+            </SelectContent>
+          </Select>
+          {period === "custom" && (
+            <>
+              <div className="space-y-1">
+                <Label htmlFor="pt-from" className="text-xs">De</Label>
+                <Input id="pt-from" type="date" value={from} onChange={(e) => setFrom(e.target.value)} className="w-[150px]" />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="pt-to" className="text-xs">Até</Label>
+                <Input id="pt-to" type="date" value={to} onChange={(e) => setTo(e.target.value)} className="w-[150px]" />
+              </div>
+            </>
+          )}
+          <Select value={situation} onValueChange={(v) => setSituation(v as Situation)}>
+            <SelectTrigger className="w-[190px]" aria-label="Situação"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="todos">Todas as situações</SelectItem>
+              <SelectItem value="abertos">Em aberto</SelectItem>
+              <SelectItem value="concluidos">Concluídos</SelectItem>
+              <SelectItem value="aprovacao">Aguardando aprovação</SelectItem>
+              <SelectItem value="novidades">Com novidade</SelectItem>
+              <SelectItem value="atrasados">Atrasados</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+          <Stat label="Pedidos no período" value={stats.total} onClick={() => setSituation("todos")} active={situation === "todos"} />
+          <Stat label="Em aberto" value={stats.open} tone="text-blue-600" onClick={() => toggleSituation("abertos")} active={situation === "abertos"} />
+          <Stat label="Concluídos" value={stats.done} tone="text-emerald-600" onClick={() => toggleSituation("concluidos")} active={situation === "concluidos"} />
+          <Stat label="Atrasados" value={stats.late} tone={stats.late ? "text-red-600" : undefined} onClick={() => toggleSituation("atrasados")} active={situation === "atrasados"} />
+          <Stat label="Aguardando você" value={stats.approval} tone={stats.approval ? "text-amber-600" : undefined} onClick={() => toggleSituation("aprovacao")} active={situation === "aprovacao"} />
+          <Stat label="Tempo médio de entrega" value={stats.avg} />
+        </div>
+
         {data.columns.length === 0 ? (
           <p className="py-16 text-center text-sm text-muted-foreground">Este quadro ainda não está pronto.</p>
         ) : (
@@ -151,32 +344,49 @@ export default function PortalTarefas() {
                   </div>
                   <div className="space-y-2 p-2">
                     {list.length === 0 && <p className="py-6 text-center text-xs text-muted-foreground">Nada aqui</p>}
-                    {list.map((c) => (
-                      <button
-                        key={c.id} type="button" onClick={() => setOpenCard(c.id)}
-                        className="w-full rounded-md border bg-background p-3 text-left shadow-sm transition hover:border-primary/50"
-                      >
-                        <p className={cn("text-sm font-medium", col.is_done_column && "text-muted-foreground")}>{c.title}</p>
-                        {c.requester_name && (
-                          <p className="mt-0.5 text-xs text-muted-foreground">
-                            por {c.requester_name}{c.requester_department ? ` · ${c.requester_department}` : ""}
-                          </p>
-                        )}
-                        {c.checklist_total > 0 && (
-                          <div className="mt-2">
-                            <div className="h-1.5 rounded-full bg-muted">
-                              <div className="h-1.5 rounded-full bg-primary" style={{ width: `${Math.round((c.checklist_done / c.checklist_total) * 100)}%` }} />
+                    {list.map((c) => {
+                      const fresh = isNew(c);
+                      const late = isLate(c);
+                      return (
+                        <button
+                          key={c.id} type="button" onClick={() => open(c.id)}
+                          className={cn("w-full rounded-md border bg-background p-3 text-left shadow-sm transition hover:border-primary/50",
+                            c.approval_status === "pending" && "border-amber-400", fresh && "ring-1 ring-blue-400")}
+                        >
+                          {(fresh || c.approval_status) && (
+                            <div className="mb-1.5 flex flex-wrap items-center gap-1">
+                              {fresh && <span className="inline-flex items-center gap-1 rounded-full bg-blue-100 px-2 py-0.5 text-[10px] font-semibold text-blue-800 dark:bg-blue-900/40 dark:text-blue-300"><span className="h-1.5 w-1.5 rounded-full bg-blue-600" />Novidade</span>}
+                              <ApprovalBadge status={c.approval_status} />
                             </div>
-                            <p className="mt-1 text-[11px] text-muted-foreground">{c.checklist_done} de {c.checklist_total} etapas feitas</p>
+                          )}
+                          <p className={cn("text-sm font-medium", isDone(c) && "text-muted-foreground")}>{c.title}</p>
+                          {fresh && c.client_event && <p className="mt-0.5 text-xs text-blue-700 dark:text-blue-300">{c.client_event}</p>}
+                          <p className="mt-1 text-xs text-muted-foreground">
+                            Pedido em {shortDay(c.created_at)}{c.requester_name ? ` por ${c.requester_name}` : ""}{c.requester_department ? ` · ${c.requester_department}` : ""}
+                          </p>
+                          {c.checklist_total > 0 && (
+                            <div className="mt-2">
+                              <div className="h-1.5 rounded-full bg-muted">
+                                <div className="h-1.5 rounded-full bg-primary" style={{ width: `${Math.round((c.checklist_done / c.checklist_total) * 100)}%` }} />
+                              </div>
+                              <p className="mt-1 text-[11px] text-muted-foreground">{c.checklist_done} de {c.checklist_total} etapas feitas</p>
+                            </div>
+                          )}
+                          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+                            {c.due_date && (
+                              <span className={cn("inline-flex items-center gap-1", late && "font-semibold text-red-600")}>
+                                {late ? <AlertTriangle className="h-3 w-3" /> : <CalendarDays className="h-3 w-3" />}
+                                {late ? "Atrasado · " : "Prazo "}{shortDay(c.due_date)}
+                              </span>
+                            )}
+                            {isDone(c) && c.completed_at && <span className="inline-flex items-center gap-1 text-emerald-700"><CheckCircle2 className="h-3 w-3" />Entregue {shortDay(c.completed_at)}</span>}
+                            {c.responsible && <span className="inline-flex items-center gap-1"><User className="h-3 w-3" />{c.responsible}</span>}
+                            {c.comment_count > 0 && <span className="inline-flex items-center gap-1"><MessageSquare className="h-3 w-3" />{c.comment_count}</span>}
+                            {c.attachment_count > 0 && <span className="inline-flex items-center gap-1"><Paperclip className="h-3 w-3" />{c.attachment_count}</span>}
                           </div>
-                        )}
-                        <div className="mt-2 flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground">
-                          {c.due_date && <span className="inline-flex items-center gap-1"><CalendarDays className="h-3 w-3" />{day(c.due_date)}</span>}
-                          {c.comment_count > 0 && <span className="inline-flex items-center gap-1"><MessageSquare className="h-3 w-3" />{c.comment_count}</span>}
-                          {c.attachment_count > 0 && <span className="inline-flex items-center gap-1"><Paperclip className="h-3 w-3" />{c.attachment_count}</span>}
-                        </div>
-                      </button>
-                    ))}
+                        </button>
+                      );
+                    })}
                   </div>
                 </section>
               );
@@ -270,9 +480,12 @@ function CardDialog({ token, cardId, columns, onClose, onChanged }: {
   const [message, setMessage] = useState("");
   const [files, setFiles] = useState<File[]>([]);
   const [sending, setSending] = useState(false);
+  const [changes, setChanges] = useState<string | null>(null);
   const column = columns.find((c) => c.id === card?.column_id);
 
-  useEffect(() => { if (!cardId) { setMessage(""); setFiles([]); } }, [cardId]);
+  useEffect(() => { if (!cardId) { setMessage(""); setFiles([]); setChanges(null); } }, [cardId]);
+
+  const remember = () => localStorage.setItem(NAME_KEY, name.trim());
 
   const send = async () => {
     setSending(true);
@@ -281,7 +494,7 @@ function CardDialog({ token, cardId, columns, onClose, onChanged }: {
       await api(`/api/task-portal/${token}/cards/${cardId}/comments`, {
         method: "POST", auth: false, body: { content: message, author_name: name, attachments },
       });
-      localStorage.setItem(NAME_KEY, name.trim());
+      remember();
       setMessage(""); setFiles([]);
       await refetch();
       onChanged();
@@ -291,6 +504,27 @@ function CardDialog({ token, cardId, columns, onClose, onChanged }: {
       setSending(false);
     }
   };
+
+  const answer = async (decision: "approve" | "changes") => {
+    if (!name.trim()) return toast.error("Informe seu nome");
+    setSending(true);
+    try {
+      await api(`/api/task-portal/${token}/cards/${cardId}/approval`, {
+        method: "POST", auth: false, body: { decision, note: decision === "changes" ? changes : undefined, author_name: name },
+      });
+      remember();
+      toast.success(decision === "approve" ? "Aprovado! A equipe foi avisada." : "Pedido de ajuste enviado para a equipe.");
+      setChanges(null);
+      await refetch();
+      onChanged();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Erro ao enviar");
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const needsName = !localStorage.getItem(NAME_KEY);
 
   return (
     <Dialog open={!!cardId} onOpenChange={(v) => !v && onClose()}>
@@ -308,13 +542,37 @@ function CardDialog({ token, cardId, columns, onClose, onChanged }: {
                       <span className="h-2 w-2 rounded-full" style={{ backgroundColor: column.color }} />{column.name}
                     </span>
                   )}
-                  {card.requester_name && <span>Pedido por {card.requester_name} em {day(card.created_at)}</span>}
-                  {card.due_date && <span>· Previsão: {day(card.due_date)}</span>}
+                  <ApprovalBadge status={card.approval_status} />
+                  <span>Pedido em {day(card.created_at)}{card.requester_name ? ` por ${card.requester_name}` : ""}</span>
+                  {card.due_date && <span>· Prazo: {day(card.due_date)}</span>}
+                  {card.responsible && <span>· Responsável: {card.responsible}</span>}
                 </div>
               </DialogDescription>
             </DialogHeader>
 
             <div className="space-y-5 min-w-0">
+              {card.approval_status === "pending" && (
+                <div className="space-y-3 rounded-lg border border-amber-300 bg-amber-50 p-3 dark:border-amber-800 dark:bg-amber-950/30">
+                  <p className="text-sm font-semibold text-amber-900 dark:text-amber-200">A equipe pediu a sua aprovação</p>
+                  {card.approval_note && <p className="whitespace-pre-wrap text-sm">{card.approval_note}</p>}
+                  {needsName && <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="Seu nome" maxLength={120} className="bg-background" />}
+                  {changes === null ? (
+                    <div className="flex flex-wrap gap-2">
+                      <Button onClick={() => answer("approve")} disabled={sending} className="bg-emerald-600 hover:bg-emerald-700"><ThumbsUp className="h-4 w-4 mr-2" />Aprovar</Button>
+                      <Button variant="outline" onClick={() => setChanges("")} disabled={sending}>Pedir ajuste</Button>
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <Textarea value={changes} onChange={(e) => setChanges(e.target.value)} rows={3} placeholder="O que precisa mudar?" className="bg-background" />
+                      <div className="flex gap-2">
+                        <Button onClick={() => answer("changes")} disabled={sending || !changes.trim()}>Enviar ajuste</Button>
+                        <Button variant="ghost" onClick={() => setChanges(null)}>Voltar</Button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {card.description && <p className="whitespace-pre-wrap break-words text-sm">{card.description}</p>}
 
               {card.checklist_total > 0 && (
@@ -345,7 +603,7 @@ function CardDialog({ token, cardId, columns, onClose, onChanged }: {
               </div>
 
               <div className="space-y-2 rounded-lg border p-3">
-                {!localStorage.getItem(NAME_KEY) && (
+                {needsName && card.approval_status !== "pending" && (
                   <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="Seu nome" maxLength={120} />
                 )}
                 <Textarea value={message} onChange={(e) => setMessage(e.target.value)} rows={3} placeholder="Escreva uma mensagem para a equipe..." />
@@ -356,6 +614,8 @@ function CardDialog({ token, cardId, columns, onClose, onChanged }: {
                   </Button>
                 </div>
               </div>
+
+              <p className="flex items-center gap-1 text-[11px] text-muted-foreground"><Clock className="h-3 w-3" />Última atualização: {when(card.updated_at)}</p>
             </div>
           </>
         )}

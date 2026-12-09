@@ -15,6 +15,11 @@ export interface TaskBoard {
   client_portal_token?: string | null;
   client_portal_enabled?: boolean;
   client_name?: string | null;
+  client_logo_url?: string | null;
+  client_welcome?: string | null;
+  client_whatsapp?: string | null;
+  client_notify_enabled?: boolean;
+  client_notify_connection_id?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -70,6 +75,12 @@ export interface TaskCard {
   requester_name?: string | null;
   requester_department?: string | null;
   board_client_portal?: boolean;
+  approval_status?: "pending" | "approved" | "changes_requested" | null;
+  approval_note?: string | null;
+  approval_requested_at?: string | null;
+  approval_answered_at?: string | null;
+  client_event_at?: string | null;
+  client_event?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -437,7 +448,10 @@ export function useChecklistTemplateMutations() {
 export function useClientPortal() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ boardId, ...body }: { boardId: string; enabled?: boolean; client_name?: string; regenerate?: boolean }) =>
+    mutationFn: ({ boardId, ...body }: {
+      boardId: string; enabled?: boolean; client_name?: string; regenerate?: boolean; client_logo_url?: string | null;
+      client_welcome?: string | null; client_whatsapp?: string | null; client_notify_enabled?: boolean; client_notify_connection_id?: string | null;
+    }) =>
       api<{ id: string; client_portal_token: string; client_portal_enabled: boolean; client_name: string | null }>(
         `/api/task-boards/boards/${boardId}/client-portal`, { method: "POST", body, auth: true }),
     onSuccess: () => {
@@ -445,6 +459,24 @@ export function useClientPortal() {
       qc.invalidateQueries({ queryKey: ["task-card-detail"] });
     },
   });
+}
+
+/** Pedir (ou cancelar) a aprovação do cliente num card */
+export function useCardApproval(cardId: string | null, boardId?: string | null) {
+  const qc = useQueryClient();
+  const done = () => {
+    qc.invalidateQueries({ queryKey: ["task-card-detail", cardId] });
+    if (boardId) qc.invalidateQueries({ queryKey: ["task-board-cards", boardId] });
+  };
+  const request = useMutation({
+    mutationFn: (note: string) => api(`/api/task-boards/cards/${cardId}/request-approval`, { method: "POST", body: { note }, auth: true }),
+    onSuccess: done,
+  });
+  const cancel = useMutation({
+    mutationFn: () => api(`/api/task-boards/cards/${cardId}/request-approval`, { method: "DELETE", auth: true }),
+    onSuccess: done,
+  });
+  return { request, cancel };
 }
 
 export function useMigrateCRMTasks() {

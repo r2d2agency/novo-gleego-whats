@@ -4,7 +4,11 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
-import { Check, Copy, ExternalLink, Eye, EyeOff, MessageCircle, RefreshCw } from "lucide-react";
+import { Textarea } from "@/components/ui/textarea";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Bell, Check, Copy, ExternalLink, Eye, EyeOff, ImagePlus, Loader2, MessageCircle, RefreshCw, Trash2 } from "lucide-react";
+import { useUpload } from "@/hooks/use-upload";
+import { useConnections } from "@/hooks/use-connections";
 import { toast } from "sonner";
 import { TaskBoard, TaskBoardColumn, useClientPortal, useTaskColumnMutations } from "@/hooks/use-task-boards";
 
@@ -21,10 +25,28 @@ export function ClientPortalDialog({ open, onOpenChange, board, columns, columnM
   const portal = useClientPortal();
   const [clientName, setClientName] = useState(board.client_name || "");
   const [copied, setCopied] = useState(false);
+  const [welcome, setWelcome] = useState(board.client_welcome || "");
+  const [phones, setPhones] = useState(board.client_whatsapp || "");
+  const { uploadFile, isUploading } = useUpload();
+  const { data: connections = [] } = useConnections({ scope: "organization" });
+  const sendable = connections.filter((c) => c.provider !== "meta");
 
   useEffect(() => {
-    if (open) setClientName(board.client_name || "");
-  }, [open, board.id, board.client_name]);
+    if (!open) return;
+    setClientName(board.client_name || "");
+    setWelcome(board.client_welcome || "");
+    setPhones(board.client_whatsapp || "");
+  }, [open, board.id, board.client_name, board.client_welcome, board.client_whatsapp]);
+
+  const save = (body: Omit<Parameters<typeof portal.mutate>[0], "boardId">) =>
+    portal.mutate({ boardId: board.id, ...body });
+
+  const uploadLogo = async (file?: File) => {
+    if (!file) return;
+    if (!file.type.startsWith("image/")) return toast.error("Envie uma imagem (PNG, JPG ou SVG)");
+    const url = await uploadFile(file);
+    if (url) save({ client_logo_url: url });
+  };
 
   const enabled = !!board.client_portal_enabled;
   const link = board.client_portal_token ? `${window.location.origin}/t/${board.client_portal_token}` : "";
@@ -81,6 +103,34 @@ export function ClientPortalDialog({ open, onOpenChange, board, columns, columnM
             <Input id="portal-client-name" value={clientName} onChange={(e) => setClientName(e.target.value)} onBlur={saveName} placeholder="Ex: Padaria Sol" maxLength={255} />
           </div>
 
+          <div className="space-y-2">
+            <Label>Logo do cliente</Label>
+            <div className="flex items-center gap-3">
+              <div className="h-14 w-14 shrink-0 rounded-md border bg-muted/40 flex items-center justify-center overflow-hidden">
+                {board.client_logo_url ? <img src={board.client_logo_url} alt="Logo" className="h-full w-full object-contain" /> : <ImagePlus className="h-5 w-5 text-muted-foreground" />}
+              </div>
+              <label>
+                <input type="file" accept="image/*" className="hidden" onChange={(e) => { uploadLogo(e.target.files?.[0]); e.target.value = ""; }} />
+                <Button variant="outline" size="sm" asChild>
+                  <span>{isUploading ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <ImagePlus className="h-4 w-4 mr-2" />}{board.client_logo_url ? "Trocar logo" : "Enviar logo"}</span>
+                </Button>
+              </label>
+              {board.client_logo_url && (
+                <Button variant="ghost" size="icon" aria-label="Remover logo" onClick={() => save({ client_logo_url: null })}><Trash2 className="h-4 w-4" /></Button>
+              )}
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <Label htmlFor="portal-welcome">Mensagem no topo do link</Label>
+            <Textarea
+              id="portal-welcome" rows={2} value={welcome} maxLength={2000}
+              onChange={(e) => setWelcome(e.target.value)}
+              onBlur={() => { if ((board.client_welcome || "") !== welcome.trim()) save({ client_welcome: welcome }); }}
+              placeholder="Ex: Olá! Aqui você pede ajustes e acompanha cada entrega. Respondemos em até 1 dia útil."
+            />
+          </div>
+
           {enabled && link && (
             <div className="space-y-2 min-w-0">
               <Label>Link</Label>
@@ -103,6 +153,44 @@ export function ClientPortalDialog({ open, onOpenChange, board, columns, columnM
               </div>
             </div>
           )}
+
+          <div className="space-y-3 rounded-lg border p-3">
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-sm font-medium flex items-center gap-2"><Bell className="h-4 w-4" />Avisar o cliente no WhatsApp</p>
+                <p className="text-xs text-muted-foreground">Quando o card muda de etapa, recebe mensagem ou arquivo seu, ou pede aprovação. No máximo 1 aviso por card a cada 10 min.</p>
+              </div>
+              <Switch
+                checked={!!board.client_notify_enabled}
+                onCheckedChange={(v) => save({ client_notify_enabled: v })}
+                aria-label="Avisar o cliente no WhatsApp"
+              />
+            </div>
+            {board.client_notify_enabled && (
+              <div className="grid gap-2 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <Label htmlFor="portal-phones" className="text-xs">WhatsApp do cliente</Label>
+                  <Input
+                    id="portal-phones" value={phones} onChange={(e) => setPhones(e.target.value)} placeholder="(11) 98888-7777"
+                    onBlur={() => { if ((board.client_whatsapp || "") !== phones.trim()) save({ client_whatsapp: phones }); }}
+                  />
+                  <p className="text-[10px] text-muted-foreground">Mais de um? Separe por vírgula.</p>
+                </div>
+                <div className="space-y-1">
+                  <Label className="text-xs">Enviar pela conexão</Label>
+                  <Select value={board.client_notify_connection_id || ""} onValueChange={(v) => save({ client_notify_connection_id: v })}>
+                    <SelectTrigger><SelectValue placeholder="Escolha" /></SelectTrigger>
+                    <SelectContent>
+                      {sendable.map((c) => (
+                        <SelectItem key={c.id} value={c.id}>{c.name}{c.status !== "connected" ? " (desconectada)" : ""}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  <p className="text-[10px] text-muted-foreground">Conexões da API oficial (Meta) não entram: exigem template.</p>
+                </div>
+              </div>
+            )}
+          </div>
 
           <div className="space-y-2">
             <Label>O que o cliente vê</Label>
