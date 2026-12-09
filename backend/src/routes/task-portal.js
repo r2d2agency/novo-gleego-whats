@@ -1,0 +1,264 @@
+import express from 'express';
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import multer from 'multer';
+import { query } from '../db.js';
+import { logError } from '../logger.js';
+
+/**
+ * Portal do cliente do Gestor de Tarefas (público, pelo link do quadro).
+ * O cliente vê os cards do quadro nas colunas liberadas, abre pedidos com texto, imagens,
+ * vídeos e arquivos, e comenta. Só a equipe muda etapa, prazo e responsável.
+ */
+const router = express.Router();
+
+const uploadsDir = path.join(process.cwd(), 'uploads');
+const ALLOWED = /^(image\/(jpeg|png|gif|webp|bmp|jfif|heic|heif)|video\/(mp4|webm|quicktime|ogg|x-m4v|3gpp)|application\/pdf|text\/plain|application\/(msword|vnd\.openxmlformats-officedocument\.(wordprocessingml\.document|spreadsheetml\.sheet|presentationml\.presentation)|vnd\.ms-excel|vnd\.ms-powerpoint|zip|x-zip-compressed))$/;
+const upload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      try { fs.mkdirSync(uploadsDir, { recursive: true }); } catch (_) {}
+      cb(null, uploadsDir);
+    },
+    filename: (_req, file, cb) => {
+      const ext = (path.extname(file.originalname || '') || '.bin').toLowerCase().replace(/[^.a-z0-9]/g, '').slice(0, 8);
+      cb(null, `tarefa-${Date.now()}-${crypto.randomBytes(8).toString('hex')}${ext}`);
+    },
+  }),
+  limits: { fileSize: 100 * 1024 * 1024, files: 10 },
+  fileFilter: (_req, file, cb) => {
+    if (ALLOWED.test(String(file.mimetype || '').toLowerCase())) return cb(null, true);
+    cb(new Error('Tipo de arquivo não aceito. Envie imagens, vídeos, PDF, Word, Excel, PowerPoint, TXT ou ZIP.'));
+  },
+});
+
+// Limite simples de envios por link (evita abuso do link público)
+const hits = new Map();
+function tooMany(token, max = 60) {
+  const now = Date.now();
+  const list = (hits.get(token) || []).filter((t) => t > now - 60_000);
+  list.push(now);
+  hits.set(token, list);
+  return list.length > max;
+}
+
+const clean = (v, max) => (v === undefined || v === null ? '' : String(v)).trim().slice(0, max);
+
+async function loadBoard(token) {
+  if (!token || token.length < 20) return null;
+  const r = await query(
+    `SELECT b.id, b.organization_id, b.name, b.client_name, b.created_by
+       FROM task_boards b
+      WHERE b.client_portal_token = $1 AND b.client_portal_enabled = true`,
+    [token]
+  );
+  return r.rows[0] || null;
+}
+
+async function visibleColumns(boardId) {
+  const r = await query(
+    `SELECT id, COALESCE(NULLIF(client_label, ''), name) AS name, color, position, is_done_column
+       FROM task_board_columns
+      WHERE board_id = $1 AND COALESCE(client_visible, true) = true
+      ORDER BY position ASC`,
+    [boardId]
+  );
+  return r.rows;
+}
+
+const CARD_FIELDS = `
+  tc.id, tc.column_id, tc.title, tc.description, tc.priority, tc.due_date, tc.status, tc.completed_at,
+  tc.client_requested, tc.requester_name, tc.requester_department, tc.created_at, tc.updated_at, tc.position,
+  (SELECT COUNT(*) FROM task_card_checklist_items i JOIN task_card_checklists cl ON cl.id = i.checklist_id WHERE cl.card_id = tc.id)::int AS checklist_total,
+  (SELECT COUNT(*) FROM task_card_checklist_items i JOIN task_card_checklists cl ON cl.id = i.checklist_id WHERE cl.card_id = tc.id AND i.is_completed)::int AS checklist_done,
+  (SELECT COUNT(*) FROM task_card_attachments a WHERE a.card_id = tc.id AND (a.client_visible OR a.from_client))::int AS attachment_count,
+  (SELECT COUNT(*) FROM task_card_comments c WHERE c.card_id = tc.id AND (c.visibility = 'client' OR c.from_client))::int AS comment_count`;
+
+async function visibleCard(board, cardId) {
+  if (!/^[0-9a-f-]{36}$/i.test(cardId || '')) return null;
+  const r = await query(
+    `SELECT ${CARD_FIELDS}
+       FROM task_cards tc
+       JOIN task_board_columns col ON col.id = tc.column_id
+      WHERE tc.id = $1 AND tc.board_id = $2 AND COALESCE(tc.client_visible, true) = true
+        AND COALESCE(col.client_visible, true) = true`,
+    [cardId, board.id]
+  );
+  return r.rows[0] || null;
+}
+
+async function notifyTeam(board, card, title, body) {
+  try {
+    const { sendPushToUser } = await import('./push.js');
+    const users = [...new Set([board.created_by, card.assigned_to].filter(Boolean))];
+    for (const u of users) {
+      await sendPushToUser(u, title, body, '/tarefas', { card_id: card.id, board_id: board.id }).catch(() => {});
+    }
+  } catch (e) {
+    logError('[task-portal] notify', e);
+  }
+}
+
+// O quadro do cliente
+router.get('/:token', async (req, res) => {
+  try {
+    const board = await loadBoard(req.params.token);
+    if (!board) return res.status(404).json({ error: 'Link inválido ou desativado' });
+    const columns = await visibleColumns(board.id);
+    const cards = await query(
+      `SELECT ${CARD_FIELDS}
+         FROM task_cards tc
+        WHERE tc.board_id = $1 AND COALESCE(tc.client_visible, true) = true
+          AND tc.column_id = ANY($2::uuid[])
+        ORDER BY tc.position ASC, tc.created_at DESC`,
+      [board.id, columns.map((c) => c.id)]
+    );
+    res.json({
+      board: { name: board.name, client_name: board.client_name },
+      columns,
+      cards: cards.rows,
+    });
+  } catch (error) {
+    logError('[task-portal] board', error);
+    res.status(500).json({ error: 'Erro ao carregar' });
+  }
+});
+
+// Um card: andamento, comentários para o cliente e anexos liberados
+router.get('/:token/cards/:id', async (req, res) => {
+  try {
+    const board = await loadBoard(req.params.token);
+    if (!board) return res.status(404).json({ error: 'Link inválido ou desativado' });
+    const card = await visibleCard(board, req.params.id);
+    if (!card) return res.status(404).json({ error: 'Card não encontrado' });
+    const comments = await query(
+      `SELECT c.id, c.content, c.created_at, c.from_client,
+              CASE WHEN c.from_client THEN COALESCE(c.author_name, 'Cliente') ELSE COALESCE(u.name, 'Equipe') END AS author
+         FROM task_card_comments c LEFT JOIN users u ON u.id = c.user_id
+        WHERE c.card_id = $1 AND (c.visibility = 'client' OR c.from_client)
+        ORDER BY c.created_at ASC`,
+      [card.id]
+    );
+    const attachments = await query(
+      `SELECT id, file_url, file_name, file_type, file_size, from_client, created_at
+         FROM task_card_attachments
+        WHERE card_id = $1 AND (client_visible OR from_client)
+        ORDER BY created_at ASC`,
+      [card.id]
+    );
+    res.json({ ...card, comments: comments.rows, attachments: attachments.rows });
+  } catch (error) {
+    logError('[task-portal] card', error);
+    res.status(500).json({ error: 'Erro ao carregar' });
+  }
+});
+
+// Enviar arquivos (antes de abrir o pedido ou comentar)
+router.post('/:token/upload', (req, res) => {
+  upload.array('files', 10)(req, res, async (err) => {
+    const files = req.files || [];
+    const discard = () => files.forEach((f) => { try { fs.unlinkSync(f.path); } catch (_) {} });
+    try {
+      if (err) return res.status(400).json({ error: err.code === 'LIMIT_FILE_SIZE' ? 'Arquivo maior que 100 MB' : err.message });
+      const board = await loadBoard(req.params.token);
+      if (!board) { discard(); return res.status(404).json({ error: 'Link inválido ou desativado' }); }
+      if (tooMany(req.params.token)) { discard(); return res.status(429).json({ error: 'Muitos envios seguidos. Tente de novo em 1 minuto.' }); }
+      if (!files.length) return res.status(400).json({ error: 'Nenhum arquivo enviado' });
+      // Endereço completo do arquivo, para abrir tanto no portal quanto dentro do Gleego
+      const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+      const base = String(process.env.API_BASE_URL || '').trim().replace(/\/+$/, '') || `${proto}://${req.get('host')}`;
+      res.json({
+        items: files.map((f) => ({
+          url: `${base}/uploads/${path.basename(f.path)}`,
+          filename: clean(f.originalname, 255) || path.basename(f.path),
+          mimetype: f.mimetype,
+          size: f.size,
+        })),
+      });
+    } catch (e) {
+      discard();
+      logError('[task-portal] upload', e);
+      res.status(500).json({ error: 'Erro ao enviar arquivos' });
+    }
+  });
+});
+
+const isOwnUpload = (url) => /^(https?:\/\/[^/]+)?\/uploads\/tarefa-[0-9]+-[0-9a-f]{16}\.[a-z0-9]{1,8}$/i.test(String(url || ''));
+
+async function saveAttachments(cardId, list) {
+  for (const a of (Array.isArray(list) ? list : []).slice(0, 10)) {
+    if (!isOwnUpload(a?.url)) continue;
+    await query(
+      `INSERT INTO task_card_attachments (card_id, file_url, file_name, file_type, file_size, from_client, client_visible)
+       VALUES ($1, $2, $3, $4, $5, true, true)`,
+      [cardId, a.url, clean(a.filename, 255) || null, clean(a.mimetype, 100) || null, Number(a.size) || null]
+    );
+  }
+}
+
+// Nova solicitação do cliente: vira card na primeira coluna liberada
+router.post('/:token/requests', async (req, res) => {
+  try {
+    const board = await loadBoard(req.params.token);
+    if (!board) return res.status(404).json({ error: 'Link inválido ou desativado' });
+    if (tooMany(req.params.token)) return res.status(429).json({ error: 'Muitos envios seguidos. Tente de novo em 1 minuto.' });
+    const b = req.body || {};
+    const title = clean(b.title, 500);
+    const name = clean(b.requester_name, 120);
+    if (!title) return res.status(400).json({ error: 'Escreva um título para o pedido' });
+    if (!name) return res.status(400).json({ error: 'Informe seu nome' });
+    const columns = await visibleColumns(board.id);
+    const column = columns.find((c) => !c.is_done_column) || columns[0];
+    if (!column) return res.status(400).json({ error: 'Este quadro ainda não está pronto para receber pedidos' });
+    const pos = await query(`SELECT COALESCE(MIN(position), 1) - 1 AS p FROM task_cards WHERE column_id = $1`, [column.id]);
+    const ins = await query(
+      `INSERT INTO task_cards (organization_id, board_id, column_id, title, description, position, created_by,
+                               priority, source_module, client_requested, client_visible, requester_name, requester_department)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'client_portal', true, true, $9, $10)
+       RETURNING id, assigned_to`,
+      [board.organization_id, board.id, column.id, title, clean(b.description, 10000) || null, pos.rows[0].p,
+       board.created_by, ['low', 'medium', 'high', 'urgent'].includes(b.priority) ? b.priority : 'medium',
+       name, clean(b.department, 120) || null]
+    );
+    await saveAttachments(ins.rows[0].id, b.attachments);
+    notifyTeam(board, ins.rows[0], `Novo pedido de ${board.client_name || name}`, title);
+    res.status(201).json({ ok: true, id: ins.rows[0].id });
+  } catch (error) {
+    logError('[task-portal] request', error);
+    res.status(500).json({ error: 'Erro ao registrar o pedido' });
+  }
+});
+
+// Comentário (e arquivos) do cliente num card
+router.post('/:token/cards/:id/comments', async (req, res) => {
+  try {
+    const board = await loadBoard(req.params.token);
+    if (!board) return res.status(404).json({ error: 'Link inválido ou desativado' });
+    if (tooMany(req.params.token)) return res.status(429).json({ error: 'Muitos envios seguidos. Tente de novo em 1 minuto.' });
+    const card = await visibleCard(board, req.params.id);
+    if (!card) return res.status(404).json({ error: 'Card não encontrado' });
+    const content = clean(req.body?.content, 5000);
+    const name = clean(req.body?.author_name, 120);
+    const hasFiles = Array.isArray(req.body?.attachments) && req.body.attachments.length > 0;
+    if (!content && !hasFiles) return res.status(400).json({ error: 'Escreva uma mensagem ou anexe um arquivo' });
+    if (!name) return res.status(400).json({ error: 'Informe seu nome' });
+    if (content) {
+      await query(
+        `INSERT INTO task_card_comments (card_id, user_id, content, visibility, from_client, author_name)
+         VALUES ($1, NULL, $2, 'client', true, $3)`,
+        [card.id, content, name]
+      );
+    }
+    await saveAttachments(card.id, req.body?.attachments);
+    await query(`UPDATE task_cards SET updated_at = NOW() WHERE id = $1`, [card.id]);
+    const full = await query(`SELECT id, assigned_to FROM task_cards WHERE id = $1`, [card.id]);
+    notifyTeam(board, full.rows[0], `${name} comentou em "${card.title}"`, content || 'Enviou arquivos');
+    res.status(201).json({ ok: true });
+  } catch (error) {
+    logError('[task-portal] comment', error);
+    res.status(500).json({ error: 'Erro ao enviar' });
+  }
+});
+
+export default router;

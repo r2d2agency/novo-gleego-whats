@@ -21,6 +21,7 @@ const SOURCE_MODULE_CONFIG: Record<string, { label: string; icon: typeof Bot; cl
   chatbot: { label: 'Chatbot', icon: MessageCircle, className: 'bg-cyan-100 text-cyan-700 dark:bg-cyan-900/30 dark:text-cyan-400' },
   flow: { label: 'Fluxo', icon: Zap, className: 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400' },
   migration: { label: 'Migração', icon: Settings2, className: 'bg-gray-100 text-gray-700 dark:bg-gray-900/30 dark:text-gray-400' },
+  client_portal: { label: 'Pedido do cliente', icon: MessageCircle, className: 'bg-orange-100 text-orange-700 dark:bg-orange-900/30 dark:text-orange-400' },
 };
 
 interface TaskKanbanBoardProps {

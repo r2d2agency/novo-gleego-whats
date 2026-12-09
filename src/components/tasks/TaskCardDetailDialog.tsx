@@ -28,7 +28,8 @@ import {
   Calendar, CheckSquare, Paperclip, MessageSquare, User, Trash2, Plus,
   Send, Image, FileText, X, Clock, Star, Upload, ListChecks, Save, Loader2,
   CircleCheck, Circle, MoreHorizontal, Search, Briefcase, FolderKanban, Phone, Link2,
-  Building2, GanttChart, PlayCircle, PauseCircle, AlertTriangle, CalendarIcon, Copy, ArrowRightLeft
+  Building2, GanttChart, PlayCircle, PauseCircle, AlertTriangle, CalendarIcon, Copy, ArrowRightLeft,
+  Eye, EyeOff, Globe, Lock
 } from "lucide-react";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 
@@ -64,6 +65,7 @@ export function TaskCardDetailDialog({ cardId, boardId, isGlobal, open, onOpenCh
   const [editTitle, setEditTitle] = useState("");
   const [editDesc, setEditDesc] = useState("");
   const [newComment, setNewComment] = useState("");
+  const [commentForClient, setCommentForClient] = useState(false);
   const [newChecklistTitle, setNewChecklistTitle] = useState("");
   const [newItemTitles, setNewItemTitles] = useState<Record<string, string>>({});
   const [showChecklistForm, setShowChecklistForm] = useState(false);
@@ -208,7 +210,9 @@ export function TaskCardDetailDialog({ cardId, boardId, isGlobal, open, onOpenCh
 
   const handleSendComment = () => {
     if (!newComment.trim()) return;
-    commentMut.addComment.mutate(newComment);
+    commentMut.addComment.mutate(
+      card?.board_client_portal ? { content: newComment, visibility: commentForClient ? "client" : "internal" } : newComment
+    );
     setNewComment("");
   };
 
@@ -303,7 +307,16 @@ export function TaskCardDetailDialog({ cardId, boardId, isGlobal, open, onOpenCh
                         {card.source_module === 'chatbot' && '💬 Chatbot'}
                         {card.source_module === 'flow' && '⚡ Fluxo'}
                         {card.source_module === 'migration' && '🔄 Migração'}
+                        {card.source_module === 'client_portal' && '🙋 Pedido do cliente'}
                       </Badge>
+                    )}
+                    {card.client_requested && card.requester_name && (
+                      <span className="text-xs text-muted-foreground">
+                        Pedido por {card.requester_name}{card.requester_department ? ` (${card.requester_department})` : ""}
+                      </span>
+                    )}
+                    {card.board_client_portal && card.client_visible === false && (
+                      <Badge variant="outline" className="text-[10px] gap-1"><Lock className="h-3 w-3" />Escondido do cliente</Badge>
                     )}
                     {card.deal_title && (
                       <span className="text-xs text-muted-foreground">📋 {card.deal_title}{card.company_name ? ` • ${card.company_name}` : ''}</span>
@@ -552,8 +565,19 @@ export function TaskCardDetailDialog({ cardId, boardId, isGlobal, open, onOpenCh
                             <a href={att.file_url} target="_blank" rel="noreferrer" className="text-sm font-medium hover:underline truncate block">
                               {att.file_name}
                             </a>
-                            <p className="text-xs text-muted-foreground">{att.uploaded_by_name}</p>
+                            <p className="text-xs text-muted-foreground">
+                              {att.from_client ? "Enviado pelo cliente" : att.uploaded_by_name}
+                            </p>
                           </div>
+                          {card.board_client_portal && !att.from_client && (
+                            <Button
+                              variant="ghost" size="icon" className="h-7 w-7 shrink-0"
+                              title={att.client_visible ? "O cliente vê este anexo. Clique para esconder." : "Só a equipe vê. Clique para mostrar ao cliente."}
+                              onClick={() => attachMut.setAttachmentClientVisible.mutate({ id: att.id, client_visible: !att.client_visible })}
+                            >
+                              {att.client_visible ? <Eye className="h-3.5 w-3.5 text-primary" /> : <EyeOff className="h-3.5 w-3.5 text-muted-foreground" />}
+                            </Button>
+                          )}
                           <Button variant="ghost" size="icon" className="h-6 w-6 opacity-0 group-hover:opacity-100"
                             onClick={() => attachMut.deleteAttachment.mutate(att.id)}>
                             <Trash2 className="h-3 w-3" />
@@ -588,6 +612,12 @@ export function TaskCardDetailDialog({ cardId, boardId, isGlobal, open, onOpenCh
                           <div className="flex-1">
                             <div className="flex items-center gap-2">
                               <span className="text-sm font-medium">{comment.user_name}</span>
+                              {comment.from_client && (
+                                <Badge variant="outline" className="text-[10px] h-4 px-1.5 border-orange-400 text-orange-600">Cliente</Badge>
+                              )}
+                              {!comment.from_client && comment.visibility === "client" && (
+                                <Badge variant="outline" className="text-[10px] h-4 px-1.5 gap-1"><Globe className="h-2.5 w-2.5" />Para o cliente</Badge>
+                              )}
                               <span className="text-xs text-muted-foreground">
                                 {format(parseISO(comment.created_at), "dd/MM HH:mm", { locale: ptBR })}
                               </span>
@@ -603,12 +633,24 @@ export function TaskCardDetailDialog({ cardId, boardId, isGlobal, open, onOpenCh
                         </div>
                       ))}
                     </div>
+                    {card.board_client_portal && (
+                      <div className="flex items-center gap-1 mb-2">
+                        <Button type="button" size="sm" variant={commentForClient ? "ghost" : "secondary"} className="h-7 text-xs gap-1"
+                          onClick={() => setCommentForClient(false)}>
+                          <Lock className="h-3 w-3" />Interno
+                        </Button>
+                        <Button type="button" size="sm" variant={commentForClient ? "secondary" : "ghost"} className="h-7 text-xs gap-1"
+                          onClick={() => setCommentForClient(true)}>
+                          <Globe className="h-3 w-3" />Para o cliente
+                        </Button>
+                      </div>
+                    )}
                     <div className="flex gap-2">
                       <Input
                         value={newComment}
                         onChange={e => setNewComment(e.target.value)}
                         onKeyDown={e => e.key === 'Enter' && handleSendComment()}
-                        placeholder="Escrever comentário..."
+                        placeholder={card.board_client_portal && commentForClient ? "Mensagem que o cliente vai ver..." : "Escrever comentário..."}
                         className="h-9"
                       />
                       <Button size="sm" className="h-9" onClick={handleSendComment} disabled={!newComment.trim()}>
@@ -620,6 +662,17 @@ export function TaskCardDetailDialog({ cardId, boardId, isGlobal, open, onOpenCh
 
                 {/* Sidebar */}
                 <div className="space-y-3">
+                  {card.board_client_portal && (
+                    <button
+                      type="button"
+                      onClick={() => cardMut.updateCard.mutate({ id: card.id, client_visible: card.client_visible === false })}
+                      className={cn("w-full flex items-center gap-2 rounded-md border p-2 text-xs text-left",
+                        card.client_visible === false ? "text-muted-foreground" : "border-primary/40 bg-primary/5")}
+                    >
+                      {card.client_visible === false ? <EyeOff className="h-4 w-4 shrink-0" /> : <Eye className="h-4 w-4 shrink-0 text-primary" />}
+                      <span>{card.client_visible === false ? "Escondido do cliente. Clique para mostrar." : "O cliente vê este card no link dele."}</span>
+                    </button>
+                  )}
                   {/* Status */}
                   <div>
                     <label className="text-xs text-muted-foreground">Status</label>

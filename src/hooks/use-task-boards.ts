@@ -12,6 +12,9 @@ export interface TaskBoard {
   created_by: string;
   creator_name?: string;
   card_count?: number;
+  client_portal_token?: string | null;
+  client_portal_enabled?: boolean;
+  client_name?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -23,6 +26,8 @@ export interface TaskBoardColumn {
   color: string;
   position: number;
   is_done_column: boolean;
+  client_visible?: boolean;
+  client_label?: string | null;
   created_at: string;
 }
 
@@ -60,6 +65,11 @@ export interface TaskCard {
   checklist_done?: number;
   attachment_count?: number;
   comment_count?: number;
+  client_visible?: boolean;
+  client_requested?: boolean;
+  requester_name?: string | null;
+  requester_department?: string | null;
+  board_client_portal?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -99,6 +109,8 @@ export interface TaskAttachment {
   file_size?: number;
   uploaded_by?: string;
   uploaded_by_name?: string;
+  client_visible?: boolean;
+  from_client?: boolean;
   created_at: string;
 }
 
@@ -108,6 +120,8 @@ export interface TaskComment {
   user_id: string;
   user_name?: string;
   content: string;
+  visibility?: "internal" | "client";
+  from_client?: boolean;
   created_at: string;
 }
 
@@ -211,7 +225,7 @@ export function useTaskColumnMutations(boardId: string | null) {
   });
 
   const updateColumn = useMutation({
-    mutationFn: ({ id, ...data }: { id: string; name?: string; color?: string; is_done_column?: boolean }) =>
+    mutationFn: ({ id, ...data }: { id: string; name?: string; color?: string; is_done_column?: boolean; client_visible?: boolean; client_label?: string | null }) =>
       api(`/api/task-boards/columns/${id}`, { method: "PUT", body: data, auth: true }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["task-board-columns", boardId] }),
   });
@@ -344,8 +358,14 @@ export function useTaskAttachmentMutations(cardId: string | null) {
   const qc = useQueryClient();
 
   const addAttachment = useMutation({
-    mutationFn: (data: { file_url: string; file_name: string; file_type?: string; file_size?: number }) =>
+    mutationFn: (data: { file_url: string; file_name: string; file_type?: string; file_size?: number; client_visible?: boolean }) =>
       api(`/api/task-boards/cards/${cardId}/attachments`, { method: "POST", body: data, auth: true }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["task-card-detail", cardId] }),
+  });
+
+  const setAttachmentClientVisible = useMutation({
+    mutationFn: ({ id, client_visible }: { id: string; client_visible: boolean }) =>
+      api(`/api/task-boards/attachments/${id}`, { method: "PATCH", body: { client_visible }, auth: true }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["task-card-detail", cardId] }),
   });
 
@@ -355,15 +375,19 @@ export function useTaskAttachmentMutations(cardId: string | null) {
     onSuccess: () => qc.invalidateQueries({ queryKey: ["task-card-detail", cardId] }),
   });
 
-  return { addAttachment, deleteAttachment };
+  return { addAttachment, deleteAttachment, setAttachmentClientVisible };
 }
 
 export function useTaskCommentMutations(cardId: string | null) {
   const qc = useQueryClient();
 
   const addComment = useMutation({
-    mutationFn: (content: string) =>
-      api(`/api/task-boards/cards/${cardId}/comments`, { method: "POST", body: { content }, auth: true }),
+    mutationFn: (data: string | { content: string; visibility?: "internal" | "client" }) =>
+      api(`/api/task-boards/cards/${cardId}/comments`, {
+        method: "POST",
+        body: typeof data === "string" ? { content: data } : data,
+        auth: true,
+      }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["task-card-detail", cardId] }),
   });
 
@@ -407,6 +431,20 @@ export function useChecklistTemplateMutations() {
   });
 
   return { createTemplate, updateTemplate, deleteTemplate };
+}
+
+/** Link do cliente do quadro: ligar/desligar, nome do cliente e gerar outro link */
+export function useClientPortal() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ boardId, ...body }: { boardId: string; enabled?: boolean; client_name?: string; regenerate?: boolean }) =>
+      api<{ id: string; client_portal_token: string; client_portal_enabled: boolean; client_name: string | null }>(
+        `/api/task-boards/boards/${boardId}/client-portal`, { method: "POST", body, auth: true }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["task-boards"] });
+      qc.invalidateQueries({ queryKey: ["task-card-detail"] });
+    },
+  });
 }
 
 export function useMigrateCRMTasks() {

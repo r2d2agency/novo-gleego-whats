@@ -1,4 +1,5 @@
 import express from 'express';
+import crypto from 'crypto';
 import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
 import { logInfo, logError } from '../logger.js';
@@ -139,6 +140,26 @@ router.use(authenticate);
     try { await query(`ALTER TABLE task_cards ADD COLUMN IF NOT EXISTS project_id UUID`); } catch {}
     // Self-heal: add source_module column if missing
     try { await query(`ALTER TABLE task_cards ADD COLUMN IF NOT EXISTS source_module VARCHAR(50)`); } catch {}
+    // Portal do cliente: link público por quadro
+    for (const sql of [
+      `ALTER TABLE task_boards ADD COLUMN IF NOT EXISTS client_portal_token VARCHAR(64) UNIQUE`,
+      `ALTER TABLE task_boards ADD COLUMN IF NOT EXISTS client_portal_enabled BOOLEAN DEFAULT false`,
+      `ALTER TABLE task_boards ADD COLUMN IF NOT EXISTS client_name VARCHAR(255)`,
+      `ALTER TABLE task_board_columns ADD COLUMN IF NOT EXISTS client_visible BOOLEAN DEFAULT true`,
+      `ALTER TABLE task_board_columns ADD COLUMN IF NOT EXISTS client_label VARCHAR(255)`,
+      `ALTER TABLE task_cards ADD COLUMN IF NOT EXISTS client_visible BOOLEAN DEFAULT true`,
+      `ALTER TABLE task_cards ADD COLUMN IF NOT EXISTS client_requested BOOLEAN DEFAULT false`,
+      `ALTER TABLE task_cards ADD COLUMN IF NOT EXISTS requester_name VARCHAR(120)`,
+      `ALTER TABLE task_cards ADD COLUMN IF NOT EXISTS requester_department VARCHAR(120)`,
+      `ALTER TABLE task_card_comments ALTER COLUMN user_id DROP NOT NULL`,
+      `ALTER TABLE task_card_comments ADD COLUMN IF NOT EXISTS visibility VARCHAR(10) DEFAULT 'internal'`,
+      `ALTER TABLE task_card_comments ADD COLUMN IF NOT EXISTS from_client BOOLEAN DEFAULT false`,
+      `ALTER TABLE task_card_comments ADD COLUMN IF NOT EXISTS author_name VARCHAR(120)`,
+      `ALTER TABLE task_card_attachments ADD COLUMN IF NOT EXISTS client_visible BOOLEAN DEFAULT false`,
+      `ALTER TABLE task_card_attachments ADD COLUMN IF NOT EXISTS from_client BOOLEAN DEFAULT false`,
+    ]) {
+      try { await query(sql); } catch (e) { logError('[TaskBoards] portal column', e); }
+    }
     logInfo('[TaskBoards] Self-healing tables check complete');
   } catch (e) {
     logError('[TaskBoards] Self-healing error', e);
@@ -340,6 +361,35 @@ router.delete('/boards/:id', async (req, res) => {
 // ========== COLUMNS ==========
 
 // List columns of a board
+// Portal do cliente: ligar/desligar, nome do cliente e gerar novo link
+router.post('/boards/:id/client-portal', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'Sem organização' });
+    const b = await query(`SELECT * FROM task_boards WHERE id = $1 AND organization_id = $2`, [req.params.id, org.organization_id]);
+    const board = b.rows[0];
+    if (!board) return res.status(404).json({ error: 'Quadro não encontrado' });
+    if (board.created_by !== req.userId && !canManage(org.role)) {
+      return res.status(403).json({ error: 'Só quem criou o quadro ou um gestor pode compartilhar com o cliente' });
+    }
+    const { enabled, client_name, regenerate } = req.body || {};
+    let token = board.client_portal_token;
+    if (!token || regenerate === true) token = crypto.randomBytes(24).toString('base64url');
+    const r = await query(
+      `UPDATE task_boards SET client_portal_token = $1,
+              client_portal_enabled = COALESCE($2, client_portal_enabled),
+              client_name = CASE WHEN $3::boolean THEN NULLIF(TRIM($4::text), '') ELSE client_name END,
+              updated_at = NOW()
+        WHERE id = $5 RETURNING id, client_portal_token, client_portal_enabled, client_name`,
+      [token, typeof enabled === 'boolean' ? enabled : null, client_name !== undefined, client_name ?? null, board.id]
+    );
+    res.json(r.rows[0]);
+  } catch (error) {
+    logError('[TaskBoards] client portal', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
 router.get('/boards/:boardId/columns', async (req, res) => {
   try {
     const result = await query(
@@ -374,11 +424,15 @@ router.post('/boards/:boardId/columns', async (req, res) => {
 // Update column
 router.put('/columns/:id', async (req, res) => {
   try {
-    const { name, color, is_done_column } = req.body;
+    const { name, color, is_done_column, client_visible, client_label } = req.body;
     const result = await query(
-      `UPDATE task_board_columns SET name = COALESCE($1, name), color = COALESCE($2, color), is_done_column = COALESCE($3, is_done_column)
+      `UPDATE task_board_columns SET name = COALESCE($1, name), color = COALESCE($2, color), is_done_column = COALESCE($3, is_done_column),
+              client_visible = COALESCE($5, client_visible),
+              client_label = CASE WHEN $6::boolean THEN NULLIF(TRIM($7::text), '') ELSE client_label END
        WHERE id = $4 RETURNING *`,
-      [name, color, is_done_column, req.params.id]
+      [name, color, is_done_column, req.params.id,
+       typeof client_visible === 'boolean' ? client_visible : null,
+       client_label !== undefined, client_label ?? null]
     );
     res.json(result.rows[0]);
   } catch (error) {
@@ -516,8 +570,10 @@ router.get('/cards/:id', async (req, res) => {
     const result = await query(
       `SELECT tc.*, u.name as assigned_name, cu.name as creator_name,
               d.title as deal_title, comp.name as company_name,
-              p.title as project_title, ps.name as project_stage
+              p.title as project_title, ps.name as project_stage,
+              COALESCE(b.client_portal_enabled, false) AS board_client_portal
        FROM task_cards tc
+       LEFT JOIN task_boards b ON b.id = tc.board_id
        LEFT JOIN users u ON u.id = tc.assigned_to
        LEFT JOIN users cu ON cu.id = tc.created_by
        LEFT JOIN crm_deals d ON d.id = tc.deal_id
@@ -554,7 +610,7 @@ router.get('/cards/:id', async (req, res) => {
 
     // Get comments
     const comments = await query(
-      `SELECT c.*, u.name as user_name FROM task_card_comments c
+      `SELECT c.*, COALESCE(u.name, c.author_name, 'Cliente') as user_name FROM task_card_comments c
        LEFT JOIN users u ON u.id = c.user_id
        WHERE c.card_id = $1 ORDER BY c.created_at ASC`,
       [req.params.id]
@@ -609,7 +665,7 @@ router.post('/cards', async (req, res) => {
 // Update card
 router.put('/cards/:id', async (req, res) => {
   try {
-    const { title, description, assigned_to, due_date, start_date, priority, cover_image_url, deal_id, company_id, contact_phone, contact_name, status, project_id } = req.body;
+    const { title, description, assigned_to, due_date, start_date, priority, cover_image_url, deal_id, company_id, contact_phone, contact_name, status, project_id, client_visible } = req.body;
 
     const updates = [];
     const params = [];
@@ -620,6 +676,7 @@ router.put('/cards/:id', async (req, res) => {
       due_date: due_date === undefined ? undefined : normalizeBrazilDateTime(due_date),
       start_date: start_date === undefined ? undefined : normalizeBrazilDateTime(start_date),
       priority, cover_image_url, deal_id, company_id, contact_phone, contact_name, status, project_id,
+      client_visible: typeof client_visible === 'boolean' ? client_visible : undefined,
     };
     for (const [key, val] of Object.entries(fields)) {
       if (val !== undefined) {
@@ -923,13 +980,32 @@ router.delete('/checklist-items/:id', async (req, res) => {
 
 router.post('/cards/:cardId/attachments', async (req, res) => {
   try {
-    const { file_url, file_name, file_type, file_size } = req.body;
+    const { file_url, file_name, file_type, file_size, client_visible } = req.body;
     const result = await query(
-      `INSERT INTO task_card_attachments (card_id, file_url, file_name, file_type, file_size, uploaded_by)
-       VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
-      [req.params.cardId, file_url, file_name, file_type, file_size, req.userId]
+      `INSERT INTO task_card_attachments (card_id, file_url, file_name, file_type, file_size, uploaded_by, client_visible)
+       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
+      [req.params.cardId, file_url, file_name, file_type, file_size, req.userId, client_visible === true]
     );
     res.json(result.rows[0]);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Mostrar ou esconder um anexo no portal do cliente
+router.patch('/attachments/:id', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'Sem organização' });
+    const r = await query(
+      `UPDATE task_card_attachments a SET client_visible = $1
+         FROM task_cards tc
+        WHERE a.id = $2 AND tc.id = a.card_id AND tc.organization_id = $3
+        RETURNING a.*`,
+      [req.body?.client_visible === true, req.params.id, org.organization_id]
+    );
+    if (!r.rows[0]) return res.status(404).json({ error: 'Anexo não encontrado' });
+    res.json(r.rows[0]);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -948,11 +1024,11 @@ router.delete('/attachments/:id', async (req, res) => {
 
 router.post('/cards/:cardId/comments', async (req, res) => {
   try {
-    const { content } = req.body;
+    const { content, visibility } = req.body;
     const result = await query(
-      `INSERT INTO task_card_comments (card_id, user_id, content)
-       VALUES ($1, $2, $3) RETURNING *`,
-      [req.params.cardId, req.userId, content]
+      `INSERT INTO task_card_comments (card_id, user_id, content, visibility)
+       VALUES ($1, $2, $3, $4) RETURNING *`,
+      [req.params.cardId, req.userId, content, visibility === 'client' ? 'client' : 'internal']
     );
     const comment = await query(
       `SELECT c.*, u.name as user_name FROM task_card_comments c

@@ -19,12 +19,13 @@ import {
 import { TaskKanbanBoard } from "@/components/tasks/TaskKanbanBoard";
 import { TaskCardDetailDialog } from "@/components/tasks/TaskCardDetailDialog";
 import { ChecklistTemplateManager } from "@/components/tasks/ChecklistTemplateManager";
+import { ClientPortalDialog } from "@/components/tasks/ClientPortalDialog";
 import { useAuth } from "@/contexts/AuthContext";
 import { useOrganizations } from "@/hooks/use-organizations";
 import { cn } from "@/lib/utils";
 import {
   Plus, Kanban, LayoutGrid, Settings, Trash2, ListChecks, Download, GanttChart,
-  Loader2, ChevronDown, Pencil, Filter, CalendarIcon, Users, X
+  Loader2, ChevronDown, Pencil, Filter, CalendarIcon, Users, X, Share2
 } from "lucide-react";
 import { format, parseISO, differenceInDays } from "date-fns";
 import { ptBR } from "date-fns/locale";
@@ -50,6 +51,7 @@ export default function TarefasKanban() {
   const [cardDetailOpen, setCardDetailOpen] = useState(false);
   const [showNewBoard, setShowNewBoard] = useState(false);
   const [showColumnSettings, setShowColumnSettings] = useState(false);
+  const [showClientPortal, setShowClientPortal] = useState(false);
   const [showTemplates, setShowTemplates] = useState(false);
   const [showGantt, setShowGantt] = useState(false);
   const [newBoardName, setNewBoardName] = useState("");
@@ -306,6 +308,14 @@ export default function TarefasKanban() {
           </ScrollArea>
           {selectedBoard && (
             <div className="flex items-center gap-1 ml-2">
+              <Button
+                variant={selectedBoard.client_portal_enabled ? "secondary" : "ghost"} size="sm" className="h-7 gap-1.5 text-xs"
+                onClick={() => setShowClientPortal(true)}
+                title="Compartilhar este quadro com o cliente"
+              >
+                <Share2 className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">{selectedBoard.client_portal_enabled ? "Link do cliente ativo" : "Link do cliente"}</span>
+              </Button>
               <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => setShowColumnSettings(true)}>
                 <Settings className="h-3.5 w-3.5" />
               </Button>
@@ -466,6 +476,17 @@ export default function TarefasKanban() {
           columns={columns || []}
           columnMut={columnMut}
         />
+
+        {/* Link do cliente */}
+        {selectedBoard && (
+          <ClientPortalDialog
+            open={showClientPortal}
+            onOpenChange={setShowClientPortal}
+            board={selectedBoard}
+            columns={columns || []}
+            columnMut={columnMut}
+          />
+        )}
 
         {/* Checklist Templates */}
         <ChecklistTemplateManager open={showTemplates} onOpenChange={setShowTemplates} />
