@@ -56,6 +56,9 @@ export function ensureImportIndexes() {
     indexes = (async () => {
       await query(`CREATE INDEX IF NOT EXISTS idx_crm_companies_cnpj_key ON crm_companies (organization_id, (${CNPJ_KEY_SQL}))`);
       await query(`CREATE INDEX IF NOT EXISTS idx_crm_companies_name_key ON crm_companies (organization_id, (${NAME_KEY_SQL}))`);
+      // Lista de empresas em páginas, por nome ou por data
+      await query(`CREATE INDEX IF NOT EXISTS idx_crm_companies_org_name ON crm_companies (organization_id, name, id)`);
+      await query(`CREATE INDEX IF NOT EXISTS idx_crm_companies_org_created ON crm_companies (organization_id, created_at, id)`);
     })().catch((e) => {
       // Sem índice ainda funciona, só fica mais lento
       logError('[company-import] index', e);

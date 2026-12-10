@@ -3,7 +3,7 @@ import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
 import { onDealStageChanged } from '../crm-automation-scheduler.js';
 import { emitLeadEvent } from '../lib/event-bus.js';
-import { importCompanies } from '../lib/crm-company-import.js';
+import { importCompanies, ensureImportIndexes } from '../lib/crm-company-import.js';
 import { runCardActions } from '../lib/crm-card-actions.js';
 import { runStageNotifications } from '../lib/crm-notifications.js';
 import { logInfo, logError } from '../logger.js';
@@ -683,35 +683,100 @@ router.delete('/funnels/:id', async (req, res) => {
 // ============================================
 
 // List companies
+/**
+ * Lista de empresas sempre em páginas (bases com centenas de milhares de empresas).
+ * Sem "paged=1" devolve só a lista (usada nas buscas de empresa das outras telas), até "limit" (padrão 100).
+ * Com "paged=1" devolve { items, total, page, page_size } e aceita filtros e ordem.
+ */
+const COMPANY_SORTS = {
+  name_asc: 'c.name ASC, c.id',
+  name_desc: 'c.name DESC, c.id',
+  created_desc: 'c.created_at DESC, c.id',
+  created_asc: 'c.created_at ASC, c.id',
+  city_asc: 'c.city ASC NULLS LAST, c.name, c.id',
+  deals_desc: '(SELECT COUNT(*) FROM crm_deals d WHERE d.company_id = c.id) DESC, c.name, c.id',
+};
+const UUID_RE = /^[0-9a-f-]{36}$/i;
+
+function companyFilters(orgId, q) {
+  const params = [orgId];
+  const where = ['c.organization_id = $1'];
+  const search = String(q.search || '').trim().slice(0, 100);
+  if (search) {
+    params.push(`%${search}%`);
+    const n = params.length;
+    const conds = [`c.name ILIKE $${n}`, `c.razao_social ILIKE $${n}`, `c.nome_fantasia ILIKE $${n}`, `c.email ILIKE $${n}`,
+      `c.city ILIKE $${n}`, `c.phone ILIKE $${n}`, `c.cnpj ILIKE $${n}`];
+    const digits = search.replace(/\D/g, '');
+    if (digits.length >= 4) {
+      params.push(`%${digits}%`);
+      conds.push(`regexp_replace(COALESCE(c.cnpj, ''), '[^0-9]', '', 'g') LIKE $${params.length}`);
+    }
+    where.push(`(${conds.join(' OR ')})`);
+  }
+  if (UUID_RE.test(String(q.segment_id || ''))) { params.push(q.segment_id); where.push(`c.segment_id = $${params.length}`); }
+  if (q.owner_id === 'none') where.push('c.owner_id IS NULL');
+  else if (UUID_RE.test(String(q.owner_id || ''))) { params.push(q.owner_id); where.push(`c.owner_id = $${params.length}`); }
+  if (q.state && q.state !== 'all') { params.push(String(q.state).slice(0, 50)); where.push(`c.state = $${params.length}`); }
+  return { where: where.join(' AND '), params };
+}
+
 router.get('/companies', async (req, res) => {
   try {
     const org = await getUserOrg(req.userId);
     if (!org) return res.status(403).json({ error: 'No organization' });
+    await ensureImportIndexes();
 
-    const { search } = req.query;
-    let sql = `SELECT c.*, u.name as created_by_name,
-      s.name as segment_name, s.color as segment_color,
-      ow.name as owner_name, g.name as group_name,
-      (SELECT COUNT(*) FROM crm_deals WHERE company_id = c.id) as deals_count
-      FROM crm_companies c
-      LEFT JOIN users u ON u.id = c.created_by
-      LEFT JOIN users ow ON ow.id = c.owner_id
-      LEFT JOIN crm_user_groups g ON g.id = c.group_id
-      LEFT JOIN crm_segments s ON s.id = c.segment_id
-      WHERE c.organization_id = $1`;
-    const params = [org.organization_id];
-
-    if (search) {
-      sql += ` AND (c.name ILIKE $2 OR c.cnpj ILIKE $2 OR c.email ILIKE $2)`;
-      params.push(`%${search}%`);
-    }
-
-    sql += ` ORDER BY c.name`;
-
-    const result = await query(sql, params);
-    res.json(result.rows);
+    const paged = req.query.paged === '1';
+    const { where, params } = companyFilters(org.organization_id, req.query);
+    const max = req.query.export === '1' ? 5000 : 500;
+    const size = Math.min(max, Math.max(1, parseInt(paged ? req.query.page_size : req.query.limit, 10) || (paged ? 50 : 100)));
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const order = COMPANY_SORTS[req.query.sort] || COMPANY_SORTS.name_asc;
+    const list = await query(
+      `SELECT c.*, u.name as created_by_name,
+        s.name as segment_name, s.color as segment_color,
+        ow.name as owner_name, g.name as group_name,
+        (SELECT COUNT(*) FROM crm_deals WHERE company_id = c.id) as deals_count
+       FROM (SELECT c.* FROM crm_companies c WHERE ${where} ORDER BY ${order}
+             LIMIT ${size} OFFSET ${(page - 1) * size}) c
+       LEFT JOIN users u ON u.id = c.created_by
+       LEFT JOIN users ow ON ow.id = c.owner_id
+       LEFT JOIN crm_user_groups g ON g.id = c.group_id
+       LEFT JOIN crm_segments s ON s.id = c.segment_id
+       ORDER BY ${order}`,
+      params
+    );
+    if (!paged) return res.json(list.rows);
+    const total = await query(`SELECT COUNT(*)::int AS n FROM crm_companies c WHERE ${where}`, params);
+    res.json({ items: list.rows, total: total.rows[0].n, page, page_size: size });
   } catch (error) {
     console.error('Error fetching companies:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/** Opções dos filtros da tela de Empresas (responsáveis e estados que existem) */
+router.get('/companies/facets', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+    const [owners, states, total] = await Promise.all([
+      query(
+        `SELECT u.id, u.name FROM users u
+          WHERE u.id IN (SELECT DISTINCT owner_id FROM crm_companies WHERE organization_id = $1 AND owner_id IS NOT NULL)
+          ORDER BY u.name`,
+        [org.organization_id]
+      ),
+      query(
+        `SELECT DISTINCT state FROM crm_companies WHERE organization_id = $1 AND COALESCE(TRIM(state), '') <> '' ORDER BY state LIMIT 200`,
+        [org.organization_id]
+      ),
+      query(`SELECT COUNT(*)::int AS n FROM crm_companies WHERE organization_id = $1`, [org.organization_id]),
+    ]);
+    res.json({ owners: owners.rows, states: states.rows.map((r) => r.state), total: total.rows[0].n });
+  } catch (error) {
+    console.error('Error fetching company facets:', error);
     res.status(500).json({ error: error.message });
   }
 });

@@ -363,6 +363,49 @@ export function useCRMCompanies(search?: string) {
   });
 }
 
+export type CompanyListFilters = {
+  search?: string; segment_id?: string; owner_id?: string; state?: string; sort?: string; page: number; page_size: number;
+};
+export type CompanyPage = { items: CRMCompany[]; total: number; page: number; page_size: number };
+
+const companyQuery = (f: Partial<CompanyListFilters> & { export?: boolean }) => {
+  const q = new URLSearchParams({ paged: "1" });
+  for (const [k, v] of Object.entries(f)) {
+    if (k === "export") { if (v) q.set("export", "1"); continue; }
+    if (v !== undefined && v !== "" && v !== "all") q.set(k, String(v));
+  }
+  return q.toString();
+};
+
+/** Tela de Empresas: uma página por vez, com busca e filtros feitos no servidor */
+export function useCRMCompaniesPage(filters: CompanyListFilters) {
+  return useQuery({
+    queryKey: ["crm-companies", "page", filters],
+    queryFn: () => api<CompanyPage>(`/api/crm/companies?${companyQuery(filters)}`),
+    placeholderData: (prev) => prev,
+    staleTime: 30_000,
+  });
+}
+
+/** Busca todas as empresas do filtro em blocos (para exportar) */
+export async function fetchAllCompanies(filters: Omit<CompanyListFilters, "page" | "page_size">, onProgress?: (done: number, total: number) => void) {
+  const out: CRMCompany[] = [];
+  for (let page = 1; ; page++) {
+    const r = await api<CompanyPage>(`/api/crm/companies?${companyQuery({ ...filters, page, page_size: 5000, export: true })}`);
+    out.push(...r.items);
+    onProgress?.(out.length, r.total);
+    if (out.length >= r.total || !r.items.length) return out;
+  }
+}
+
+export function useCRMCompanyFacets() {
+  return useQuery({
+    queryKey: ["crm-companies", "facets"],
+    queryFn: () => api<{ owners: { id: string; name: string }[]; states: string[]; total: number }>("/api/crm/companies/facets"),
+    staleTime: 60_000,
+  });
+}
+
 export function useCRMCompany(id: string | null) {
   return useQuery({
     queryKey: ["crm-company", id],

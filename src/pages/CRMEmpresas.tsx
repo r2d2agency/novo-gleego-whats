@@ -1,4 +1,4 @@
-import { useState, useMemo } from "react";
+import { useState, useEffect } from "react";
 import { MainLayout } from "@/components/layout/MainLayout";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -10,7 +10,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { useCRMSegments } from "@/hooks/use-crm-config";
 import { CompanyDialog } from "@/components/crm/CompanyDialog";
 import { CompanyImportDialog } from "@/components/crm/CompanyImportDialog";
-import { useCRMCompanies, useCRMCompanyMutations, CRMCompany, useCRMFunnels } from "@/hooks/use-crm";
+import { useCRMCompaniesPage, useCRMCompanyFacets, fetchAllCompanies, useCRMCompanyMutations, CRMCompany, useCRMFunnels } from "@/hooks/use-crm";
+import { ChevronLeft, ChevronRight } from "lucide-react";
 import { Plus, Search, MoreHorizontal, Building2, Phone, Mail, Trash2, Edit, Loader2, FileSpreadsheet, Tag, HandshakeIcon, Download } from "lucide-react";
 import * as XLSX from "xlsx";
 import { toast } from "sonner";
@@ -29,52 +30,33 @@ export default function CRMEmpresas() {
   const [dealDialogOpen, setDealDialogOpen] = useState(false);
   const [selectedCompanyForDeal, setSelectedCompanyForDeal] = useState<CRMCompany | null>(null);
 
-  const { data: companies, isLoading } = useCRMCompanies();
+  const [pageSize, setPageSize] = useState(50);
+  const [debounced, setDebounced] = useState("");
+  const [exporting, setExporting] = useState<string | null>(null);
+  // Busca só depois de parar de digitar
+  useEffect(() => {
+    const id = setTimeout(() => setDebounced(search.trim()), 400);
+    return () => clearTimeout(id);
+  }, [search]);
+  const filters = { search: debounced, segment_id: segmentFilter, owner_id: ownerFilter, state: stateFilter, sort: sortBy };
+  // A página vale só para o filtro em que foi escolhida: mudou o filtro, volta para a primeira
+  const filterKey = JSON.stringify([filters, pageSize]);
+  const [pageState, setPageState] = useState({ key: filterKey, page: 1 });
+  const page = pageState.key === filterKey ? pageState.page : 1;
+  const setPage = (next: number | ((p: number) => number)) =>
+    setPageState({ key: filterKey, page: typeof next === "function" ? next(page) : next });
+  const { data, isLoading, isFetching } = useCRMCompaniesPage({ ...filters, page, page_size: pageSize });
+  const { data: facets } = useCRMCompanyFacets();
   const { deleteCompany } = useCRMCompanyMutations();
   const { data: funnels } = useCRMFunnels();
   const { data: segments = [] } = useCRMSegments();
 
-  const owners = useMemo(() => {
-    const map = new Map<string, string>();
-    (companies || []).forEach((company) => {
-      if (company.owner_id && company.owner_name) map.set(company.owner_id, company.owner_name);
-    });
-    return Array.from(map, ([id, name]) => ({ id, name }));
-  }, [companies]);
-
-  const states = useMemo(() => {
-    const values = new Set((companies || []).map((company) => company.state?.trim()).filter(Boolean));
-    return Array.from(values).sort();
-  }, [companies]);
-
-  // Client-side filters + sorting
-  const filteredCompanies = useMemo(() => {
-    let list = [...(companies || [])];
-    const s = search.trim().toLowerCase();
-    if (s) {
-      list = list.filter(c =>
-        c.name?.toLowerCase().includes(s) ||
-        c.cnpj?.toLowerCase().includes(s) ||
-        c.email?.toLowerCase().includes(s) ||
-        c.phone?.toLowerCase().includes(s) ||
-        c.city?.toLowerCase().includes(s)
-      );
-    }
-    if (segmentFilter !== 'all') list = list.filter((c) => c.segment_id === segmentFilter);
-    if (ownerFilter !== 'all') list = list.filter((c) => c.owner_id === ownerFilter);
-    if (stateFilter !== 'all') list = list.filter((c) => c.state === stateFilter);
-
-    const collator = new Intl.Collator('pt-BR', { sensitivity: 'base' });
-    const sorters: Record<string, (a: CRMCompany, b: CRMCompany) => number> = {
-      name_asc: (a, b) => collator.compare(a.name || '', b.name || ''),
-      name_desc: (a, b) => collator.compare(b.name || '', a.name || ''),
-      created_desc: (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
-      created_asc: (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime(),
-      city_asc: (a, b) => collator.compare(a.city || '', b.city || ''),
-      deals_desc: (a, b) => Number(b.deals_count || 0) - Number(a.deals_count || 0),
-    };
-    return list.sort(sorters[sortBy] || sorters.name_asc);
-  }, [companies, search, segmentFilter, ownerFilter, stateFilter, sortBy]);
+  const filteredCompanies = data?.items || [];
+  const total = data?.total || 0;
+  const pages = Math.max(1, Math.ceil(total / pageSize));
+  const owners = facets?.owners || [];
+  const states = facets?.states || [];
+  const fmt = (n: number) => n.toLocaleString("pt-BR");
 
   const handleEdit = (company: CRMCompany) => {
     setEditingCompany(company);
@@ -97,12 +79,21 @@ export default function CRMEmpresas() {
     }
   };
 
-  const handleExport = () => {
-    const source = filteredCompanies.length > 0 ? filteredCompanies : companies || [];
-    if (source.length === 0) {
+  const handleExport = async () => {
+    if (!total) {
       toast.error("Nenhuma empresa para exportar");
       return;
     }
+    let source: CRMCompany[] = [];
+    try {
+      setExporting("0%");
+      source = await fetchAllCompanies(filters, (done, all) => setExporting(`${Math.round((done / Math.max(1, all)) * 100)}%`));
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Erro ao exportar");
+      setExporting(null);
+      return;
+    }
+    setExporting(null);
     const rows = source.map((company) => ({
       "Nome": company.name || "",
       "Razão Social": company.razao_social || "",
@@ -137,12 +128,14 @@ export default function CRMEmpresas() {
         <div className="flex items-center justify-between">
           <div>
             <h1 className="text-2xl font-bold">Empresas</h1>
-            <p className="text-muted-foreground">Gerencie sua base de empresas</p>
+            <p className="text-muted-foreground">
+              Gerencie sua base de empresas{facets ? ` · ${fmt(facets.total)} cadastradas` : ""}
+            </p>
           </div>
           <div className="flex items-center gap-2">
-            <Button variant="outline" onClick={handleExport} disabled={isLoading}>
-              <Download className="h-4 w-4 mr-2" />
-              Exportar Excel
+            <Button variant="outline" onClick={handleExport} disabled={isLoading || !!exporting}>
+              {exporting ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <Download className="h-4 w-4 mr-2" />}
+              {exporting ? `Exportando ${exporting}` : total > 0 ? `Exportar Excel (${fmt(total)})` : "Exportar Excel"}
             </Button>
             <Button variant="outline" onClick={() => setImportDialogOpen(true)}>
               <FileSpreadsheet className="h-4 w-4 mr-2" />
@@ -351,6 +344,32 @@ export default function CRMEmpresas() {
             )}
           </CardContent>
         </Card>
+
+        {total > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
+            <span className="text-muted-foreground">
+              {fmt((page - 1) * pageSize + 1)}–{fmt(Math.min(page * pageSize, total))} de {fmt(total)} empresas
+              {isFetching && !isLoading && <Loader2 className="ml-2 inline h-3.5 w-3.5 animate-spin" />}
+            </span>
+            <div className="flex items-center gap-2">
+              <Select value={String(pageSize)} onValueChange={(v) => setPageSize(Number(v))}>
+                <SelectTrigger className="h-8 w-[120px]"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  {[25, 50, 100, 200].map((n) => <SelectItem key={n} value={String(n)}>{n} por página</SelectItem>)}
+                </SelectContent>
+              </Select>
+              <Button variant="outline" size="sm" className="h-8" onClick={() => setPage(1)} disabled={page <= 1}>Primeira</Button>
+              <Button variant="outline" size="icon" className="h-8 w-8" aria-label="Página anterior" onClick={() => setPage((p) => Math.max(1, p - 1))} disabled={page <= 1}>
+                <ChevronLeft className="h-4 w-4" />
+              </Button>
+              <span className="tabular-nums">Página {fmt(page)} de {fmt(pages)}</span>
+              <Button variant="outline" size="icon" className="h-8 w-8" aria-label="Próxima página" onClick={() => setPage((p) => Math.min(pages, p + 1))} disabled={page >= pages}>
+                <ChevronRight className="h-4 w-4" />
+              </Button>
+              <Button variant="outline" size="sm" className="h-8" onClick={() => setPage(pages)} disabled={page >= pages}>Última</Button>
+            </div>
+          </div>
+        )}
       </div>
 
       <CompanyDialog
