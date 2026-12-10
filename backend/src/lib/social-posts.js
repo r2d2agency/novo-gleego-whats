@@ -126,6 +126,41 @@ export function ensureSocialSchema() {
           created_at TIMESTAMPTZ DEFAULT NOW()
         )`,
         `ALTER TABLE social_post_versions ADD COLUMN IF NOT EXISTS size_bytes BIGINT DEFAULT 0`,
+        // Categorias dos posts (cada empresa cria as suas)
+        `CREATE TABLE IF NOT EXISTS social_categories (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+          name VARCHAR(60) NOT NULL,
+          color VARCHAR(20) NOT NULL DEFAULT '#6366f1',
+          position INT NOT NULL DEFAULT 0,
+          created_at TIMESTAMPTZ DEFAULT NOW()
+        )`,
+        `CREATE UNIQUE INDEX IF NOT EXISTS idx_social_categories_name ON social_categories (organization_id, lower(name))`,
+        `ALTER TABLE social_posts ADD COLUMN IF NOT EXISTS category_id UUID REFERENCES social_categories(id) ON DELETE SET NULL`,
+        // Avisos automáticos (ver lib/social-rules.js)
+        `CREATE TABLE IF NOT EXISTS social_rules (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+          board_id UUID REFERENCES task_boards(id) ON DELETE CASCADE,
+          trigger VARCHAR(20) NOT NULL,
+          stage VARCHAR(30),
+          days_before INT,
+          notify VARCHAR(20) NOT NULL,
+          user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+          push BOOLEAN NOT NULL DEFAULT true,
+          whatsapp BOOLEAN NOT NULL DEFAULT false,
+          active BOOLEAN NOT NULL DEFAULT true,
+          created_by UUID,
+          created_at TIMESTAMPTZ DEFAULT NOW()
+        )`,
+        `CREATE INDEX IF NOT EXISTS idx_social_rules_org ON social_rules (organization_id, trigger)`,
+        `CREATE TABLE IF NOT EXISTS social_rule_runs (
+          rule_id UUID NOT NULL REFERENCES social_rules(id) ON DELETE CASCADE,
+          post_id UUID NOT NULL REFERENCES social_posts(id) ON DELETE CASCADE,
+          scheduled_for TIMESTAMPTZ,
+          created_at TIMESTAMPTZ DEFAULT NOW(),
+          PRIMARY KEY (rule_id, post_id, scheduled_for)
+        )`,
         // Notas marcadas em cima da arte (do cliente e da equipe), por versão
         `ALTER TABLE social_posts ADD COLUMN IF NOT EXISTS marks JSONB NOT NULL DEFAULT '[]'`,
         `ALTER TABLE social_post_versions ADD COLUMN IF NOT EXISTS marks JSONB`,
@@ -207,6 +242,7 @@ export function contentHash(post, media) {
   return crypto.createHash('sha256').update(payload).digest('hex');
 }
 
+const recentStage = new Map();
 export async function logEvent(postId, action, data = {}) {
   try {
     await query(
@@ -217,6 +253,17 @@ export async function logEvent(postId, action, data = {}) {
        data.actorName ?? null, data.clientName ?? null, data.ip ?? null, data.userAgent ? String(data.userAgent).slice(0, 500) : null,
        data.device ?? null, data.os ?? null, data.browser ?? null, data.hash ?? null, data.extra ? JSON.stringify(data.extra) : null]
     );
+    // Entrou numa etapa: avisos automáticos (uma vez, mesmo que dois eventos digam a mesma etapa)
+    if (data.to && data.to !== data.from && action !== 'deleted') {
+      const key = `${postId}:${data.to}`;
+      const last = recentStage.get(key) || 0;
+      if (Date.now() - last > 5000) {
+        recentStage.set(key, Date.now());
+        if (recentStage.size > 2000) recentStage.clear();
+        const { onStageChange } = await import('./social-rules.js');
+        onStageChange(postId, data.to, data.userId || null);
+      }
+    }
   } catch (e) {
     logError('[social] event', e);
   }
@@ -263,7 +310,8 @@ export function postFields(withHistory) {
   return `p.id, p.board_id, p.format, p.caption, p.scheduled_for, p.status, p.client_note, p.answered_by_name, p.answered_at,
             p.version, p.created_at, p.updated_at, p.scheduled_done_at, p.stage, p.title, p.brief, p.assigned_to,
             p.requested_by_client, p.internal_note, p.sent_to_client_at, p.published_at, p.published_url, p.media_purged_at,
-            p.stage_changed_at, p.marks,
+            p.stage_changed_at, p.marks, p.category_id,
+            (SELECT json_build_object('id', c.id, 'name', c.name, 'color', c.color) FROM social_categories c WHERE c.id = p.category_id) AS category,
             (SELECT u.name FROM users u WHERE u.id = p.scheduled_done_by) AS scheduled_done_by_name,
             (SELECT u.name FROM users u WHERE u.id = p.assigned_to) AS assigned_name,
             COALESCE((SELECT json_agg(json_build_object('id', m.id, 'url', m.url, 'mimetype', m.mimetype, 'size', m.size_bytes) ORDER BY m.position)

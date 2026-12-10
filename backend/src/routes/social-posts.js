@@ -10,6 +10,7 @@ import {
   storageUsage, purgePostMedia, autoCleanup, fileSize, postFields, MOVES, STAGES, STAGE_LABEL, socialModuleEnabled, cleanMarks,
 } from '../lib/social-posts.js';
 import { notifyBoardClient } from '../lib/task-client-events.js';
+import { cleanRule } from '../lib/social-rules.js';
 
 /** Social Mídia (lado da equipe): produção, revisão, envio ao cliente e agendamento */
 const router = express.Router();
@@ -77,6 +78,14 @@ async function postFor(req, res) {
 async function actorName(userId) {
   const r = await query(`SELECT name FROM users WHERE id = $1`, [userId]);
   return r.rows[0]?.name || null;
+}
+
+/** Categoria da empresa: null (sem), o id, ou undefined (inválida) */
+async function validCategory(orgId, id) {
+  if (!id) return null;
+  if (!UUID.test(String(id))) return undefined;
+  const r = await query(`SELECT 1 FROM social_categories WHERE id = $1 AND organization_id = $2`, [id, orgId]);
+  return r.rows[0] ? id : undefined;
 }
 
 async function validAssignee(orgId, userId) {
@@ -247,6 +256,190 @@ router.get('/mine', async (req, res) => {
   }
 });
 
+// ---------------- Categorias e avisos automáticos (da empresa) ----------------
+
+async function orgFor(req, res, { manage = false } = {}) {
+  const org = await getUserOrg(req.userId);
+  if (!org) { res.status(403).json({ error: 'Sem organização' }); return null; }
+  await ensureSocialSchema();
+  if (manage && !canManage(org.role)) { res.status(403).json({ error: 'Só gestores mudam isso' }); return null; }
+  return org;
+}
+const COLOR = /^#[0-9a-f]{6}$/i;
+
+router.get('/categories', async (req, res) => {
+  try {
+    const org = await orgFor(req, res);
+    if (!org) return;
+    const r = await query(
+      `SELECT c.id, c.name, c.color, c.position,
+              (SELECT COUNT(*)::int FROM social_posts p WHERE p.category_id = c.id AND p.archived_at IS NULL) AS posts
+         FROM social_categories c WHERE c.organization_id = $1 ORDER BY c.position, lower(c.name)`,
+      [org.organization_id]
+    );
+    res.json(r.rows);
+  } catch (error) {
+    logError('[social] categories', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.post('/categories', async (req, res) => {
+  try {
+    const org = await orgFor(req, res, { manage: true });
+    if (!org) return;
+    const name = text(req.body?.name, 60);
+    if (!name) return res.status(400).json({ error: 'Dê um nome à categoria' });
+    const color = COLOR.test(req.body?.color || '') ? req.body.color : '#6366f1';
+    const count = await query(`SELECT COUNT(*)::int AS n FROM social_categories WHERE organization_id = $1`, [org.organization_id]);
+    if (count.rows[0].n >= 50) return res.status(400).json({ error: 'Limite de 50 categorias' });
+    const r = await query(
+      `INSERT INTO social_categories (organization_id, name, color, position) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (organization_id, lower(name)) DO NOTHING RETURNING id, name, color, position`,
+      [org.organization_id, name, color, count.rows[0].n]
+    );
+    if (!r.rows[0]) return res.status(409).json({ error: 'Já existe uma categoria com esse nome' });
+    res.status(201).json({ ...r.rows[0], posts: 0 });
+  } catch (error) {
+    logError('[social] category create', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.put('/categories/:id', async (req, res) => {
+  try {
+    const org = await orgFor(req, res, { manage: true });
+    if (!org) return;
+    if (!UUID.test(req.params.id)) return res.status(404).json({ error: 'Categoria não encontrada' });
+    const name = req.body?.name !== undefined ? text(req.body.name, 60) : undefined;
+    if (name === null || name === '') return res.status(400).json({ error: 'Dê um nome à categoria' });
+    const color = req.body?.color !== undefined ? (COLOR.test(req.body.color) ? req.body.color : undefined) : undefined;
+    if (name) {
+      const dup = await query(`SELECT 1 FROM social_categories WHERE organization_id = $1 AND lower(name) = lower($2) AND id <> $3`, [org.organization_id, name, req.params.id]);
+      if (dup.rows[0]) return res.status(409).json({ error: 'Já existe uma categoria com esse nome' });
+    }
+    try {
+      const r = await query(
+        `UPDATE social_categories SET name = COALESCE($3, name), color = COALESCE($4, color)
+          WHERE id = $1 AND organization_id = $2 RETURNING id, name, color, position`,
+        [req.params.id, org.organization_id, name ?? null, color ?? null]
+      );
+      if (!r.rows[0]) return res.status(404).json({ error: 'Categoria não encontrada' });
+      res.json(r.rows[0]);
+    } catch (e) {
+      if (e.code === '23505') return res.status(409).json({ error: 'Já existe uma categoria com esse nome' });
+      throw e;
+    }
+  } catch (error) {
+    logError('[social] category update', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.delete('/categories/:id', async (req, res) => {
+  try {
+    const org = await orgFor(req, res, { manage: true });
+    if (!org) return;
+    if (!UUID.test(req.params.id)) return res.status(404).json({ error: 'Categoria não encontrada' });
+    const r = await query(`DELETE FROM social_categories WHERE id = $1 AND organization_id = $2 RETURNING id`, [req.params.id, org.organization_id]);
+    if (!r.rows[0]) return res.status(404).json({ error: 'Categoria não encontrada' });
+    res.json({ ok: true });
+  } catch (error) {
+    logError('[social] category delete', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+const RULE_FIELDS = `r.id, r.board_id, r.trigger, r.stage, r.days_before, r.notify, r.user_id, r.push, r.whatsapp, r.active, r.created_at,
+  (SELECT name FROM users WHERE id = r.user_id) AS user_name,
+  (SELECT COALESCE(client_name, name) FROM task_boards WHERE id = r.board_id) AS board_name`;
+
+/** Confere cliente e pessoa da regra (precisam ser da empresa) */
+async function ruleRefs(orgId, rule) {
+  if (rule.board_id) {
+    if (!UUID.test(String(rule.board_id))) return 'Cliente inválido';
+    const b = await query(`SELECT 1 FROM task_boards WHERE id = $1 AND organization_id = $2`, [rule.board_id, orgId]);
+    if (!b.rows[0]) return 'Cliente inválido';
+  }
+  if (rule.notify === 'user') {
+    if (!(await validAssignee(orgId, rule.user_id))) return 'Escolha quem recebe';
+  }
+  return null;
+}
+
+router.get('/rules', async (req, res) => {
+  try {
+    const org = await orgFor(req, res);
+    if (!org) return;
+    const r = await query(`SELECT ${RULE_FIELDS} FROM social_rules r WHERE r.organization_id = $1 ORDER BY r.created_at`, [org.organization_id]);
+    res.json(r.rows);
+  } catch (error) {
+    logError('[social] rules', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.post('/rules', async (req, res) => {
+  try {
+    const org = await orgFor(req, res, { manage: true });
+    if (!org) return;
+    const { rule, error } = cleanRule(req.body || {});
+    if (error) return res.status(400).json({ error });
+    const bad = await ruleRefs(org.organization_id, rule);
+    if (bad) return res.status(400).json({ error: bad });
+    const n = await query(`SELECT COUNT(*)::int AS n FROM social_rules WHERE organization_id = $1`, [org.organization_id]);
+    if (n.rows[0].n >= 50) return res.status(400).json({ error: 'Limite de 50 avisos' });
+    const ins = await query(
+      `INSERT INTO social_rules (organization_id, board_id, trigger, stage, days_before, notify, user_id, push, whatsapp, active, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
+      [org.organization_id, rule.board_id, rule.trigger, rule.stage, rule.days_before, rule.notify, rule.user_id, rule.push, rule.whatsapp, rule.active, req.userId]
+    );
+    const r = await query(`SELECT ${RULE_FIELDS} FROM social_rules r WHERE r.id = $1`, [ins.rows[0].id]);
+    res.status(201).json(r.rows[0]);
+  } catch (error) {
+    logError('[social] rule create', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.put('/rules/:id', async (req, res) => {
+  try {
+    const org = await orgFor(req, res, { manage: true });
+    if (!org) return;
+    if (!UUID.test(req.params.id)) return res.status(404).json({ error: 'Aviso não encontrado' });
+    const cur = await query(`SELECT * FROM social_rules WHERE id = $1 AND organization_id = $2`, [req.params.id, org.organization_id]);
+    if (!cur.rows[0]) return res.status(404).json({ error: 'Aviso não encontrado' });
+    const { rule, error } = cleanRule({ ...cur.rows[0], ...(req.body || {}) });
+    if (error) return res.status(400).json({ error });
+    const bad = await ruleRefs(org.organization_id, rule);
+    if (bad) return res.status(400).json({ error: bad });
+    await query(
+      `UPDATE social_rules SET board_id = $2, trigger = $3, stage = $4, days_before = $5, notify = $6, user_id = $7, push = $8, whatsapp = $9, active = $10
+        WHERE id = $1`,
+      [req.params.id, rule.board_id, rule.trigger, rule.stage, rule.days_before, rule.notify, rule.user_id, rule.push, rule.whatsapp, rule.active]
+    );
+    const r = await query(`SELECT ${RULE_FIELDS} FROM social_rules r WHERE r.id = $1`, [req.params.id]);
+    res.json(r.rows[0]);
+  } catch (error) {
+    logError('[social] rule update', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.delete('/rules/:id', async (req, res) => {
+  try {
+    const org = await orgFor(req, res, { manage: true });
+    if (!org) return;
+    if (!UUID.test(req.params.id)) return res.status(404).json({ error: 'Aviso não encontrado' });
+    const r = await query(`DELETE FROM social_rules WHERE id = $1 AND organization_id = $2 RETURNING id`, [req.params.id, org.organization_id]);
+    if (!r.rows[0]) return res.status(404).json({ error: 'Aviso não encontrado' });
+    res.json({ ok: true });
+  } catch (error) {
+    logError('[social] rule delete', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
 // ---------------- Criar e planejar ----------------
 
 router.post('/boards/:boardId/posts', async (req, res) => {
@@ -261,15 +454,17 @@ router.post('/boards/:boardId/posts', async (req, res) => {
     if (v.error) return res.status(400).json({ error: v.error });
     const assignee = await validAssignee(ctx.board.organization_id, b.assigned_to);
     if (assignee === undefined) return res.status(400).json({ error: 'Responsável inválido' });
+    const category = await validCategory(ctx.board.organization_id, b.category_id);
+    if (category === undefined) return res.status(400).json({ error: 'Categoria inválida' });
     if (!(await fitsStorage(ctx.board.organization_id, v.media))) return res.status(413).json({ error: STORAGE_FULL });
     const title = text(b.title, 200);
     if (!title && !v.media.length && !text(b.caption, 2200)) return res.status(400).json({ error: 'Dê um título ao post' });
     const ins = await query(
       `INSERT INTO social_posts (organization_id, board_id, created_by, format, caption, scheduled_for, stage, title, brief,
-                                 assigned_to, status, sent_to_client_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *`,
+                                 assigned_to, status, sent_to_client_at, category_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING *`,
       [ctx.board.organization_id, ctx.board.id, req.userId, format, text(b.caption, 2200), cleanDate(b.scheduled_for), stage,
-       title, text(b.brief, 5000), assignee, sendNow ? 'pending' : null, sendNow ? new Date().toISOString() : null]
+       title, text(b.brief, 5000), assignee, sendNow ? 'pending' : null, sendNow ? new Date().toISOString() : null, category]
     );
     const post = ins.rows[0];
     await saveMedia(post.id, v.media);
@@ -306,10 +501,12 @@ router.post('/boards/:boardId/plan', async (req, res) => {
       const assignee = await validAssignee(ctx.board.organization_id, it.assigned_to);
       if (assignee === undefined) return res.status(400).json({ error: 'Responsável inválido' });
       const format = ['image', 'carousel', 'reels'].includes(it.format) ? it.format : 'image';
+      const category = await validCategory(ctx.board.organization_id, it.category_id);
+      if (category === undefined) return res.status(400).json({ error: 'Categoria inválida' });
       const r = await query(
-        `INSERT INTO social_posts (organization_id, board_id, created_by, format, scheduled_for, stage, title, brief, assigned_to)
-         VALUES ($1, $2, $3, $4, $5, 'creating', $6, $7, $8) RETURNING id`,
-        [ctx.board.organization_id, ctx.board.id, req.userId, format, cleanDate(it.scheduled_for), title, text(it.brief, 5000), assignee]
+        `INSERT INTO social_posts (organization_id, board_id, created_by, format, scheduled_for, stage, title, brief, assigned_to, category_id)
+         VALUES ($1, $2, $3, $4, $5, 'creating', $6, $7, $8, $9) RETURNING id`,
+        [ctx.board.organization_id, ctx.board.id, req.userId, format, cleanDate(it.scheduled_for), title, text(it.brief, 5000), assignee, category]
       );
       await logEvent(r.rows[0].id, 'created', { version: 1, to: 'creating', userId: req.userId, actorName: who, note: 'Calendário editorial' });
       created.push(r.rows[0].id);
@@ -358,6 +555,11 @@ router.put('/posts/:id', async (req, res) => {
     const newVersion = contentChanged && (answered || b.new_version === true);
     // Mexer na arte depois de aprovada invalida a aprovação: volta para revisão interna
     const reopen = contentChanged && post.status === 'approved';
+    let category;
+    if (b.category_id !== undefined) {
+      category = await validCategory(board.organization_id, b.category_id);
+      if (category === undefined) return res.status(400).json({ error: 'Categoria inválida' });
+    }
     let assignee;
     if (b.assigned_to !== undefined) {
       assignee = await validAssignee(board.organization_id, b.assigned_to);
@@ -380,6 +582,7 @@ router.put('/posts/:id', async (req, res) => {
     if (b.brief !== undefined) set('brief', text(b.brief, 5000));
     if (b.scheduled_for !== undefined) set('scheduled_for', cleanDate(b.scheduled_for));
     if (assignee !== undefined) set('assigned_to', assignee);
+    if (category !== undefined) set('category_id', category);
     if (newVersion) sets.push('version = version + 1', `marks = '[]'`, 'status = NULL', 'client_note = NULL', 'answered_by_name = NULL', 'answered_at = NULL');
     if (reopen) sets.push(`stage = 'internal_review'`, 'stage_changed_at = NOW()', 'scheduled_done_at = NULL', 'scheduled_done_by = NULL');
     await query(`UPDATE social_posts SET ${sets.join(', ')} WHERE id = $1`, params);

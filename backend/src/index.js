@@ -86,6 +86,7 @@ import { processEmailQueue } from './email-scheduler.js';
 import { executeNurturing } from './nurturing-scheduler.js';
 import { executeCarteiraReactivation } from './lib/carteira-reactivation.js';
 import { executeTaskReminders } from './task-reminder-scheduler.js';
+import { runDueRules } from './lib/social-rules.js';
 import { executeSecretaryFollowups } from './secretary-followup-scheduler.js';
 import { executeSecretaryDigest } from './secretary-digest-scheduler.js';
 import { executeWaitReplyTimeouts } from './wait-reply-scheduler.js';
@@ -1366,6 +1367,17 @@ initDatabase().then((ok) => {
         await executeTaskReminders();
       } catch (error) {
         console.error('⏰ [CRON] Error executing task reminders:', error);
+      }
+    }, {
+      timezone: 'America/Sao_Paulo'
+    });
+
+    // Social Mídia: avisos de prazo (posts com data chegando e ainda não aprovados)
+    cron.schedule('*/15 * * * *', async () => {
+      try {
+        await runDueRules();
+      } catch (error) {
+        console.error('📅 [CRON] Error executing social due rules:', error);
       }
     }, {
       timezone: 'America/Sao_Paulo'

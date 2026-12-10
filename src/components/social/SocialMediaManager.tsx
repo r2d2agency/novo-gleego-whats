@@ -11,9 +11,10 @@ import { toast } from "sonner";
 import { useAuth } from "@/contexts/AuthContext";
 import { useUpload } from "@/hooks/use-upload";
 import {
-  downloadSocialMedia, formatBytes, PlanItem, SocialStorage, useSocialPostMutations, useSocialPosts, useStorageCandidates,
+  downloadSocialMedia, formatBytes, PlanItem, SocialStorage, useSocialCategories, useSocialPostMutations, useSocialPosts, useStorageCandidates,
   useStorageSettings,
 } from "@/hooks/use-social-posts";
+import { CategoryTag, SocialSettingsDialog } from "./SocialSettingsDialog";
 import type { TaskBoard } from "@/hooks/use-task-boards";
 import {
   InstagramPreview, PostThumb, SocialEvent, SocialFormat, SocialMedia, SocialPost, SocialProfile, SocialStage, StatusPill,
@@ -25,7 +26,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft, ArrowRight, CalendarCheck, CalendarDays, CalendarPlus, Check, Clapperboard, ClipboardCopy, Copy, Download,
   ExternalLink, HardDrive, History, ImageIcon, KanbanSquare, LayoutGrid, Loader2, Monitor, Plus, Send, ShieldCheck,
-  MapPin, Smartphone, Tablet, Trash2, Upload, User, X,
+  MapPin, Settings2, Smartphone, Tablet, Trash2, Upload, User, X,
 } from "lucide-react";
 
 export type Member = { user_id: string; name: string };
@@ -363,6 +364,8 @@ function Editor({ board, post, members, onClose }: { board: Board; post: SocialP
   const [title, setTitle] = useState(post?.title || "");
   const [brief, setBrief] = useState(post?.brief || "");
   const [assignee, setAssignee] = useState(post?.assigned_to || "");
+  const [category, setCategory] = useState(post?.category_id || "");
+  const { data: categories = [] } = useSocialCategories();
   const [format, setFormat] = useState<SocialFormat>(post?.format || "image");
   const [media, setMedia] = useState<SocialMedia[]>(post?.media || []);
   const [caption, setCaption] = useState(post?.caption || "");
@@ -395,7 +398,7 @@ function Editor({ board, post, members, onClose }: { board: Board; post: SocialP
 
   const save = (opts: { send_now?: boolean; stage?: SocialStage } = {}) => {
     const body = {
-      title, brief, format, media, caption, assigned_to: assignee || null,
+      title, brief, format, media, caption, assigned_to: assignee || null, category_id: category || null,
       scheduled_for: date ? new Date(date).toISOString() : null,
     };
     if (post) {
@@ -459,6 +462,22 @@ function Editor({ board, post, members, onClose }: { board: Board; post: SocialP
               </Select>
             </div>
           </div>
+          {categories.length > 0 && (
+            <div className="space-y-1">
+              <Label>Categoria</Label>
+              <Select value={category || "none"} onValueChange={(v) => setCategory(v === "none" ? "" : v)}>
+                <SelectTrigger className="sm:w-[260px]"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="none">Sem categoria</SelectItem>
+                  {categories.map((c) => (
+                    <SelectItem key={c.id} value={c.id}>
+                      <span className="inline-flex items-center gap-2"><span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: c.color }} />{c.name}</span>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
           <div className="space-y-1">
             <Label htmlFor="sp-brief">Briefing (interno)</Label>
             <Textarea id="sp-brief" rows={2} value={brief} onChange={(e) => setBrief(e.target.value)} maxLength={5000} placeholder="O que o post precisa ter" />
@@ -588,6 +607,7 @@ function KanbanCard({ post, client, onOpen, onDragStart }: { post: SocialPost; c
       )}
       <div className="space-y-1 p-2">
         {client && <p className="truncate text-[10px] font-semibold uppercase tracking-wide text-primary">{client}</p>}
+        <CategoryTag category={post.category} />
         <p className="line-clamp-2 text-xs font-medium">{postLabel(post)}</p>
         {post.stage === "adjust" && post.client_note && <p className="line-clamp-2 text-[11px] text-orange-700 dark:text-orange-400">Cliente: "{post.client_note}"</p>}
         {openMarks(post.marks as ImageMark[]) > 0 && <p className="inline-flex items-center gap-0.5 text-[11px] text-orange-700 dark:text-orange-400"><MapPin className="h-3 w-3" />{openMarks(post.marks as ImageMark[])} nota(s) na arte</p>}
@@ -896,6 +916,11 @@ export function SocialWorkspace({ boards, posts, storage, isLoading, members, ca
   const [pick, setPick] = useState<Action | null>(null);
   const [storageOpen, setStorageOpen] = useState(false);
   const [pending, setPending] = useState<{ post: SocialPost; to: SocialStage } | null>(null);
+  const [cat, setCat] = useState("all");
+  const [settings, setSettings] = useState(false);
+  const { data: categories = [] } = useSocialCategories();
+  // Filtro por categoria vale para o fluxo e a grade
+  const visible = useMemo(() => (cat === "all" ? posts : posts.filter((p) => (cat === "none" ? !p.category_id : p.category_id === cat))), [posts, cat]);
 
   useEffect(() => {
     if (!initialPostId) return;
@@ -904,7 +929,7 @@ export function SocialWorkspace({ boards, posts, storage, isLoading, members, ca
   }, [initialPostId, posts]);
   useEffect(() => { onEditingChange?.(!!editing); }, [editing, onEditingChange]);
 
-  const shown = useMemo(() => posts.filter((p) => matches(p, filter)), [posts, filter]);
+  const shown = useMemo(() => visible.filter((p) => matches(p, filter)), [visible, filter]);
   const ready = posts.filter((p) => p.stage === "ready_for_client");
   const current = editing && editing.id !== "new" ? posts.find((p) => p.id === editing.id) || null : null;
   const editBoard = editing ? byId.get(editing.boardId) : undefined;
@@ -967,6 +992,23 @@ export function SocialWorkspace({ boards, posts, storage, isLoading, members, ca
         <button type="button" onClick={() => setStorageOpen(true)} className="flex items-center gap-2 rounded-md px-2 py-1 hover:bg-muted" title="Espaço usado">
           <HardDrive className="h-4 w-4 text-muted-foreground" /><StorageBar s={storage} compact />
         </button>
+        {categories.length > 0 && (
+          <Select value={cat} onValueChange={setCat}>
+            <SelectTrigger className="h-8 w-[180px]"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">Todas as categorias</SelectItem>
+              {categories.map((c) => (
+                <SelectItem key={c.id} value={c.id}>
+                  <span className="inline-flex items-center gap-2"><span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: c.color }} />{c.name}</span>
+                </SelectItem>
+              ))}
+              <SelectItem value="none">Sem categoria</SelectItem>
+            </SelectContent>
+          </Select>
+        )}
+        {canManage && (
+          <Button size="sm" variant="ghost" className="h-8" onClick={() => setSettings(true)}><Settings2 className="mr-1.5 h-4 w-4" />Categorias e avisos</Button>
+        )}
         <div className="ml-auto flex flex-wrap gap-2">
           <Button size="sm" variant="outline" onClick={() => start("plan")} disabled={!boards.length}><CalendarPlus className="mr-2 h-4 w-4" />Planejar calendário</Button>
           {ready.length > 0 && <Button size="sm" variant="outline" onClick={() => start("send")}><Send className="mr-2 h-4 w-4" />Enviar ao cliente ({ready.length})</Button>}
@@ -982,7 +1024,7 @@ export function SocialWorkspace({ boards, posts, storage, isLoading, members, ca
       {isLoading ? (
         <div className="flex justify-center py-16"><Loader2 className="h-6 w-6 animate-spin" /></div>
       ) : view === "kanban" ? (
-        <Kanban posts={posts} onOpen={open} onDrop={onDrop} readyCount={ready.length} onSend={() => start("send")} clientOf={clientOf} />
+        <Kanban posts={visible} onOpen={open} onDrop={onDrop} readyCount={ready.length} onSend={() => start("send")} clientOf={clientOf} />
       ) : (
         <>
           <div className="flex flex-wrap gap-1">
@@ -1009,6 +1051,8 @@ export function SocialWorkspace({ boards, posts, storage, isLoading, members, ca
           )}
         </>
       )}
+
+      {canManage && <SocialSettingsDialog open={settings} onOpenChange={setSettings} members={members} clients={boards.map((b) => ({ id: b.id, name: b.name, client_name: b.client_name }))} />}
 
       <Dialog open={!!pick} onOpenChange={(v) => !v && setPick(null)}>
         <DialogContent className="max-w-sm">

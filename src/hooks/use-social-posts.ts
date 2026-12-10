@@ -5,7 +5,7 @@ import type { SocialFormat, SocialMedia, SocialPost, SocialStage, SocialStatus }
 export type SocialCounts = Record<SocialStatus, number> & { total: number; to_schedule: number; stages: Record<SocialStage, number> };
 export type SocialPostInput = {
   format: SocialFormat; caption: string; scheduled_for: string | null; media: SocialMedia[];
-  title?: string; brief?: string; assigned_to?: string | null; stage?: SocialStage; send_now?: boolean;
+  title?: string; brief?: string; assigned_to?: string | null; stage?: SocialStage; send_now?: boolean; category_id?: string | null;
 };
 export type SocialStorage = {
   used_bytes: number; limit_bytes: number; limit_mb: number; percent: number; over: boolean; auto_cleanup_days: number | null;
@@ -198,5 +198,68 @@ export function useSocialClientToggle() {
       qc.invalidateQueries({ queryKey: ["social-overview"] });
       qc.invalidateQueries({ queryKey: ["task-boards"] });
     },
+  });
+}
+
+// ---------------- Categorias e avisos automáticos ----------------
+
+export type SocialCategory = { id: string; name: string; color: string; position: number; posts: number };
+export type SocialRule = {
+  id: string; board_id: string | null; trigger: "stage" | "due"; stage: SocialStage | null; days_before: number | null;
+  notify: "assignee" | "board_owner" | "user"; user_id: string | null; push: boolean; whatsapp: boolean; active: boolean;
+  user_name?: string | null; board_name?: string | null;
+};
+export type SocialRuleInput = Partial<Omit<SocialRule, "id" | "user_name" | "board_name">>;
+
+export function useSocialCategories() {
+  return useQuery({
+    queryKey: ["social-categories"],
+    queryFn: () => api<SocialCategory[]>("/api/social-posts/categories", { auth: true }),
+    staleTime: 60_000,
+  });
+}
+
+export function useSocialSettingsMutations() {
+  const qc = useQueryClient();
+  const cats = () => {
+    qc.invalidateQueries({ queryKey: ["social-categories"] });
+    qc.invalidateQueries({ queryKey: ["social-overview"] });
+    qc.invalidateQueries({ queryKey: ["social-posts"] });
+  };
+  const rules = () => qc.invalidateQueries({ queryKey: ["social-rules"] });
+  return {
+    createCategory: useMutation({
+      mutationFn: (body: { name: string; color: string }) => api<SocialCategory>("/api/social-posts/categories", { method: "POST", body, auth: true }),
+      onSuccess: cats,
+    }),
+    updateCategory: useMutation({
+      mutationFn: ({ id, ...body }: { id: string; name?: string; color?: string }) =>
+        api<SocialCategory>(`/api/social-posts/categories/${id}`, { method: "PUT", body, auth: true }),
+      onSuccess: cats,
+    }),
+    deleteCategory: useMutation({
+      mutationFn: (id: string) => api(`/api/social-posts/categories/${id}`, { method: "DELETE", auth: true }),
+      onSuccess: cats,
+    }),
+    createRule: useMutation({
+      mutationFn: (body: SocialRuleInput) => api<SocialRule>("/api/social-posts/rules", { method: "POST", body, auth: true }),
+      onSuccess: rules,
+    }),
+    updateRule: useMutation({
+      mutationFn: ({ id, ...body }: SocialRuleInput & { id: string }) => api<SocialRule>(`/api/social-posts/rules/${id}`, { method: "PUT", body, auth: true }),
+      onSuccess: rules,
+    }),
+    deleteRule: useMutation({
+      mutationFn: (id: string) => api(`/api/social-posts/rules/${id}`, { method: "DELETE", auth: true }),
+      onSuccess: rules,
+    }),
+  };
+}
+
+export function useSocialRules(enabled = true) {
+  return useQuery({
+    queryKey: ["social-rules"],
+    queryFn: () => api<SocialRule[]>("/api/social-posts/rules", { auth: true }),
+    enabled,
   });
 }

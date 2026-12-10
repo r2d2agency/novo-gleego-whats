@@ -30,6 +30,7 @@ export type SocialPost = {
   published_at?: string | null; published_url?: string | null; media_purged_at?: string | null; stage_changed_at?: string | null;
   history?: { version: number; caption: string | null; media: SocialMedia[]; status: SocialStatus | null; client_note: string | null; answered_by_name: string | null; answered_at: string | null; marks?: SocialMark[] }[];
   marks?: SocialMark[];
+  category_id?: string | null; category?: { id: string; name: string; color: string } | null;
   events?: SocialEvent[];
 };
 

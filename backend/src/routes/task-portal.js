@@ -335,7 +335,7 @@ router.get('/:token/social', async (req, res) => {
       socialCounts(board.id, { clientOnly: true }),
     ]);
     // O cliente não vê anotações internas nem quem é o responsável
-    const safe = posts.map(({ internal_note, assigned_to, assigned_name, brief, marks, ...p }) => ({ ...p, marks: clientMarks(marks) }));
+    const safe = posts.map(({ internal_note, assigned_to, assigned_name, brief, marks, category, category_id, ...p }) => ({ ...p, marks: clientMarks(marks) }));
     res.json({ profile: socialProfile(board), posts: safe, counts });
   } catch (error) {
     logError('[task-portal] social list', error);
@@ -404,7 +404,7 @@ router.post('/:token/social/:id/answer', async (req, res) => {
     const marksText = marks.length ? `${marks.length} nota(s) marcada(s) na imagem` : '';
     notifyTeam(board, { id: null, assigned_to: post.assigned_to }, `${name} ${label} "${caption}"`, [note, marksText].filter(Boolean).join(' · ') || 'Pronto para agendar');
     const [out] = await loadPosts(board.id, { ids: [post.id], clientOnly: true });
-    const { internal_note, assigned_to, assigned_name, brief, marks: allMarks, ...safe } = out;
+    const { internal_note, assigned_to, assigned_name, brief, marks: allMarks, category, category_id, ...safe } = out;
     res.json({ ...safe, marks: clientMarks(allMarks) });
   } catch (error) {
     logError('[task-portal] social answer', error);
