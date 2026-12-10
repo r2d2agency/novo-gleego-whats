@@ -22,6 +22,8 @@ import { ChecklistTemplateManager } from "@/components/tasks/ChecklistTemplateMa
 import { ClientPortalDialog } from "@/components/tasks/ClientPortalDialog";
 import { TaskTypeManager } from "@/components/tasks/TaskTypeManager";
 import { SocialMediaManager } from "@/components/social/SocialMediaManager";
+import { MyPostsDialog } from "@/components/social/MyPostsDialog";
+import { useMyPosts } from "@/hooks/use-social-posts";
 import { useAuth } from "@/contexts/AuthContext";
 import { useOrganizations } from "@/hooks/use-organizations";
 import { cn } from "@/lib/utils";
@@ -50,6 +52,9 @@ export default function TarefasKanban() {
   const { data: taskTypes = [] } = useTaskTypes();
   const [showTypes, setShowTypes] = useState(false);
   const [showSocial, setShowSocial] = useState(false);
+  const [showMyPosts, setShowMyPosts] = useState(false);
+  const [socialTarget, setSocialTarget] = useState<{ board: { id: string; name: string; client_name?: string | null; social_handle?: string | null; client_logo_url?: string | null; social_enabled?: boolean }; postId: string } | null>(null);
+  const { data: myPosts = [] } = useMyPosts();
   const [filterType, setFilterType] = useState<string>("all");
   const [newCardType, setNewCardType] = useState<string>("none");
 
@@ -315,6 +320,12 @@ export default function TarefasKanban() {
 
         {/* Board Tabs */}
         <div className="border-b px-4 flex items-center gap-2 overflow-x-auto">
+          {myPosts.length > 0 && (
+            <Button variant="outline" size="sm" className="h-7 shrink-0 gap-1.5 text-xs" onClick={() => setShowMyPosts(true)} title="Posts de Social Mídia com você">
+              <Instagram className="h-3.5 w-3.5" />Minhas artes
+              <Badge className="h-4 px-1.5 text-[10px]">{myPosts.length}</Badge>
+            </Button>
+          )}
           <ScrollArea className="flex-1">
             <div className="flex items-center gap-1 py-2">
               {boards?.map(board => (
@@ -545,7 +556,24 @@ export default function TarefasKanban() {
         {/* Checklist Templates */}
         <ChecklistTemplateManager open={showTemplates} onOpenChange={setShowTemplates} />
         <TaskTypeManager open={showTypes} onOpenChange={setShowTypes} />
-        {selectedBoard && <SocialMediaManager board={selectedBoard} open={showSocial} onOpenChange={setShowSocial} />}
+        {(socialTarget || selectedBoard) && (
+          <SocialMediaManager
+            board={(socialTarget ? boards?.find((b) => b.id === socialTarget.board.id) || socialTarget.board : selectedBoard)!}
+            open={showSocial}
+            onOpenChange={(v) => { setShowSocial(v); if (!v) setSocialTarget(null); }}
+            members={orgMembers.filter((m) => m.is_active !== false).map((m) => ({ user_id: m.user_id, name: m.name }))}
+            initialPostId={socialTarget?.postId}
+          />
+        )}
+        <MyPostsDialog
+          open={showMyPosts}
+          onOpenChange={setShowMyPosts}
+          onOpenPost={(boardId, postId) => {
+            const p = myPosts.find((x) => x.id === postId);
+            setSocialTarget({ board: { id: boardId, name: p?.board_name || "", client_name: p?.client_name, social_handle: p?.social_handle, client_logo_url: p?.client_logo_url, social_enabled: true }, postId });
+            setShowSocial(true);
+          }}
+        />
       </div>
     </MainLayout>
   );

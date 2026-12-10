@@ -5,21 +5,44 @@ import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
 import { logError } from '../logger.js';
 import { getUserOrg, canManage } from './task-boards.js';
-import { ensureSocialSchema, loadPosts, socialCounts, saveMedia, validateMedia } from '../lib/social-posts.js';
+import {
+  ensureSocialSchema, loadPosts, socialCounts, saveMedia, validateMedia, stageNeedsMedia, logEvent, contentHash,
+  storageUsage, purgePostMedia, autoCleanup, fileSize, postFields, MOVES, STAGES, STAGE_LABEL,
+} from '../lib/social-posts.js';
 import { notifyBoardClient } from '../lib/task-client-events.js';
 
-/** Social Mídia (lado da equipe): posts para o cliente aprovar no link do quadro */
+/** Social Mídia (lado da equipe): produção, revisão, envio ao cliente e agendamento */
 const router = express.Router();
 router.use(authenticate);
+
+const uploadsDir = path.join(process.cwd(), 'uploads');
+const UUID = /^[0-9a-f-]{36}$/i;
+
+async function push(userIds, title, body, data = {}) {
+  try {
+    const { sendPushToUser } = await import('./push.js');
+    for (const u of [...new Set(userIds.filter(Boolean))]) {
+      await sendPushToUser(u, title, body, '/tarefas', data).catch(() => {});
+    }
+  } catch (e) {
+    logError('[social] push', e);
+  }
+}
 
 async function boardFor(req, res, boardId) {
   const org = await getUserOrg(req.userId);
   if (!org) { res.status(403).json({ error: 'Sem organização' }); return null; }
   await ensureSocialSchema();
+  if (!UUID.test(String(boardId))) { res.status(404).json({ error: 'Quadro não encontrado' }); return null; }
   const r = await query(`SELECT * FROM task_boards WHERE id = $1 AND organization_id = $2`, [boardId, org.organization_id]);
   const board = r.rows[0];
   if (!board) { res.status(404).json({ error: 'Quadro não encontrado' }); return null; }
-  if (!board.is_global && board.created_by !== req.userId && !canManage(org.role)) {
+  const assigned = await query(
+    `SELECT 1 FROM social_posts WHERE board_id = $1 AND assigned_to = $2 AND archived_at IS NULL LIMIT 1`,
+    [board.id, req.userId]
+  );
+  // Quem tem post atribuído no quadro (designer) também entra
+  if (!board.is_global && board.created_by !== req.userId && !canManage(org.role) && !assigned.rows[0]) {
     res.status(403).json({ error: 'Sem acesso a este quadro' });
     return null;
   }
@@ -28,6 +51,7 @@ async function boardFor(req, res, boardId) {
 
 async function postFor(req, res) {
   await ensureSocialSchema();
+  if (!UUID.test(req.params.id)) { res.status(404).json({ error: 'Post não encontrado' }); return null; }
   const r = await query(`SELECT * FROM social_posts WHERE id = $1 AND archived_at IS NULL`, [req.params.id]);
   const post = r.rows[0];
   if (!post) { res.status(404).json({ error: 'Post não encontrado' }); return null; }
@@ -35,43 +59,143 @@ async function postFor(req, res) {
   return ctx ? { ...ctx, post } : null;
 }
 
+async function actorName(userId) {
+  const r = await query(`SELECT name FROM users WHERE id = $1`, [userId]);
+  return r.rows[0]?.name || null;
+}
+
+async function validAssignee(orgId, userId) {
+  if (!userId) return null;
+  if (!UUID.test(String(userId))) return undefined;
+  const r = await query(`SELECT 1 FROM organization_members WHERE organization_id = $1 AND user_id = $2`, [orgId, userId]);
+  return r.rows[0] ? userId : undefined;
+}
+
 const cleanDate = (v) => {
   if (!v) return null;
   const d = new Date(v);
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 };
+const text = (v, max) => (v === undefined || v === null ? null : String(v).trim().slice(0, max) || null);
+
+async function full(boardId, id) {
+  const [p] = await loadPosts(boardId, { ids: [id], withHistory: true });
+  return p;
+}
+
+/** Confere se cabe no espaço da empresa (só conta arquivos novos) */
+async function fitsStorage(orgId, media, currentUrls = []) {
+  const extra = media.filter((m) => !currentUrls.includes(m.url)).reduce((s, m) => s + fileSize(m.url), 0);
+  if (!extra) return true;
+  const u = await storageUsage(orgId);
+  return u.used_bytes + extra <= u.limit_bytes;
+}
+const STORAGE_FULL = 'Limite de espaço do Social Mídia atingido. Libere espaço apagando arquivos de posts antigos.';
+
+/** Muda a etapa com as regras de cada uma e registra */
+async function changeStage(ctx, post, to, { note, userId, publishedUrl } = {}) {
+  const sets = ['stage = $2', 'stage_changed_at = NOW()', 'updated_at = NOW()'];
+  const params = [post.id, to];
+  const add = (sql, v) => { params.push(v); sets.push(sql.replace('?', `$${params.length}`)); };
+  if (to === 'scheduled' && post.stage === 'to_schedule') { sets.push('scheduled_done_at = NOW()'); add('scheduled_done_by = ?', userId); }
+  if (to === 'to_schedule' && post.stage === 'scheduled') sets.push('scheduled_done_at = NULL', 'scheduled_done_by = NULL');
+  if (to === 'published') { sets.push('published_at = NOW()'); add('published_url = ?', text(publishedUrl, 2000)); }
+  if (post.stage === 'published' && to === 'scheduled') sets.push('published_at = NULL', 'published_url = NULL');
+  if (post.stage === 'client_review' && to === 'ready_for_client') sets.push('status = NULL', 'sent_to_client_at = NULL');
+  if (to === 'creating' && note) add('internal_note = ?', note);
+  if (to === 'internal_review') sets.push('internal_note = NULL');
+  await query(`UPDATE social_posts SET ${sets.join(', ')} WHERE id = $1`, params);
+  const backward = STAGES.indexOf(to) < STAGES.indexOf(post.stage) && to !== 'internal_review';
+  await logEvent(post.id, backward ? 'returned' : 'moved', {
+    version: post.version, from: post.stage, to, note, userId, actorName: await actorName(userId),
+    extra: to === 'published' && publishedUrl ? { url: publishedUrl } : undefined,
+  });
+  // Avisos internos
+  const who = await actorName(userId);
+  const label = post.title || String(post.caption || '').split(/\r?\n/)[0].slice(0, 50) || 'post';
+  if (to === 'internal_review') {
+    await push([ctx.board.created_by].filter((u) => u !== userId), 'Post para revisar', `${who} mandou "${label}" para revisão interna`, { board_id: ctx.board.id });
+  }
+  if (to === 'creating' && post.assigned_to && post.assigned_to !== userId) {
+    await push([post.assigned_to], backward ? 'Post voltou para você' : 'Post para criar', note ? `"${label}": ${note}` : `"${label}" está com você`, { board_id: ctx.board.id });
+  }
+}
+
+// ---------------- Listagens ----------------
 
 router.get('/boards/:boardId/posts', async (req, res) => {
   try {
     const ctx = await boardFor(req, res, req.params.boardId);
     if (!ctx) return;
-    const [posts, counts] = await Promise.all([
+    await autoCleanup(ctx.board.organization_id);
+    const [posts, counts, storage] = await Promise.all([
       loadPosts(ctx.board.id, { status: req.query.status, withHistory: true }),
       socialCounts(ctx.board.id),
+      storageUsage(ctx.board.organization_id),
     ]);
-    res.json({ posts, counts });
+    res.json({ posts, counts, storage });
   } catch (error) {
     logError('[social] list', error);
     res.status(500).json({ error: error.message });
   }
 });
 
+/** "Minhas artes": o que está com o usuário em todos os clientes */
+router.get('/mine', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'Sem organização' });
+    await ensureSocialSchema();
+    const r = await query(
+      `SELECT ${postFields(true)}, b.name AS board_name, b.client_name, b.social_handle, b.client_logo_url
+         FROM social_posts p JOIN task_boards b ON b.id = p.board_id
+        WHERE p.organization_id = $1 AND p.assigned_to = $2 AND p.archived_at IS NULL
+          AND p.stage IN ('requested', 'creating', 'adjust', 'internal_review', 'ready_for_client')
+        ORDER BY (p.stage = 'adjust') DESC, COALESCE(p.scheduled_for, p.created_at) ASC
+        LIMIT 300`,
+      [org.organization_id, req.userId]
+    );
+    res.json(r.rows);
+  } catch (error) {
+    logError('[social] mine', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ---------------- Criar e planejar ----------------
+
 router.post('/boards/:boardId/posts', async (req, res) => {
   try {
     const ctx = await boardFor(req, res, req.params.boardId);
     if (!ctx) return;
     const b = req.body || {};
-    const v = validateMedia(b.format, b.media);
+    const format = b.format || 'image';
+    const sendNow = b.send_now === true;
+    let stage = sendNow ? 'client_review' : ['requested', 'creating', 'internal_review', 'ready_for_client'].includes(b.stage) ? b.stage : 'creating';
+    const v = validateMedia(format, b.media, { allowEmpty: !stageNeedsMedia(stage) });
     if (v.error) return res.status(400).json({ error: v.error });
+    const assignee = await validAssignee(ctx.board.organization_id, b.assigned_to);
+    if (assignee === undefined) return res.status(400).json({ error: 'Responsável inválido' });
+    if (!(await fitsStorage(ctx.board.organization_id, v.media))) return res.status(413).json({ error: STORAGE_FULL });
+    const title = text(b.title, 200);
+    if (!title && !v.media.length && !text(b.caption, 2200)) return res.status(400).json({ error: 'Dê um título ao post' });
     const ins = await query(
-      `INSERT INTO social_posts (organization_id, board_id, created_by, format, caption, scheduled_for)
-       VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-      [ctx.board.organization_id, ctx.board.id, req.userId, b.format, String(b.caption || '').slice(0, 2200) || null, cleanDate(b.scheduled_for)]
+      `INSERT INTO social_posts (organization_id, board_id, created_by, format, caption, scheduled_for, stage, title, brief,
+                                 assigned_to, status, sent_to_client_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *`,
+      [ctx.board.organization_id, ctx.board.id, req.userId, format, text(b.caption, 2200), cleanDate(b.scheduled_for), stage,
+       title, text(b.brief, 5000), assignee, sendNow ? 'pending' : null, sendNow ? new Date().toISOString() : null]
     );
-    await saveMedia(ins.rows[0].id, v.media);
-    if (ctx.board.social_enabled) await notifyBoardClient(ctx.board.id, 'Tem post novo para você aprovar no Social Mídia.', { path: '?aba=social' });
-    const [post] = await loadPosts(ctx.board.id, { ids: [ins.rows[0].id], withHistory: true });
-    res.status(201).json(post);
+    const post = ins.rows[0];
+    await saveMedia(post.id, v.media);
+    const who = await actorName(req.userId);
+    await logEvent(post.id, 'created', { version: 1, to: stage, userId: req.userId, actorName: who });
+    if (sendNow) {
+      await logEvent(post.id, 'sent_to_client', { version: 1, from: 'creating', to: 'client_review', userId: req.userId, actorName: who, hash: contentHash(post, v.media) });
+      if (ctx.board.social_enabled) await notifyBoardClient(ctx.board.id, 'Tem post novo para você aprovar no Social Mídia.', { path: '?aba=social' });
+    }
+    if (assignee && assignee !== req.userId) await push([assignee], 'Post para criar', `${who} passou "${title || 'um post'}" para você`, { board_id: ctx.board.id });
+    res.status(201).json(await full(ctx.board.id, post.id));
   } catch (error) {
     logError('[social] create', error);
     res.status(500).json({ error: error.message });
@@ -79,8 +203,54 @@ router.post('/boards/:boardId/posts', async (req, res) => {
 });
 
 /**
- * Editar. Se o cliente já respondeu (ou se pedir new_version), a versão atual vai para o
- * histórico e o post volta para "aguardando aprovação".
+ * Planejar calendário: cria vários posts de uma vez (um por data/tema), já com responsável.
+ * Se veio de um pedido (request_post_id), o pedido sai do quadro e fica registrado.
+ */
+router.post('/boards/:boardId/plan', async (req, res) => {
+  try {
+    const ctx = await boardFor(req, res, req.params.boardId);
+    if (!ctx) return;
+    const items = (Array.isArray(req.body?.items) ? req.body.items : []).slice(0, 60);
+    if (!items.length) return res.status(400).json({ error: 'Adicione pelo menos um post no calendário' });
+    const who = await actorName(req.userId);
+    const created = [];
+    const notify = new Set();
+    for (const it of items) {
+      const title = text(it.title, 200);
+      if (!title) return res.status(400).json({ error: 'Cada post do calendário precisa de um tema' });
+      const assignee = await validAssignee(ctx.board.organization_id, it.assigned_to);
+      if (assignee === undefined) return res.status(400).json({ error: 'Responsável inválido' });
+      const format = ['image', 'carousel', 'reels'].includes(it.format) ? it.format : 'image';
+      const r = await query(
+        `INSERT INTO social_posts (organization_id, board_id, created_by, format, scheduled_for, stage, title, brief, assigned_to)
+         VALUES ($1, $2, $3, $4, $5, 'creating', $6, $7, $8) RETURNING id`,
+        [ctx.board.organization_id, ctx.board.id, req.userId, format, cleanDate(it.scheduled_for), title, text(it.brief, 5000), assignee]
+      );
+      await logEvent(r.rows[0].id, 'created', { version: 1, to: 'creating', userId: req.userId, actorName: who, note: 'Calendário editorial' });
+      created.push(r.rows[0].id);
+      if (assignee && assignee !== req.userId) notify.add(assignee);
+    }
+    const reqId = req.body?.request_post_id;
+    if (reqId && UUID.test(reqId)) {
+      const rq = await query(
+        `UPDATE social_posts SET archived_at = NOW() WHERE id = $1 AND board_id = $2 AND stage = 'requested' RETURNING id`,
+        [reqId, ctx.board.id]
+      );
+      if (rq.rows[0]) await logEvent(reqId, 'planned', { userId: req.userId, actorName: who, note: `Virou ${created.length} post(s) no calendário`, extra: { posts: created } });
+    }
+    for (const u of notify) await push([u], 'Novos posts para criar', `${who} passou posts do calendário de ${ctx.board.client_name || ctx.board.name} para você`, { board_id: ctx.board.id });
+    res.status(201).json({ created: created.length, ids: created });
+  } catch (error) {
+    logError('[social] plan', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ---------------- Editar, mover, enviar ----------------
+
+/**
+ * Editar conteúdo. Se o cliente já respondeu e a arte/legenda mudou, a versão atual vai para o
+ * histórico (com o registro da resposta) e começa a versão seguinte.
  */
 router.put('/posts/:id', async (req, res) => {
   try {
@@ -89,75 +259,269 @@ router.put('/posts/:id', async (req, res) => {
     const { post, board } = ctx;
     const b = req.body || {};
     const format = b.format || post.format;
-    const changesContent = b.media !== undefined || b.caption !== undefined || b.format !== undefined;
+    const currentMedia = (await query(`SELECT url, mimetype, size_bytes FROM social_post_media WHERE post_id = $1 ORDER BY position`, [post.id])).rows;
     let media = null;
     if (b.media !== undefined || b.format !== undefined) {
-      const current = b.media !== undefined ? b.media
-        : (await query(`SELECT url, mimetype FROM social_post_media WHERE post_id = $1 ORDER BY position`, [post.id])).rows;
-      const v = validateMedia(format, current);
+      const v = validateMedia(format, b.media !== undefined ? b.media : currentMedia, { allowEmpty: !stageNeedsMedia(post.stage) });
       if (v.error) return res.status(400).json({ error: v.error });
       media = v.media;
+      if (!(await fitsStorage(board.organization_id, media, currentMedia.map((m) => m.url)))) return res.status(413).json({ error: STORAGE_FULL });
     }
-    const newVersion = changesContent && (b.new_version === true || post.status !== 'pending');
+    const sameMedia = !media || JSON.stringify(media.map((m) => m.url)) === JSON.stringify(currentMedia.map((m) => m.url));
+    const contentChanged = !sameMedia || (b.caption !== undefined && (text(b.caption, 2200) || null) !== (post.caption || null)) || (b.format !== undefined && b.format !== post.format);
+    const answered = ['approved', 'changes_requested', 'rejected'].includes(post.status);
+    const newVersion = contentChanged && (answered || b.new_version === true);
+    // Mexer na arte depois de aprovada invalida a aprovação: volta para revisão interna
+    const reopen = contentChanged && post.status === 'approved';
+    let assignee;
+    if (b.assigned_to !== undefined) {
+      assignee = await validAssignee(board.organization_id, b.assigned_to);
+      if (assignee === undefined) return res.status(400).json({ error: 'Responsável inválido' });
+    }
     if (newVersion) {
-      const old = await query(`SELECT url, mimetype FROM social_post_media WHERE post_id = $1 ORDER BY position`, [post.id]);
       await query(
-        `INSERT INTO social_post_versions (post_id, version, format, caption, media, status, client_note, answered_by_name, answered_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-        [post.id, post.version, post.format, post.caption, JSON.stringify(old.rows), post.status, post.client_note, post.answered_by_name, post.answered_at]
+        `INSERT INTO social_post_versions (post_id, version, format, caption, media, status, client_note, answered_by_name, answered_at, size_bytes)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+        [post.id, post.version, post.format, post.caption, JSON.stringify(currentMedia.map(({ url, mimetype }) => ({ url, mimetype }))),
+         post.status, post.client_note, post.answered_by_name, post.answered_at,
+         currentMedia.reduce((s, m) => s + Number(m.size_bytes || 0), 0)]
       );
     }
-    await query(
-      `UPDATE social_posts SET
-          format = $2,
-          caption = CASE WHEN $3::boolean THEN $4 ELSE caption END,
-          scheduled_for = CASE WHEN $5::boolean THEN $6::timestamptz ELSE scheduled_for END,
-          version = version + CASE WHEN $7::boolean THEN 1 ELSE 0 END,
-          status = CASE WHEN $7::boolean THEN 'pending' ELSE status END,
-          client_note = CASE WHEN $7::boolean THEN NULL ELSE client_note END,
-          answered_by_name = CASE WHEN $7::boolean THEN NULL ELSE answered_by_name END,
-          answered_at = CASE WHEN $7::boolean THEN NULL ELSE answered_at END,
-          updated_at = NOW()
-        WHERE id = $1`,
-      [post.id, format, b.caption !== undefined, String(b.caption || '').slice(0, 2200) || null,
-       b.scheduled_for !== undefined, cleanDate(b.scheduled_for), newVersion]
-    );
+    const sets = ['format = $2', 'updated_at = NOW()'];
+    const params = [post.id, format];
+    const set = (col, val) => { params.push(val); sets.push(`${col} = $${params.length}`); };
+    if (b.caption !== undefined) set('caption', text(b.caption, 2200));
+    if (b.title !== undefined) set('title', text(b.title, 200));
+    if (b.brief !== undefined) set('brief', text(b.brief, 5000));
+    if (b.scheduled_for !== undefined) set('scheduled_for', cleanDate(b.scheduled_for));
+    if (assignee !== undefined) set('assigned_to', assignee);
+    if (newVersion) sets.push('version = version + 1', 'status = NULL', 'client_note = NULL', 'answered_by_name = NULL', 'answered_at = NULL');
+    if (reopen) sets.push(`stage = 'internal_review'`, 'stage_changed_at = NOW()', 'scheduled_done_at = NULL', 'scheduled_done_by = NULL');
+    await query(`UPDATE social_posts SET ${sets.join(', ')} WHERE id = $1`, params);
     if (media) await saveMedia(post.id, media);
-    if (newVersion && board.social_enabled) await notifyBoardClient(board.id, 'Tem post novo para você aprovar no Social Mídia.', { path: '?aba=social' });
-    const [out] = await loadPosts(board.id, { ids: [post.id], withHistory: true });
-    res.json(out);
+    const who = await actorName(req.userId);
+    if (newVersion) await logEvent(post.id, 'new_version', { version: post.version + 1, userId: req.userId, actorName: who, note: reopen ? 'Arte mudou depois de aprovada: volta para revisão interna' : null, from: post.stage, to: reopen ? 'internal_review' : post.stage });
+    else if (contentChanged) await logEvent(post.id, 'edited', { version: post.version, userId: req.userId, actorName: who });
+    if (assignee !== undefined && assignee !== post.assigned_to) {
+      await logEvent(post.id, 'assigned', { version: post.version, userId: req.userId, actorName: who, extra: { to: assignee, name: assignee ? await actorName(assignee) : null } });
+      if (assignee && assignee !== req.userId) await push([assignee], 'Post para você', `${who} passou "${post.title || 'um post'}" para você`, { board_id: board.id });
+    }
+    res.json(await full(board.id, post.id));
   } catch (error) {
     logError('[social] update', error);
     res.status(500).json({ error: error.message });
   }
 });
 
-// Marcar (ou desmarcar) como já agendado na rede social
+router.post('/posts/:id/move', async (req, res) => {
+  try {
+    const ctx = await postFor(req, res);
+    if (!ctx) return;
+    const { post } = ctx;
+    const to = req.body?.stage;
+    const note = text(req.body?.note, 2000);
+    if (!STAGES.includes(to)) return res.status(400).json({ error: 'Etapa inválida' });
+    if (to === post.stage) return res.json(await full(ctx.board.id, post.id));
+    if (!(MOVES[post.stage] || []).includes(to)) {
+      return res.status(400).json({ error: `Não dá para ir de "${STAGE_LABEL[post.stage]}" para "${STAGE_LABEL[to]}"` });
+    }
+    const goingBack = (post.stage === 'internal_review' && to === 'creating') || (post.stage === 'ready_for_client' && to !== 'client_review')
+      || (post.stage === 'adjust' && to === 'creating');
+    if (goingBack && !note) return res.status(400).json({ error: 'Escreva o motivo para devolver' });
+    if (stageNeedsMedia(to)) {
+      const m = await query(`SELECT url, mimetype FROM social_post_media WHERE post_id = $1 ORDER BY position`, [post.id]);
+      const v = validateMedia(post.format, m.rows);
+      if (v.error) return res.status(400).json({ error: `Antes de seguir: ${v.error.toLowerCase()}` });
+    }
+    if (to === 'creating' && post.stage === 'requested') {
+      const assignee = req.body?.assigned_to !== undefined ? await validAssignee(ctx.board.organization_id, req.body.assigned_to) : post.assigned_to;
+      if (!assignee) return res.status(400).json({ error: 'Escolha quem vai criar' });
+      if (assignee !== post.assigned_to) {
+        await query(`UPDATE social_posts SET assigned_to = $2 WHERE id = $1`, [post.id, assignee]);
+        post.assigned_to = assignee;
+      }
+    }
+    await changeStage(ctx, post, to, { note, userId: req.userId, publishedUrl: req.body?.published_url });
+    res.json(await full(ctx.board.id, post.id));
+  } catch (error) {
+    logError('[social] move', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/** Atalho antigo: marcar/desmarcar agendado */
 router.post('/posts/:id/scheduled', async (req, res) => {
   try {
     const ctx = await postFor(req, res);
     if (!ctx) return;
-    if (ctx.post.status !== 'approved') return res.status(400).json({ error: 'Só posts aprovados podem ser marcados como agendados' });
     const done = req.body?.done !== false;
-    await query(
-      `UPDATE social_posts SET scheduled_done_at = CASE WHEN $2 THEN NOW() ELSE NULL END,
-              scheduled_done_by = CASE WHEN $2 THEN $3::uuid ELSE NULL END WHERE id = $1`,
-      [ctx.post.id, done, req.userId]
-    );
-    const [out] = await loadPosts(ctx.board.id, { ids: [ctx.post.id], withHistory: true });
-    res.json(out);
+    const ok = done ? ctx.post.stage === 'to_schedule' : ctx.post.stage === 'scheduled';
+    if (!ok) return res.status(400).json({ error: done ? 'Só posts aprovados podem ser marcados como agendados' : 'Este post não está agendado' });
+    await changeStage(ctx, ctx.post, done ? 'scheduled' : 'to_schedule', { userId: req.userId });
+    res.json(await full(ctx.board.id, ctx.post.id));
   } catch (error) {
     logError('[social] scheduled', error);
     res.status(500).json({ error: error.message });
   }
 });
 
-// Baixar o arquivo original de um post (imagem ou vídeo), com nome organizado
-const uploadsDir = path.join(process.cwd(), 'uploads');
+/**
+ * Enviar ao cliente de uma vez (a semana, a quinzena...): todos os "Pronto para o cliente"
+ * escolhidos vão para aprovação, com um aviso só no WhatsApp.
+ */
+router.post('/boards/:boardId/send-to-client', async (req, res) => {
+  try {
+    const ctx = await boardFor(req, res, req.params.boardId);
+    if (!ctx) return;
+    if (!ctx.board.social_enabled) return res.status(400).json({ error: 'Ligue o Social Mídia no link do cliente antes de enviar' });
+    const ids = Array.isArray(req.body?.post_ids) ? req.body.post_ids.filter((x) => UUID.test(String(x))) : null;
+    const r = await query(
+      `SELECT * FROM social_posts WHERE board_id = $1 AND stage = 'ready_for_client' AND archived_at IS NULL
+         ${ids ? 'AND id = ANY($2::uuid[])' : ''}`,
+      ids ? [ctx.board.id, ids] : [ctx.board.id]
+    );
+    if (!r.rows.length) return res.status(400).json({ error: 'Nenhum post pronto para enviar' });
+    const who = await actorName(req.userId);
+    for (const post of r.rows) {
+      const media = (await query(`SELECT url FROM social_post_media WHERE post_id = $1 ORDER BY position`, [post.id])).rows;
+      await query(
+        `UPDATE social_posts SET stage = 'client_review', status = 'pending', sent_to_client_at = NOW(), stage_changed_at = NOW(), updated_at = NOW() WHERE id = $1`,
+        [post.id]
+      );
+      await logEvent(post.id, 'sent_to_client', { version: post.version, from: 'ready_for_client', to: 'client_review', userId: req.userId, actorName: who, hash: contentHash(post, media), extra: { batch: r.rows.length } });
+    }
+    const dates = r.rows.map((p) => p.scheduled_for).filter(Boolean).map((d) => new Date(d)).sort((a, b) => a - b);
+    const fmt = (d) => d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit', timeZone: 'America/Sao_Paulo' });
+    const range = dates.length ? ` (${fmt(dates[0])}${dates.length > 1 ? ` a ${fmt(dates[dates.length - 1])}` : ''})` : '';
+    const n = r.rows.length;
+    const notified = await notifyBoardClient(ctx.board.id, `${n === 1 ? 'Tem 1 post' : `Tem ${n} posts`} do seu calendário${range} para aprovar no Social Mídia.`, { path: '?aba=social', force: true });
+    res.json({ sent: n, notified: !!notified?.sent?.length });
+  } catch (error) {
+    logError('[social] send to client', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Excluir: tira do quadro e apaga os arquivos (libera espaço). O registro fica.
+router.delete('/posts/:id', async (req, res) => {
+  try {
+    const ctx = await postFor(req, res);
+    if (!ctx) return;
+    const freed = await purgePostMedia(ctx.post.id);
+    await query(`UPDATE social_posts SET archived_at = NOW() WHERE id = $1`, [ctx.post.id]);
+    await logEvent(ctx.post.id, 'deleted', { userId: req.userId, actorName: await actorName(req.userId), extra: { freed_bytes: freed } });
+    res.json({ ok: true, freed_bytes: freed });
+  } catch (error) {
+    logError('[social] delete', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ---------------- Espaço ----------------
+
+router.get('/storage', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'Sem organização' });
+    await autoCleanup(org.organization_id);
+    res.json(await storageUsage(org.organization_id));
+  } catch (error) {
+    logError('[social] storage', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/** O que dá para apagar para liberar espaço: publicados primeiro, depois os mais antigos e maiores */
+router.get('/storage/candidates', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'Sem organização' });
+    if (!canManage(org.role)) return res.status(403).json({ error: 'Só administradores e gestores liberam espaço' });
+    await ensureSocialSchema();
+    const r = await query(
+      `SELECT p.id, p.title, p.caption, p.stage, p.format, p.published_at, p.created_at, p.scheduled_for,
+              b.name AS board_name, b.client_name,
+              (SELECT m.url FROM social_post_media m WHERE m.post_id = p.id ORDER BY m.position LIMIT 1) AS thumb,
+              (SELECT m.mimetype FROM social_post_media m WHERE m.post_id = p.id ORDER BY m.position LIMIT 1) AS thumb_type,
+              COALESCE((SELECT SUM(m.size_bytes) FROM social_post_media m WHERE m.post_id = p.id), 0)
+                + COALESCE((SELECT SUM(v.size_bytes) FROM social_post_versions v WHERE v.post_id = p.id), 0) AS size_bytes
+         FROM social_posts p JOIN task_boards b ON b.id = p.board_id
+        WHERE p.organization_id = $1 AND p.media_purged_at IS NULL
+        ORDER BY (p.stage = 'published') DESC, COALESCE(p.published_at, p.created_at) ASC
+        LIMIT 200`,
+      [org.organization_id]
+    );
+    res.json(r.rows.filter((x) => Number(x.size_bytes) > 0));
+  } catch (error) {
+    logError('[social] candidates', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.post('/posts/:id/purge-media', async (req, res) => {
+  try {
+    const ctx = await postFor(req, res);
+    if (!ctx) return;
+    if (!canManage(ctx.org.role)) return res.status(403).json({ error: 'Só administradores e gestores liberam espaço' });
+    const freed = await purgePostMedia(ctx.post.id);
+    await logEvent(ctx.post.id, 'media_purged', { userId: req.userId, actorName: await actorName(req.userId), extra: { freed_bytes: freed } });
+    res.json({ ok: true, freed_bytes: freed });
+  } catch (error) {
+    logError('[social] purge', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.put('/storage/settings', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'Sem organização' });
+    if (!canManage(org.role)) return res.status(403).json({ error: 'Só administradores e gestores mudam isso' });
+    await ensureSocialSchema();
+    const days = req.body?.auto_cleanup_days;
+    const value = days === null || days === '' || days === 0 ? null : Math.max(7, Math.min(3650, parseInt(days, 10) || 0));
+    await query(`UPDATE organizations SET social_auto_cleanup_days = $2 WHERE id = $1`, [org.organization_id, value]);
+    res.json(await storageUsage(org.organization_id));
+  } catch (error) {
+    logError('[social] storage settings', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/** Superadmin: limite de espaço de uma empresa */
+router.put('/storage/organizations/:orgId', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org?.is_superadmin) return res.status(403).json({ error: 'Só o superadmin muda o limite' });
+    await ensureSocialSchema();
+    if (!UUID.test(req.params.orgId)) return res.status(404).json({ error: 'Empresa não encontrada' });
+    const mb = req.body?.limit_mb === null || req.body?.limit_mb === '' ? null : Math.max(100, Math.min(1024 * 1024, parseInt(req.body?.limit_mb, 10) || 0));
+    const r = await query(`UPDATE organizations SET social_storage_limit_mb = $2 WHERE id = $1 RETURNING id`, [req.params.orgId, mb]);
+    if (!r.rows[0]) return res.status(404).json({ error: 'Empresa não encontrada' });
+    res.json(await storageUsage(req.params.orgId));
+  } catch (error) {
+    logError('[social] storage limit', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.get('/storage/organizations/:orgId', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org?.is_superadmin) return res.status(403).json({ error: 'Só o superadmin vê isso' });
+    if (!UUID.test(req.params.orgId)) return res.status(404).json({ error: 'Empresa não encontrada' });
+    res.json(await storageUsage(req.params.orgId));
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ---------------- Baixar arquivo ----------------
+
 router.get('/media/:mediaId/download', async (req, res) => {
   try {
     await ensureSocialSchema();
-    if (!/^[0-9a-f-]{36}$/i.test(req.params.mediaId)) return res.status(404).json({ error: 'Arquivo não encontrado' });
+    if (!UUID.test(req.params.mediaId)) return res.status(404).json({ error: 'Arquivo não encontrado' });
     const m = await query(
       `SELECT m.url, m.position, p.id AS post_id, p.board_id, p.scheduled_for, p.created_at,
               (SELECT COUNT(*) FROM social_post_media x WHERE x.post_id = p.id)::int AS total
@@ -180,18 +544,6 @@ router.get('/media/:mediaId/download', async (req, res) => {
     res.json({ url: row.url, filename: nice });
   } catch (error) {
     logError('[social] download', error);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-router.delete('/posts/:id', async (req, res) => {
-  try {
-    const ctx = await postFor(req, res);
-    if (!ctx) return;
-    await query(`UPDATE social_posts SET archived_at = NOW() WHERE id = $1`, [ctx.post.id]);
-    res.json({ ok: true });
-  } catch (error) {
-    logError('[social] delete', error);
     res.status(500).json({ error: error.message });
   }
 });

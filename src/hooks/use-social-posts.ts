@@ -1,9 +1,36 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, API_URL, getAuthToken } from "@/lib/api";
-import type { SocialFormat, SocialMedia, SocialPost, SocialStatus } from "@/components/social/InstagramPreview";
+import type { SocialFormat, SocialMedia, SocialPost, SocialStage, SocialStatus } from "@/components/social/InstagramPreview";
 
-export type SocialCounts = Record<SocialStatus, number> & { total: number; to_schedule: number };
-export type SocialPostInput = { format: SocialFormat; caption: string; scheduled_for: string | null; media: SocialMedia[] };
+export type SocialCounts = Record<SocialStatus, number> & { total: number; to_schedule: number; stages: Record<SocialStage, number> };
+export type SocialPostInput = {
+  format: SocialFormat; caption: string; scheduled_for: string | null; media: SocialMedia[];
+  title?: string; brief?: string; assigned_to?: string | null; stage?: SocialStage; send_now?: boolean;
+};
+export type SocialStorage = {
+  used_bytes: number; limit_bytes: number; limit_mb: number; percent: number; over: boolean; auto_cleanup_days: number | null;
+};
+export type MyPost = SocialPost & { board_name: string; client_name: string | null; social_handle: string | null; client_logo_url: string | null };
+export type PlanItem = { title: string; scheduled_for: string | null; format: SocialFormat; assigned_to: string | null; brief?: string };
+
+export const formatBytes = (b: number) =>
+  b >= 1024 ** 3 ? `${(b / 1024 ** 3).toFixed(1).replace(".", ",")} GB` : b >= 1024 ** 2 ? `${(b / 1024 ** 2).toFixed(1).replace(".", ",")} MB` : `${Math.round(b / 1024)} KB`;
+
+export function useSocialStorage(enabled = true) {
+  return useQuery({
+    queryKey: ["social-storage"],
+    queryFn: () => api<SocialStorage>("/api/social-posts/storage", { auth: true }),
+    enabled,
+  });
+}
+
+export function useMyPosts() {
+  return useQuery({
+    queryKey: ["social-mine"],
+    queryFn: () => api<MyPost[]>("/api/social-posts/mine", { auth: true }),
+    refetchInterval: 60000,
+  });
+}
 
 function saveBlob(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
@@ -46,7 +73,7 @@ export async function downloadSocialMedia(mediaId: string) {
 export function useSocialPosts(boardId: string | null) {
   return useQuery({
     queryKey: ["social-posts", boardId],
-    queryFn: () => api<{ posts: SocialPost[]; counts: SocialCounts }>(`/api/social-posts/boards/${boardId}/posts`, { auth: true }),
+    queryFn: () => api<{ posts: SocialPost[]; counts: SocialCounts; storage: SocialStorage }>(`/api/social-posts/boards/${boardId}/posts`, { auth: true }),
     enabled: !!boardId,
     refetchInterval: 30000,
   });
@@ -54,8 +81,31 @@ export function useSocialPosts(boardId: string | null) {
 
 export function useSocialPostMutations(boardId: string | null) {
   const qc = useQueryClient();
-  const done = () => qc.invalidateQueries({ queryKey: ["social-posts", boardId] });
+  const done = () => {
+    qc.invalidateQueries({ queryKey: ["social-posts", boardId] });
+    qc.invalidateQueries({ queryKey: ["social-mine"] });
+    qc.invalidateQueries({ queryKey: ["social-storage"] });
+  };
   return {
+    move: useMutation({
+      mutationFn: ({ id, ...body }: { id: string; stage: SocialStage; note?: string; assigned_to?: string; published_url?: string }) =>
+        api<SocialPost>(`/api/social-posts/posts/${id}/move`, { method: "POST", body, auth: true }),
+      onSuccess: done,
+    }),
+    sendToClient: useMutation({
+      mutationFn: (post_ids: string[]) =>
+        api<{ sent: number; notified: boolean }>(`/api/social-posts/boards/${boardId}/send-to-client`, { method: "POST", body: { post_ids }, auth: true }),
+      onSuccess: done,
+    }),
+    plan: useMutation({
+      mutationFn: (body: { items: PlanItem[]; request_post_id?: string }) =>
+        api<{ created: number }>(`/api/social-posts/boards/${boardId}/plan`, { method: "POST", body, auth: true }),
+      onSuccess: done,
+    }),
+    purge: useMutation({
+      mutationFn: (id: string) => api<{ freed_bytes: number }>(`/api/social-posts/posts/${id}/purge-media`, { method: "POST", auth: true }),
+      onSuccess: () => { done(); qc.invalidateQueries({ queryKey: ["social-storage-candidates"] }); },
+    }),
     create: useMutation({
       mutationFn: (body: SocialPostInput) => api<SocialPost>(`/api/social-posts/boards/${boardId}/posts`, { method: "POST", body, auth: true }),
       onSuccess: done,
@@ -75,4 +125,43 @@ export function useSocialPostMutations(boardId: string | null) {
       onSuccess: done,
     }),
   };
+}
+
+export type StorageCandidate = {
+  id: string; title: string | null; caption: string | null; stage: SocialStage; format: SocialFormat;
+  published_at: string | null; created_at: string; scheduled_for: string | null; board_name: string; client_name: string | null;
+  thumb: string | null; thumb_type: string | null; size_bytes: number;
+};
+
+export function useStorageCandidates(enabled: boolean) {
+  return useQuery({
+    queryKey: ["social-storage-candidates"],
+    queryFn: () => api<StorageCandidate[]>("/api/social-posts/storage/candidates", { auth: true }),
+    enabled,
+  });
+}
+
+export function useStorageSettings() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (auto_cleanup_days: number | null) =>
+      api<SocialStorage>("/api/social-posts/storage/settings", { method: "PUT", body: { auto_cleanup_days }, auth: true }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["social-storage"] }),
+  });
+}
+
+/** Superadmin: espaço de uma empresa */
+export function useOrgStorage(orgId: string | null) {
+  const qc = useQueryClient();
+  const q = useQuery({
+    queryKey: ["social-storage-org", orgId],
+    queryFn: () => api<SocialStorage>(`/api/social-posts/storage/organizations/${orgId}`, { auth: true }),
+    enabled: !!orgId,
+  });
+  const set = useMutation({
+    mutationFn: (limit_mb: number | null) =>
+      api<SocialStorage>(`/api/social-posts/storage/organizations/${orgId}`, { method: "PUT", body: { limit_mb }, auth: true }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["social-storage-org", orgId] }),
+  });
+  return { ...q, set };
 }

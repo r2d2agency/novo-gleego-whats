@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
+import { OrgSocialStorage } from '@/components/social/OrgSocialStorage';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
@@ -2195,6 +2196,7 @@ export default function Admin() {
                 </Popover>
               </div>
             </div>
+            <OrgSocialStorage orgId={editingOrg?.id || null} />
             <div className="space-y-2">
               <Label>Logo</Label>
               <FileUploadInput

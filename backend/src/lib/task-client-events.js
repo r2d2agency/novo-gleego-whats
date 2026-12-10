@@ -73,7 +73,7 @@ export async function recordClientEvent(cardId, text, { force = false } = {}) {
  * Aviso no WhatsApp para o cliente do quadro, sem card (ex.: posts do Social Mídia).
  * No máximo um aviso por quadro a cada 10 minutos: subir 9 posts de uma vez manda 1 mensagem.
  */
-export async function notifyBoardClient(boardId, text, { path = '' } = {}) {
+export async function notifyBoardClient(boardId, text, { path = '', force = false } = {}) {
   try {
     const r = await query(
       `SELECT id, organization_id, client_portal_enabled, client_portal_token, client_portal_origin, client_notify_enabled,
@@ -84,7 +84,7 @@ export async function notifyBoardClient(boardId, text, { path = '' } = {}) {
     const b = r.rows[0];
     if (!b || !b.client_portal_enabled || !b.client_notify_enabled || !b.client_whatsapp || !b.client_notify_connection_id) return { skipped: 'off' };
     const last = b.social_notified_at ? new Date(b.social_notified_at).getTime() : 0;
-    if (Date.now() - last < THROTTLE_MS) return { throttled: true };
+    if (!force && Date.now() - last < THROTTLE_MS) return { throttled: true };
     const conn = await query(
       `SELECT * FROM connections WHERE id = $1 AND organization_id = $2 AND status = 'connected'`,
       [b.client_notify_connection_id, b.organization_id]

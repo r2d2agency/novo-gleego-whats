@@ -6,7 +6,7 @@ import multer from 'multer';
 import { query } from '../db.js';
 import { logError } from '../logger.js';
 import { ensureTaskTypesSchema, listTaskTypes, validTaskTypeId } from '../lib/task-types.js';
-import { ensureSocialSchema, loadPosts, socialCounts } from '../lib/social-posts.js';
+import { ensureSocialSchema, loadPosts, socialCounts, logEvent, contentHash, clientIp, parseUserAgent } from '../lib/social-posts.js';
 
 /**
  * Portal do cliente do Gestor de Tarefas (público, pelo link do quadro).
@@ -133,7 +133,7 @@ router.get('/:token', async (req, res) => {
         welcome: board.client_welcome,
         team_name: board.team_name,
         social_enabled: !!board.social_enabled,
-        social_pending: board.social_enabled ? (await socialCounts(board.id)).pending : 0,
+        social_pending: board.social_enabled ? (await socialCounts(board.id, { clientOnly: true })).pending : 0,
       },
       types: await listTaskTypes(board.organization_id, { clientOnly: true }).then((l) => l.map(({ id, name, color }) => ({ id, name, color }))),
       columns,
@@ -329,13 +329,37 @@ router.get('/:token/social', async (req, res) => {
     const board = await loadBoard(req.params.token);
     if (!board || !board.social_enabled) return res.status(404).json({ error: 'Social Mídia não está ligado neste link' });
     const status = ['pending', 'approved', 'changes_requested', 'rejected'].includes(req.query.status) ? req.query.status : 'all';
-    const [posts, counts] = await Promise.all([loadPosts(board.id, { status }), socialCounts(board.id)]);
-    res.json({ profile: socialProfile(board), posts, counts });
+    const [posts, counts] = await Promise.all([
+      loadPosts(board.id, { status, clientOnly: true }),
+      socialCounts(board.id, { clientOnly: true }),
+    ]);
+    // O cliente não vê anotações internas nem quem é o responsável
+    const safe = posts.map(({ internal_note, assigned_to, assigned_name, brief, ...p }) => p);
+    res.json({ profile: socialProfile(board), posts: safe, counts });
   } catch (error) {
     logError('[task-portal] social list', error);
     res.status(500).json({ error: 'Erro ao carregar os posts' });
   }
 });
+
+/** Dados do aparelho de quem respondeu, para o registro da aprovação */
+function deviceInfo(req) {
+  const ua = String(req.headers['user-agent'] || '').slice(0, 500);
+  const d = req.body?.device && typeof req.body.device === 'object' ? req.body.device : {};
+  const small = (v, n) => (v === undefined || v === null ? undefined : String(v).slice(0, n));
+  return {
+    ip: clientIp(req),
+    userAgent: ua,
+    ...parseUserAgent(ua),
+    extra: {
+      screen: small(d.screen, 20),
+      timezone: small(d.timezone, 60),
+      language: small(d.language, 20),
+      platform: small(d.platform, 40),
+      touch: typeof d.touch === 'boolean' ? d.touch : undefined,
+    },
+  };
+}
 
 router.post('/:token/social/:id/answer', async (req, res) => {
   try {
@@ -350,22 +374,74 @@ router.post('/:token/social/:id/answer', async (req, res) => {
     const note = clean(req.body?.note, 5000);
     if (!name) return res.status(400).json({ error: 'Informe seu nome' });
     if (decision !== 'approve' && !note) return res.status(400).json({ error: 'Escreva o motivo' });
+    const stage = decision === 'approve' ? 'to_schedule' : 'adjust';
     const r = await query(
-      `UPDATE social_posts SET status = $3, client_note = $4, answered_by_name = $5, answered_at = NOW(), updated_at = NOW()
-        WHERE id = $1 AND board_id = $2 AND archived_at IS NULL AND status = 'pending'
-        RETURNING id, caption`,
-      [req.params.id, board.id, map[decision], note || null, name]
+      `UPDATE social_posts SET status = $3, client_note = $4, answered_by_name = $5, answered_at = NOW(),
+              stage = $6, stage_changed_at = NOW(), updated_at = NOW()
+        WHERE id = $1 AND board_id = $2 AND archived_at IS NULL AND status = 'pending' AND stage = 'client_review'
+        RETURNING *`,
+      [req.params.id, board.id, map[decision], note || null, name, stage]
     );
-    if (!r.rows[0]) return res.status(400).json({ error: 'Este post não está aguardando aprovação' });
+    const post = r.rows[0];
+    if (!post) return res.status(400).json({ error: 'Este post não está aguardando aprovação' });
+    const media = (await query(`SELECT url FROM social_post_media WHERE post_id = $1 ORDER BY position`, [post.id])).rows;
+    const dev = deviceInfo(req);
+    await logEvent(post.id, { approve: 'client_approved', changes: 'client_changes', reject: 'client_rejected' }[decision], {
+      version: post.version, from: 'client_review', to: stage, note: note || null,
+      actorName: name, clientName: board.client_name || board.name, hash: contentHash(post, media), ...dev,
+    });
     const label = { approve: 'aprovou', changes: 'pediu ajuste em', reject: 'reprovou' }[decision];
-    const caption = String(r.rows[0].caption || '').split(/\r?\n/)[0].slice(0, 60) || 'um post';
-    notifyTeam(board, { id: null, assigned_to: null }, `${name} ${label} um post`, note || caption);
-    const [post] = await loadPosts(board.id, { ids: [r.rows[0].id] });
-    res.json(post);
+    const caption = post.title || String(post.caption || '').split(/\r?\n/)[0].slice(0, 60) || 'um post';
+    notifyTeam(board, { id: null, assigned_to: post.assigned_to }, `${name} ${label} "${caption}"`, note || 'Pronto para agendar');
+    const [out] = await loadPosts(board.id, { ids: [post.id], clientOnly: true });
+    const { internal_note, assigned_to, assigned_name, brief, ...safe } = out;
+    res.json(safe);
   } catch (error) {
     logError('[task-portal] social answer', error);
     res.status(500).json({ error: 'Erro ao registrar a resposta' });
   }
 });
+
+/** O cliente pede um post ou um calendário editorial: cai em "Solicitado" para a equipe */
+router.post('/:token/social/requests', async (req, res) => {
+  try {
+    const board = await loadBoard(req.params.token);
+    if (!board || !board.social_enabled) return res.status(404).json({ error: 'Social Mídia não está ligado neste link' });
+    if (tooMany(req.params.token)) return res.status(429).json({ error: 'Muitos envios seguidos. Tente de novo em 1 minuto.' });
+    const b = req.body || {};
+    const name = clean(b.author_name, 120);
+    const title = clean(b.title, 200);
+    if (!name) return res.status(400).json({ error: 'Informe seu nome' });
+    if (!title) return res.status(400).json({ error: 'Conte o que você precisa' });
+    const kind = b.kind === 'calendar' ? 'calendar' : 'post';
+    const desired = b.desired_date && !Number.isNaN(new Date(b.desired_date).getTime()) ? new Date(b.desired_date).toISOString() : null;
+    const brief = [kind === 'calendar' ? '📅 Pedido de calendário editorial' : null, clean(b.brief, 5000) || null].filter(Boolean).join('\n\n') || null;
+    const ins = await query(
+      `INSERT INTO social_posts (organization_id, board_id, created_by, format, stage, title, brief, scheduled_for, requested_by_client)
+       VALUES ($1, $2, $3, $4, 'requested', $5, $6, $7, $8) RETURNING id`,
+      [board.organization_id, board.id, board.created_by, ['image', 'carousel', 'reels'].includes(b.format) ? b.format : 'image',
+       title, brief, desired, name]
+    );
+    await saveAttachmentsToPost(ins.rows[0].id, b.attachments);
+    const dev = deviceInfo(req);
+    await logEvent(ins.rows[0].id, 'client_requested', { version: 1, to: 'requested', actorName: name, clientName: board.client_name || board.name, note: kind === 'calendar' ? 'Calendário editorial' : null, ...dev });
+    notifyTeam(board, { id: null, assigned_to: null }, `${board.client_name || name} pediu ${kind === 'calendar' ? 'um calendário editorial' : 'um post'}`, title);
+    res.status(201).json({ ok: true, id: ins.rows[0].id });
+  } catch (error) {
+    logError('[task-portal] social request', error);
+    res.status(500).json({ error: 'Erro ao registrar o pedido' });
+  }
+});
+
+/** Referências que o cliente mandou no pedido viram mídia de rascunho do post */
+async function saveAttachmentsToPost(postId, list) {
+  const items = (Array.isArray(list) ? list : []).filter((a) => isOwnUpload(a?.url)).slice(0, 10);
+  for (const [i, a] of items.entries()) {
+    await query(
+      `INSERT INTO social_post_media (post_id, url, mimetype, position, size_bytes) VALUES ($1, $2, $3, $4, $5)`,
+      [postId, a.url, clean(a.mimetype, 100) || null, i, Number(a.size) || 0]
+    );
+  }
+}
 
 export default router;

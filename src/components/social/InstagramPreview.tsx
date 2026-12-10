@@ -10,13 +10,50 @@ export type SocialFormat = "image" | "carousel" | "reels";
 export type SocialStatus = "pending" | "approved" | "changes_requested" | "rejected";
 export type SocialMedia = { id?: string; url: string; mimetype?: string | null };
 export type SocialProfile = { name: string; handle: string; avatar_url?: string | null };
-export type SocialPost = {
-  id: string; format: SocialFormat; caption: string | null; scheduled_for: string | null; status: SocialStatus;
-  client_note: string | null; answered_by_name: string | null; answered_at: string | null; version: number;
-  created_at: string; updated_at: string; media: SocialMedia[];
-  scheduled_done_at?: string | null; scheduled_done_by_name?: string | null;
-  history?: { version: number; caption: string | null; media: SocialMedia[]; status: SocialStatus; client_note: string | null; answered_by_name: string | null; answered_at: string | null }[];
+export type SocialStage =
+  | "requested" | "creating" | "internal_review" | "ready_for_client" | "client_review"
+  | "adjust" | "to_schedule" | "scheduled" | "published";
+export type SocialEvent = {
+  id: string; version: number | null; action: string; from: SocialStage | null; to: SocialStage | null; note: string | null;
+  actor: string | null; client_name: string | null; ip: string | null; device: "mobile" | "tablet" | "desktop" | null;
+  os: string | null; browser: string | null; user_agent: string | null; hash: string | null;
+  extra: Record<string, unknown> | null; at: string;
 };
+export type SocialPost = {
+  id: string; board_id?: string; format: SocialFormat; caption: string | null; scheduled_for: string | null; status: SocialStatus | null;
+  client_note: string | null; answered_by_name: string | null; answered_at: string | null; version: number;
+  created_at: string; updated_at: string; media: (SocialMedia & { size?: number })[];
+  scheduled_done_at?: string | null; scheduled_done_by_name?: string | null;
+  stage?: SocialStage; title?: string | null; brief?: string | null; assigned_to?: string | null; assigned_name?: string | null;
+  requested_by_client?: string | null; internal_note?: string | null; sent_to_client_at?: string | null;
+  published_at?: string | null; published_url?: string | null; media_purged_at?: string | null; stage_changed_at?: string | null;
+  history?: { version: number; caption: string | null; media: SocialMedia[]; status: SocialStatus | null; client_note: string | null; answered_by_name: string | null; answered_at: string | null }[];
+  events?: SocialEvent[];
+};
+
+export const STAGE_LABEL: Record<SocialStage, string> = {
+  requested: "Solicitado",
+  creating: "Em criação",
+  internal_review: "Revisão interna",
+  ready_for_client: "Pronto para o cliente",
+  client_review: "Aguardando cliente",
+  adjust: "Ajuste",
+  to_schedule: "Para agendar",
+  scheduled: "Agendado",
+  published: "Publicado",
+};
+export const STAGE_COLOR: Record<SocialStage, string> = {
+  requested: "#64748b",
+  creating: "#3b82f6",
+  internal_review: "#8b5cf6",
+  ready_for_client: "#06b6d4",
+  client_review: "#f59e0b",
+  adjust: "#f97316",
+  to_schedule: "#10b981",
+  scheduled: "#0ea5e9",
+  published: "#22c55e",
+};
+export const STAGES: SocialStage[] = ["requested", "creating", "internal_review", "ready_for_client", "client_review", "adjust", "to_schedule", "scheduled", "published"];
 
 export const STATUS_LABEL: Record<SocialStatus, string> = {
   pending: "Aguardando aprovação",
@@ -34,7 +71,8 @@ export const STATUS_CLASS: Record<SocialStatus, string> = {
 export const mediaUrl = (u: string) => (/^(https?:\/\/|data:|blob:)/.test(u) ? u : `${API_URL}${u}`);
 export const isVideo = (m: SocialMedia) => (m.mimetype || "").startsWith("video/") || /\.(mp4|mov|webm|m4v)(\?|$)/i.test(m.url);
 
-export function StatusPill({ status, className }: { status: SocialStatus; className?: string }) {
+export function StatusPill({ status, className }: { status: SocialStatus | null; className?: string }) {
+  if (!status) return <span className={cn("inline-flex rounded-full bg-muted px-2 py-0.5 text-[10px] font-semibold text-muted-foreground", className)}>Em ajuste pela equipe</span>;
   return <span className={cn("inline-flex rounded-full px-2 py-0.5 text-[10px] font-semibold", STATUS_CLASS[status], className)}>{STATUS_LABEL[status]}</span>;
 }
 

@@ -7,13 +7,22 @@ import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 import { api } from "@/lib/api";
 import { toast } from "sonner";
-import { Check, ChevronLeft, ChevronRight, Loader2, Pencil, ThumbsDown } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, Loader2, Pencil, Plus, ThumbsDown } from "lucide-react";
 import { InstagramPreview, PostThumb, SocialPost, SocialProfile, SocialStatus, StatusPill, mediaUrl } from "./InstagramPreview";
 
 type SocialData = { profile: SocialProfile; posts: SocialPost[]; counts: Record<SocialStatus, number> & { total: number } };
 type Tab = "pending" | "all";
 const NAME_KEY = "portal-tarefas:nome";
 const PAGE = 9;
+
+/** Dados do aparelho para o registro da aprovação (o IP e o navegador o servidor já vê) */
+const deviceInfo = () => ({
+  screen: `${window.screen?.width || 0}x${window.screen?.height || 0}`,
+  timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+  language: navigator.language,
+  platform: (navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData?.platform || navigator.platform,
+  touch: "ontouchstart" in window || navigator.maxTouchPoints > 0,
+});
 
 /** Social Mídia no link do cliente: grade estilo Instagram e aprovação de cada post */
 export function SocialPortal({ token, onChanged }: { token: string; onChanged?: () => void }) {
@@ -26,6 +35,7 @@ export function SocialPortal({ token, onChanged }: { token: string; onChanged?: 
   const [tab, setTab] = useState<Tab>("pending");
   const [shown, setShown] = useState(PAGE);
   const [openId, setOpenId] = useState<string | null>(null);
+  const [asking, setAsking] = useState(false);
 
   // Começa em "Todos" quando não há nada para aprovar
   const pendingCount = data?.counts.pending ?? 0;
@@ -66,6 +76,10 @@ export function SocialPortal({ token, onChanged }: { token: string; onChanged?: 
         </div>
       </div>
 
+      <div className="flex justify-center px-2">
+        <Button variant="outline" size="sm" onClick={() => setAsking(true)}><Plus className="mr-1.5 h-4 w-4" />Pedir post ou calendário</Button>
+      </div>
+
       <div className="flex justify-center gap-10 border-t text-xs font-semibold uppercase tracking-wider">
         {([["pending", `Para aprovar${counts.pending ? ` (${counts.pending})` : ""}`], ["all", "Todos"]] as const).map(([v, label]) => (
           <button key={v} type="button" onClick={() => setTab(v)}
@@ -95,6 +109,7 @@ export function SocialPortal({ token, onChanged }: { token: string; onChanged?: 
         </>
       )}
 
+      <RequestDialog token={token} open={asking} onOpenChange={setAsking} />
       <PostDialog
         token={token} post={current} profile={profile}
         onClose={() => setOpenId(null)}
@@ -128,7 +143,7 @@ function PostDialog({ token, post, profile, onClose, onPrev, onNext, onAnswered 
     setSending(true);
     try {
       await api(`/api/task-portal/${token}/social/${post.id}/answer`, {
-        method: "POST", auth: false, body: { decision, note: decision === "approve" ? undefined : note, author_name: name },
+        method: "POST", auth: false, body: { decision, note: decision === "approve" ? undefined : note, author_name: name, device: deviceInfo() },
       });
       localStorage.setItem(NAME_KEY, name.trim());
       toast.success(decision === "approve" ? "Post aprovado!" : decision === "changes" ? "Ajuste enviado para a equipe" : "Post reprovado. A equipe foi avisada.");
@@ -211,6 +226,59 @@ function PostDialog({ token, post, profile, onClose, onPrev, onNext, onAnswered 
             )}
           </div>
         )}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function RequestDialog({ token, open, onOpenChange }: { token: string; open: boolean; onOpenChange: (v: boolean) => void }) {
+  const [kind, setKind] = useState<"post" | "calendar">("post");
+  const [title, setTitle] = useState("");
+  const [brief, setBrief] = useState("");
+  const [date, setDate] = useState("");
+  const [name, setName] = useState(() => localStorage.getItem(NAME_KEY) || "");
+  const [sending, setSending] = useState(false);
+  useEffect(() => { if (open) { setTitle(""); setBrief(""); setDate(""); setKind("post"); } }, [open]);
+  const send = async () => {
+    setSending(true);
+    try {
+      await api(`/api/task-portal/${token}/social/requests`, {
+        method: "POST", auth: false,
+        body: { kind, title, brief, desired_date: date || null, author_name: name, device: deviceInfo() },
+      });
+      localStorage.setItem(NAME_KEY, name.trim());
+      toast.success("Pedido enviado para a equipe");
+      onOpenChange(false);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Erro ao enviar");
+    } finally {
+      setSending(false);
+    }
+  };
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-md">
+        <DialogTitle>O que você precisa?</DialogTitle>
+        <DialogDescription>A equipe recebe o pedido e você acompanha por aqui quando as artes chegarem para aprovar.</DialogDescription>
+        <div className="min-w-0 space-y-3">
+          <div className="grid grid-cols-2 gap-2">
+            {([["post", "Um post"], ["calendar", "Calendário editorial"]] as const).map(([v, l]) => (
+              <Button key={v} type="button" variant={kind === v ? "default" : "outline"} onClick={() => setKind(v)}>{l}</Button>
+            ))}
+          </div>
+          <Input value={title} onChange={(e) => setTitle(e.target.value)} maxLength={200}
+            placeholder={kind === "calendar" ? "Ex: Calendário de janeiro" : "Ex: Post da promoção de sábado"} />
+          <Textarea rows={4} value={brief} onChange={(e) => setBrief(e.target.value)} maxLength={5000}
+            placeholder={kind === "calendar" ? "Temas, datas importantes, quantos posts por semana..." : "Detalhes: texto, preço, foto que quer usar..."} />
+          <div className="space-y-1">
+            <label className="text-xs text-muted-foreground" htmlFor="rq-date">{kind === "calendar" ? "A partir de quando" : "Para quando"} (opcional)</label>
+            <Input id="rq-date" type="date" value={date} onChange={(e) => setDate(e.target.value)} />
+          </div>
+          <Input value={name} onChange={(e) => setName(e.target.value)} maxLength={120} placeholder="Seu nome" />
+          <Button className="w-full" onClick={send} disabled={sending || !title.trim() || !name.trim()}>
+            {sending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}Enviar pedido
+          </Button>
+        </div>
       </DialogContent>
     </Dialog>
   );
