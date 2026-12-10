@@ -58,7 +58,8 @@ import socialPostsRoutes from './routes/social-posts.js';
 import leadGleegoRoutes from './routes/lead-gleego.js';
 import globalAgentsRoutes from './routes/global-agents.js';
 import metaTemplatesRoutes from './routes/meta-templates.js';
-import metaLeadAdsRoutes, { webhookRouter as metaWebhookRouter } from './routes/meta-lead-ads.js';
+import metaLeadAdsRoutes, { webhookRouter as metaWebhookRouter, handlePageWebhook, validMetaSignature } from './routes/meta-lead-ads.js';
+import { warnExpiringConnections } from './lib/meta-connect.js';
 import metaOauthRoutes from './routes/meta-oauth.js';
 import docSignaturesRoutes from './routes/doc-signatures.js';
 import telehealthRoutes from './routes/telehealth.js';
@@ -527,6 +528,17 @@ app.post('/api/meta/webhook', async (req, res) => {
       entry_count: body?.entry?.length,
       entry_ids: body?.entry?.map(e => e.id),
     }));
+
+    // Avisos de Página (leads dos formulários). Antes eram descartados aqui e nunca chegavam ao CRM.
+    if (body?.object === 'page') {
+      if (!validMetaSignature(req)) {
+        logMetaEvent('ignored', { request_id: req.requestId || null, reason: 'invalid_signature', object: body.object });
+        return;
+      }
+      const result = await handlePageWebhook(body);
+      logMetaEvent('page_processed', { request_id: req.requestId || null, object: body.object, leads: result.handled });
+      return;
+    }
 
     if (!body?.object || body.object !== 'whatsapp_business_account') {
       logMetaEvent('ignored', {
@@ -1367,6 +1379,17 @@ initDatabase().then((ok) => {
         await executeTaskReminders();
       } catch (error) {
         console.error('⏰ [CRON] Error executing task reminders:', error);
+      }
+    }, {
+      timezone: 'America/Sao_Paulo'
+    });
+
+    // Conexão com Facebook/Instagram perto de vencer: avisa donos e admins (todo dia, 9h)
+    cron.schedule('0 9 * * *', async () => {
+      try {
+        await warnExpiringConnections();
+      } catch (error) {
+        console.error('📘 [CRON] Error warning expiring Meta connections:', error);
       }
     }, {
       timezone: 'America/Sao_Paulo'

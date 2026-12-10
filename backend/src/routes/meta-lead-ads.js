@@ -364,7 +364,7 @@ async function processLeadEvent(eventId, organizationId = null) {
     let prospectId = null;
     if (phone) {
       const p = await query(
-        `INSERT INTO crm_prospects (organization_id, name, phone, email, city, state, source, custom_fields, assigned_to)
+        `INSERT INTO crm_prospects (organization_id, name, phone, email, city, state, source, custom_fields, responsible_user_id)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          ON CONFLICT (carteira_id, phone) DO UPDATE SET
            name = COALESCE(NULLIF(EXCLUDED.name, ''), crm_prospects.name),
@@ -372,7 +372,7 @@ async function processLeadEvent(eventId, organizationId = null) {
            city = COALESCE(NULLIF(EXCLUDED.city, ''), crm_prospects.city),
            state = COALESCE(NULLIF(EXCLUDED.state, ''), crm_prospects.state),
            custom_fields = crm_prospects.custom_fields || EXCLUDED.custom_fields,
-           assigned_to = COALESCE(crm_prospects.assigned_to, EXCLUDED.assigned_to)
+           responsible_user_id = COALESCE(crm_prospects.responsible_user_id, EXCLUDED.responsible_user_id)
          RETURNING id`,
         [form.organization_id, name, phone, email, city, state,
          `Facebook Lead Ads — ${form.form_name || ''}`.trim(),
@@ -440,70 +440,96 @@ webhookRouter.get('/', (req, res) => {
   return res.sendStatus(403);
 });
 
+/** Assinatura dos avisos da Meta (só confere se o segredo do app estiver configurado) */
+export function validMetaSignature(req) {
+  const secret = process.env.META_APP_SECRET;
+  const sig = req.headers['x-hub-signature-256'];
+  if (!secret || !sig || !req.rawBody) return true;
+  const expected = 'sha256=' + crypto.createHmac('sha256', secret).update(req.rawBody).digest('hex');
+  const a = Buffer.from(String(sig));
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+/**
+ * Avisos de Página (object = 'page'): leads dos formulários (field = 'leadgen').
+ * A mesma Página pode estar conectada em mais de uma empresa: o lead vai para cada uma que a tem ativa.
+ */
+export async function handlePageWebhook(body) {
+  if (body?.object !== 'page') return { handled: 0 };
+  let handled = 0;
+  for (const entry of body.entry || []) {
+    const pageId = entry.id;
+    for (const change of entry.changes || []) {
+      if (change.field !== 'leadgen') continue;
+      const v = change.value || {};
+      const leadgenId = v.leadgen_id;
+      const formId = v.form_id;
+      if (!leadgenId || !pageId) continue;
+
+      const pageRes = await query(
+        `SELECT id, organization_id FROM meta_pages
+          WHERE external_id = $1 AND kind = 'facebook_page' AND COALESCE(status, 'active') = 'active'`,
+        [pageId.toString()]
+      );
+      if (!pageRes.rows.length) { logInfo('meta webhook leadgen for unknown page', { pageId }); continue; }
+
+      for (const page of pageRes.rows) {
+        try {
+          const formRes = await query(
+            `SELECT id FROM meta_lead_forms WHERE meta_page_id = $1 AND form_id = $2 LIMIT 1`,
+            [page.id, formId?.toString() || '']
+          );
+          let metaFormPk = formRes.rows[0]?.id || null;
+          if (!metaFormPk) {
+            // Formulário novo: registra para a empresa configurar depois
+            const ins = await query(
+              `INSERT INTO meta_lead_forms (organization_id, meta_page_id, form_id, form_name, is_active)
+               VALUES ($1, $2, $3, $4, false)
+               ON CONFLICT (meta_page_id, form_id) DO UPDATE SET updated_at = NOW()
+               RETURNING id`,
+              [page.organization_id, page.id, String(formId || ''), null]
+            );
+            metaFormPk = ins.rows[0].id;
+          }
+          // Um lead por empresa: mesma Página em duas empresas não se sobrepõe
+          const dup = await query(
+            `SELECT id FROM meta_lead_events WHERE leadgen_id = $1 AND organization_id = $2 LIMIT 1`,
+            [leadgenId.toString(), page.organization_id]
+          );
+          let eventId = dup.rows[0]?.id;
+          if (!eventId) {
+            const evIns = await query(
+              `INSERT INTO meta_lead_events
+                 (organization_id, meta_lead_form_id, leadgen_id, ad_id, adset_id, campaign_id, raw_payload, status)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, 'received')
+               ON CONFLICT DO NOTHING
+               RETURNING id`,
+              [page.organization_id, metaFormPk, leadgenId.toString(), v.ad_id || null, v.adset_id || null, v.campaign_id || null, JSON.stringify(v)]
+            );
+            eventId = evIns.rows[0]?.id;
+          }
+          if (!eventId) continue;
+          handled++;
+          try { await processLeadEvent(eventId); } catch (err) { logError('process lead', err); }
+        } catch (err) {
+          logError('meta webhook leadgen', err);
+        }
+      }
+    }
+  }
+  return { handled };
+}
+
 webhookRouter.post('/', async (req, res) => {
   try {
-    // Signature validation (skip silently if secret not configured yet)
-    const secret = process.env.META_APP_SECRET;
-    const sig = req.headers['x-hub-signature-256'];
-    if (secret && sig && req.rawBody) {
-      const expected = 'sha256=' + crypto.createHmac('sha256', secret).update(req.rawBody).digest('hex');
-      if (sig !== expected) {
-        logError('meta webhook signature mismatch', { got: sig });
-        return res.sendStatus(401);
-      }
+    if (!validMetaSignature(req)) {
+      logError('meta webhook signature mismatch', { got: req.headers['x-hub-signature-256'] });
+      return res.sendStatus(401);
     }
-    // Always 200 fast; process async
+    // Sempre responde rápido; processa depois
     res.sendStatus(200);
-
-    const body = req.body || {};
-    if (body.object !== 'page') return;
-    for (const entry of body.entry || []) {
-      const pageId = entry.id;
-      for (const change of entry.changes || []) {
-        if (change.field !== 'leadgen') continue;
-        const v = change.value || {};
-        const leadgenId = v.leadgen_id;
-        const formId = v.form_id;
-        if (!leadgenId || !pageId) continue;
-
-        // Find page + form
-        const pageRes = await query(
-          `SELECT id, organization_id FROM meta_pages WHERE external_id = $1 AND kind = 'facebook_page' LIMIT 1`,
-          [pageId.toString()]
-        );
-        const page = pageRes.rows[0];
-        if (!page) { logInfo('meta webhook leadgen for unknown page', { pageId }); continue; }
-
-        const formRes = await query(
-          `SELECT id FROM meta_lead_forms WHERE meta_page_id = $1 AND form_id = $2 LIMIT 1`,
-          [page.id, formId?.toString() || '']
-        );
-        let metaFormPk = formRes.rows[0]?.id || null;
-        if (!metaFormPk) {
-          // Auto-register unknown form so user can configure it later
-          const ins = await query(
-            `INSERT INTO meta_lead_forms (organization_id, meta_page_id, form_id, form_name, is_active)
-             VALUES ($1, $2, $3, $4, false)
-             ON CONFLICT (meta_page_id, form_id) DO UPDATE SET updated_at = NOW()
-             RETURNING id`,
-            [page.organization_id, page.id, formId.toString(), null]
-          );
-          metaFormPk = ins.rows[0].id;
-        }
-
-        const evIns = await query(
-          `INSERT INTO meta_lead_events
-             (organization_id, meta_lead_form_id, leadgen_id, ad_id, adset_id, campaign_id, raw_payload, status)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, 'received')
-           ON CONFLICT (leadgen_id) DO UPDATE SET raw_payload = EXCLUDED.raw_payload
-           RETURNING id`,
-          [page.organization_id, metaFormPk, leadgenId.toString(),
-           v.ad_id || null, v.adset_id || null, v.campaign_id || null,
-           JSON.stringify(v)]
-        );
-        try { await processLeadEvent(evIns.rows[0].id); } catch (e) { logError('process lead', e); }
-      }
-    }
+    await handlePageWebhook(req.body || {});
   } catch (e) {
     logError('meta webhook handler', e);
   }

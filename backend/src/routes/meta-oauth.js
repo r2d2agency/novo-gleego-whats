@@ -2,6 +2,7 @@ import { Router } from 'express';
 import crypto from 'crypto';
 import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
+import { exchangeLongLived, syncConnectionAssets } from '../lib/meta-connect.js';
 
 const router = Router();
 const GRAPH_VERSION = process.env.META_GRAPH_VERSION || 'v21.0';
@@ -113,7 +114,11 @@ router.get('/callback', async (req, res) => {
     const tokenBody = await tokenResponse.json().catch(() => ({}));
     if (!tokenResponse.ok || !tokenBody.access_token) throw new Error(tokenBody?.error?.message || 'Falha ao trocar código OAuth');
 
-    const accessToken = tokenBody.access_token;
+    // O login devolve um acesso curto (1 a 2 horas): troca pelo de cerca de 60 dias
+    const long = await exchangeLongLived(tokenBody.access_token);
+    const accessToken = long?.access_token || tokenBody.access_token;
+    const expiresAt = long?.expires_at || (tokenBody.expires_in ? new Date(Date.now() + Number(tokenBody.expires_in) * 1000) : null);
+    const connMeta = (name) => JSON.stringify({ fb_user_name: name || null, long_lived: !!long, expired: false });
     const meResponse = await fetch(`${GRAPH_BASE}/me?fields=id,name&access_token=${encodeURIComponent(accessToken)}`);
     const meBody = await meResponse.json().catch(() => ({}));
     if (!meResponse.ok || !meBody.id) throw new Error(meBody?.error?.message || 'Não foi possível validar usuário Meta');
@@ -124,8 +129,7 @@ router.get('/callback', async (req, res) => {
               scopes = $7, metadata = $8::jsonb, updated_at = NOW()
         WHERE organization_id = $1 AND provider = $3 AND fb_user_id = $4`,
       [oauthState.organization_id, oauthState.user_id, oauthState.provider, meBody.id, accessToken,
-        tokenBody.expires_in ? new Date(Date.now() + Number(tokenBody.expires_in) * 1000) : null,
-        scopesFor(oauthState.provider), JSON.stringify({ fb_user_name: meBody.name || null })]
+        expiresAt, scopesFor(oauthState.provider), connMeta(meBody.name)]
     );
     await query(
       `INSERT INTO meta_oauth_connections (organization_id, user_id, provider, fb_user_id, access_token, token_expires_at, scopes, metadata)
@@ -135,10 +139,22 @@ router.get('/callback', async (req, res) => {
            WHERE organization_id = $1 AND provider = $3 AND fb_user_id = $4
         )`,
       [oauthState.organization_id, oauthState.user_id, oauthState.provider, meBody.id, accessToken,
-        tokenBody.expires_in ? new Date(Date.now() + Number(tokenBody.expires_in) * 1000) : null,
-        scopesFor(oauthState.provider), JSON.stringify({ fb_user_name: meBody.name || null })]
+        expiresAt, scopesFor(oauthState.provider), connMeta(meBody.name)]
     );
-    res.redirect(`${frontend}?meta=ok&provider=${encodeURIComponent(oauthState.provider)}`);
+    // Já traz as Páginas e o Instagram e liga os avisos da Meta (se falhar, dá para sincronizar depois)
+    let synced = 0;
+    if (oauthState.provider !== 'whatsapp') {
+      try {
+        const conn = await query(
+          `SELECT id, provider, access_token, metadata FROM meta_oauth_connections WHERE organization_id = $1 AND provider = $2 AND fb_user_id = $3`,
+          [oauthState.organization_id, oauthState.provider, meBody.id]
+        );
+        if (conn.rows[0]) synced = (await syncConnectionAssets(oauthState.organization_id, conn.rows[0])).body?.synced || 0;
+      } catch (e) {
+        console.error('[Meta OAuth] sync after callback failed:', e.message);
+      }
+    }
+    res.redirect(`${frontend}?meta=ok&provider=${encodeURIComponent(oauthState.provider)}&synced=${synced}`);
   } catch (error) {
     console.error('[Meta OAuth] callback failed:', error.message);
     res.redirect(`${frontend}?meta=error&message=${encodeURIComponent(error.message || 'falha_oauth')}`);
@@ -170,92 +186,13 @@ router.post('/assets/sync', authenticate, async (req, res) => {
     const membership = await getMembership(req.userId, organizationId);
     if (!membership || (!membership.is_superadmin && !CONNECT_ROLES.has(membership.role))) return res.status(403).json({ error: 'Sem permissão para sincronizar ativos' });
     const connectionResult = await query(
-      `SELECT id, provider, access_token FROM meta_oauth_connections WHERE id = $1 AND organization_id = $2`,
+      `SELECT id, provider, access_token, metadata FROM meta_oauth_connections WHERE id = $1 AND organization_id = $2`,
       [connectionId, organizationId]
     );
     const connection = connectionResult.rows[0];
     if (!connection) return res.status(404).json({ error: 'Conexão Meta não encontrada' });
-    const graphUrl = new URL(`${GRAPH_BASE}/me/accounts`);
-    graphUrl.search = new URLSearchParams({
-      fields: 'id,name,access_token,instagram_business_account{id,username,name}',
-      limit: '100',
-      access_token: connection.access_token,
-    });
-    const graphResponse = await fetch(graphUrl);
-    const graphBody = await graphResponse.json().catch(() => ({}));
-    const graphError = graphBody?.error || {};
-    const pages = Array.isArray(graphBody?.data) ? graphBody.data : [];
-    const diagnostic = {
-      provider: connection.provider,
-      graph_status: graphResponse.status,
-      returned_pages: pages.length,
-      has_paging: Boolean(graphBody?.paging),
-      graph_code: graphError.code || null,
-      graph_subcode: graphError.error_subcode || null,
-      fbtrace_id: graphError.fbtrace_id || null,
-      message: pages.length === 0 && graphResponse.ok
-        ? 'A Meta não retornou nenhuma Página para esta autorização. Verifique o acesso à Página, o acesso selecionado na tela da Meta, as permissões pages_show_list/leads_retrieval e o modo do aplicativo.'
-        : null,
-    };
-    if (!graphResponse.ok) {
-      console.error('[Meta OAuth] assets Graph failure', { organization_id: organizationId, connection_id: connection.id, ...diagnostic });
-      return res.status(502).json({ error: graphError.message || 'Falha ao consultar ativos Meta', diagnostic });
-    }
-    console.info('[Meta OAuth] assets Graph result', { organization_id: organizationId, connection_id: connection.id, ...diagnostic });
-    let synced = 0;
-    const seenByKind = {
-      facebook_page: [],
-      instagram_account: [],
-    };
-    for (const page of pages) {
-      seenByKind.facebook_page.push(String(page.id));
-      const pageResult = await query(
-        `INSERT INTO meta_pages (organization_id, oauth_connection_id, kind, external_id, external_name, page_access_token, metadata, status)
-         VALUES ($1, $2, 'facebook_page', $3, $4, $5, $6::jsonb, 'active')
-         ON CONFLICT (organization_id, kind, external_id) DO UPDATE SET
-           oauth_connection_id = EXCLUDED.oauth_connection_id, external_name = EXCLUDED.external_name,
-           page_access_token = EXCLUDED.page_access_token, metadata = EXCLUDED.metadata, updated_at = NOW()
-         RETURNING id`,
-        [organizationId, connection.id, String(page.id), page.name || null, page.access_token || null, JSON.stringify({ source: 'oauth', provider: connection.provider })]
-      );
-      synced += 1;
-      const instagram = page.instagram_business_account;
-      if (instagram?.id) {
-        seenByKind.instagram_account.push(String(instagram.id));
-        await query(
-          `INSERT INTO meta_pages (organization_id, oauth_connection_id, kind, external_id, external_name, page_access_token, metadata, status)
-           VALUES ($1, $2, 'instagram_account', $3, $4, $5, $6::jsonb, 'active')
-           ON CONFLICT (organization_id, kind, external_id) DO UPDATE SET
-             oauth_connection_id = EXCLUDED.oauth_connection_id, external_name = EXCLUDED.external_name,
-             page_access_token = EXCLUDED.page_access_token, metadata = EXCLUDED.metadata, updated_at = NOW()`,
-          [organizationId, connection.id, String(instagram.id), instagram.username ? `@${instagram.username}` : (instagram.name || null), page.access_token || null, JSON.stringify({ source: 'oauth', page_id: String(page.id), provider: connection.provider })]
-        );
-        synced += 1;
-      }
-    }
-    // Do not pause existing assets on an empty response: an empty result is
-    // usually an authorization/access issue and should not erase a good state.
-    if (pages.length === 0) {
-      return res.json({ success: true, synced: 0, diagnostic });
-    }
-    // Reconcile with Meta: assets no longer granted remain in history but cannot be used.
-    for (const [kind, ids] of Object.entries(seenByKind)) {
-      if (ids.length > 0) {
-        await query(
-          `UPDATE meta_pages SET status = 'paused', updated_at = NOW()
-             WHERE organization_id = $1 AND oauth_connection_id = $2 AND kind = $3
-               AND NOT (external_id = ANY($4::text[]))`,
-          [organizationId, connection.id, kind, ids]
-        );
-      } else {
-        await query(
-          `UPDATE meta_pages SET status = 'paused', updated_at = NOW()
-             WHERE organization_id = $1 AND oauth_connection_id = $2 AND kind = $3`,
-          [organizationId, connection.id, kind]
-        );
-      }
-    }
-    res.json({ success: true, synced });
+    const result = await syncConnectionAssets(organizationId, connection);
+    return res.status(result.status).json(result.body);
   } catch (error) {
     console.error('[Meta OAuth] assets sync failed:', error.message);
     res.status(500).json({ error: 'Não foi possível sincronizar ativos Meta' });

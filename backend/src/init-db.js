@@ -4297,6 +4297,9 @@ const migrationSteps = [
     );
     CREATE INDEX IF NOT EXISTS idx_meta_lead_events_org_received ON meta_lead_events (organization_id, received_at DESC);
     CREATE INDEX IF NOT EXISTS idx_meta_lead_events_status ON meta_lead_events (status);
+    -- A mesma Página pode estar em mais de uma empresa: o lead é único por empresa
+    ALTER TABLE meta_lead_events DROP CONSTRAINT IF EXISTS meta_lead_events_leadgen_id_key;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_meta_lead_events_org_leadgen ON meta_lead_events (organization_id, leadgen_id);
   `, critical: false },
   { name: 'Wait Reply Flow Sessions', sql: `
     ALTER TABLE flow_sessions ADD COLUMN IF NOT EXISTS wait_reply_expires_at TIMESTAMPTZ DEFAULT NULL;
