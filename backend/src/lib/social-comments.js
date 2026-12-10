@@ -2,7 +2,7 @@
 // responde, esconde ou resolve pelo sistema, e regras respondem sozinhas.
 import { query } from '../db.js';
 
-const GRAPH = 'https://graph.facebook.com/v21.0';
+const GRAPH = `https://graph.facebook.com/${process.env.META_GRAPH_VERSION || 'v21.0'}`;
 let graphFetch = (...a) => fetch(...a);
 export function setCommentsFetch(fn) { graphFetch = fn; }
 

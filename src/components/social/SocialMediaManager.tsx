@@ -36,6 +36,7 @@ const FORMATS: { value: SocialFormat; label: string; icon: typeof ImageIcon; hin
   { value: "image", label: "Foto", icon: ImageIcon, hint: "1 imagem" },
   { value: "carousel", label: "Carrossel", icon: Copy, hint: "2 a 20 itens" },
   { value: "reels", label: "Reels", icon: Clapperboard, hint: "1 vídeo vertical" },
+  { value: "story", label: "Story", icon: Smartphone, hint: "1 imagem ou vídeo vertical, sem legenda" },
 ];
 /** Para onde cada etapa pode ir (igual ao servidor) */
 const MOVES: Record<SocialStage, SocialStage[]> = {
@@ -495,6 +496,7 @@ function Editor({ board, post, members, onClose }: { board: Board; post: SocialP
 
   const profile = profileFromBoard(board);
   const accept = format === "reels" ? "video/*" : format === "image" ? "image/*" : "image/*,video/*";
+  const single = format !== "carousel" && format !== "image";
   const clientFeedback = post && (post.status === "changes_requested" || post.status === "rejected");
 
   return (
@@ -575,8 +577,8 @@ function Editor({ board, post, members, onClose }: { board: Board; post: SocialP
           </div>
 
           <div className="space-y-2">
-            <Label>{format === "reels" ? "Vídeo" : format === "carousel" ? "Imagens e vídeos (na ordem)" : "Imagem"}</Label>
-            <input ref={fileRef} type="file" multiple={format !== "reels"} accept={accept} className="hidden" onChange={(e) => { upload(e.target.files); e.target.value = ""; }} />
+            <Label>{format === "reels" ? "Vídeo" : format === "carousel" ? "Imagens e vídeos (na ordem)" : format === "story" ? "Imagem ou vídeo vertical (9:16)" : "Imagem"}</Label>
+            <input ref={fileRef} type="file" multiple={!single} accept={accept} className="hidden" onChange={(e) => { upload(e.target.files); e.target.value = ""; }} />
             {post?.media_purged_at && media.length === 0 && <p className="text-xs text-muted-foreground">Arquivos apagados para liberar espaço.</p>}
             <div className="flex flex-wrap gap-2">
               {media.map((m, i) => (
@@ -681,6 +683,7 @@ function KanbanCard({ post, client, onOpen, onDragStart }: { post: SocialPost; c
           <span className="absolute right-1 top-1 text-white drop-shadow">
             {post.format === "carousel" && <Copy className="h-3.5 w-3.5" />}
             {post.format === "reels" && <Clapperboard className="h-3.5 w-3.5" />}
+            {post.format === "story" && <Smartphone className="h-3.5 w-3.5" />}
           </span>
         </div>
       )}

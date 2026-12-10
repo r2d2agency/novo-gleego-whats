@@ -330,13 +330,21 @@ router.get('/:token/social', async (req, res) => {
     const board = await loadBoard(req.params.token);
     if (!board || !board.social_enabled) return res.status(404).json({ error: 'Social Mídia não está ligado neste link' });
     const status = ['pending', 'approved', 'changes_requested', 'rejected'].includes(req.query.status) ? req.query.status : 'all';
-    const [posts, counts] = await Promise.all([
+    const [posts, counts, requests] = await Promise.all([
       loadPosts(board.id, { status, clientOnly: true }),
       socialCounts(board.id, { clientOnly: true }),
+      // Pedidos feitos pelo link: o cliente acompanha desde "Recebido" (sem textos internos da equipe)
+      query(
+        `SELECT id, title, format, scheduled_for, created_at, stage, status, requested_by_client,
+                COALESCE(brief, '') LIKE '📅%' AS is_calendar
+           FROM social_posts WHERE board_id = $1 AND archived_at IS NULL AND requested_by_client IS NOT NULL
+          ORDER BY created_at DESC LIMIT 100`,
+        [board.id]
+      ),
     ]);
     // O cliente não vê anotações internas nem quem é o responsável
     const safe = posts.map(({ internal_note, assigned_to, assigned_name, brief, marks, category, category_id, ...p }) => ({ ...p, marks: clientMarks(marks) }));
-    res.json({ profile: socialProfile(board), posts: safe, counts });
+    res.json({ profile: socialProfile(board), posts: safe, counts, requests: requests.rows });
   } catch (error) {
     logError('[task-portal] social list', error);
     res.status(500).json({ error: 'Erro ao carregar os posts' });
@@ -429,7 +437,7 @@ router.post('/:token/social/requests', async (req, res) => {
     const ins = await query(
       `INSERT INTO social_posts (organization_id, board_id, created_by, format, stage, title, brief, scheduled_for, requested_by_client)
        VALUES ($1, $2, $3, $4, 'requested', $5, $6, $7, $8) RETURNING id`,
-      [board.organization_id, board.id, board.created_by, ['image', 'carousel', 'reels'].includes(b.format) ? b.format : 'image',
+      [board.organization_id, board.id, board.created_by, ['image', 'carousel', 'reels', 'story'].includes(b.format) ? b.format : 'image',
        title, brief, desired, name]
     );
     await saveAttachmentsToPost(ins.rows[0].id, b.attachments);

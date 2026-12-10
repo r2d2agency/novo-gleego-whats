@@ -4,7 +4,7 @@
 import { query } from '../db.js';
 import { logEvent, ensureSocialSchema } from './social-posts.js';
 
-const GRAPH = 'https://graph.facebook.com/v21.0';
+const GRAPH = `https://graph.facebook.com/${process.env.META_GRAPH_VERSION || 'v21.0'}`;
 export const PUBLISH_TARGETS = ['instagram', 'facebook'];
 const KIND = { instagram: 'instagram_account', facebook: 'facebook_page' };
 
@@ -56,10 +56,12 @@ export function checkPublishable(post, media, targets) {
   if (targets.includes('instagram')) {
     if (media.some((m) => !isVideo(m) && !isJpeg(m))) return 'O Instagram só aceita imagens em JPG. Exporte a arte em JPG e troque no post.';
     if (post.format === 'reels' && !isVideo(media[0])) return 'Reels precisa de um vídeo.';
+    if (post.format === 'story' && media.length !== 1) return 'Story tem uma imagem ou um vídeo só.';
     if (post.format === 'carousel' && (media.length < 2 || media.length > 10)) return 'No Instagram o carrossel tem de 2 a 10 itens.';
     if (String(post.caption || '').length > 2200) return 'A legenda passa de 2.200 caracteres, o limite do Instagram.';
   }
   if (targets.includes('facebook') && post.format === 'carousel' && media.some(isVideo)) return 'Carrossel com vídeo não vai para a Página do Facebook. Publique só no Instagram.';
+  if (targets.includes('facebook') && post.format === 'story') return 'Story é publicado só no Instagram. Desmarque o Facebook.';
   return null;
 }
 
@@ -82,6 +84,11 @@ async function publishInstagram(post, media, asset) {
   if (post.format === 'reels') {
     creation = (await graph(`/${ig}/media`, token, { media_type: 'REELS', video_url: publicUrl(media[0].url), caption, share_to_feed: 'true' })).id;
     await waitContainer(creation, token);
+  } else if (post.format === 'story') {
+    // Story não tem legenda
+    const m = media[0];
+    creation = (await graph(`/${ig}/media`, token, isVideo(m) ? { media_type: 'STORIES', video_url: publicUrl(m.url) } : { media_type: 'STORIES', image_url: publicUrl(m.url) })).id;
+    if (isVideo(m)) await waitContainer(creation, token);
   } else if (post.format === 'carousel') {
     const children = [];
     for (const m of media) {

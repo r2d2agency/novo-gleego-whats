@@ -4,7 +4,7 @@
 // 'connected', então nada que procura um WhatsApp ativo usa essas conexões.
 import { query } from '../db.js';
 
-const GRAPH = 'https://graph.facebook.com/v21.0';
+const GRAPH = `https://graph.facebook.com/${process.env.META_GRAPH_VERSION || 'v21.0'}`;
 export const INBOX_PROVIDERS = ['messenger', 'instagram'];
 const PREFIX = { messenger: 'fb', instagram: 'ig' };
 const HOUR = 3600 * 1000;

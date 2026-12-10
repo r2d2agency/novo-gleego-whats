@@ -2,11 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
 import { API_URL } from "@/lib/api";
 import {
-  Bookmark, ChevronLeft, ChevronRight, Clapperboard, Copy, Heart, MessageCircle, MoreHorizontal, Music2,
-  Send, Volume2, VolumeX,
+  Bookmark, ChevronLeft, ChevronRight, CircleDashed, Clapperboard, Copy, Heart, MessageCircle, MoreHorizontal, Music2,
+  Send, Volume2, VolumeX, X,
 } from "lucide-react";
 
-export type SocialFormat = "image" | "carousel" | "reels";
+export type SocialFormat = "image" | "carousel" | "reels" | "story";
+export const FORMAT_LABEL: Record<SocialFormat, string> = { image: "Foto", carousel: "Carrossel", reels: "Reels", story: "Story" };
 export type SocialStatus = "pending" | "approved" | "changes_requested" | "rejected";
 export type SocialMedia = { id?: string; url: string; mimetype?: string | null };
 export type SocialMark = { id: string; media: number; x: number; y: number; text: string; by: "client" | "team"; author?: string | null; at?: string; done?: boolean };
@@ -104,6 +105,7 @@ export function PostThumb({ post, className, showStatus = true }: { post: Social
       <span className="absolute right-1.5 top-1.5 text-white drop-shadow">
         {post.format === "carousel" && <Copy className="h-4 w-4" />}
         {post.format === "reels" && <Clapperboard className="h-4 w-4" />}
+        {post.format === "story" && <CircleDashed className="h-4 w-4" />}
       </span>
       {showStatus && <StatusPill status={post.status} className="absolute bottom-1.5 left-1.5 shadow" />}
     </div>
@@ -221,9 +223,34 @@ function Reels({ post, profile }: { post: Pick<SocialPost, "media" | "caption">;
   );
 }
 
+/** Story: tela vertical cheia, sem legenda */
+function Story({ post, profile }: { post: Pick<SocialPost, "media">; profile: SocialProfile }) {
+  const m = post.media[0];
+  return (
+    <div className="relative mx-auto aspect-[9/16] w-full max-w-[340px] overflow-hidden rounded-xl bg-black">
+      {m && (isVideo(m)
+        ? <video src={mediaUrl(m.url)} autoPlay loop muted playsInline className="h-full w-full object-cover" />
+        : <img src={mediaUrl(m.url)} alt="" className="h-full w-full object-cover" />)}
+      <div className="absolute inset-x-0 top-0 space-y-2 bg-gradient-to-b from-black/60 to-transparent p-3 pb-8">
+        <div className="h-0.5 w-full rounded bg-white/40"><div className="h-full w-1/3 rounded bg-white" /></div>
+        <div className="flex items-center gap-2 text-sm font-semibold text-white">
+          <Avatar profile={profile} size={28} ring={false} />{profile.handle}
+          <span className="text-xs font-normal text-white/80">agora</span>
+          <X className="ml-auto h-5 w-5" />
+        </div>
+      </div>
+      <div className="absolute inset-x-3 bottom-3 flex items-center gap-2 text-white">
+        <span className="flex-1 rounded-full border border-white/70 px-3 py-2 text-xs text-white/80">Enviar mensagem</span>
+        <Heart className="h-6 w-6" /><Send className="h-6 w-6" />
+      </div>
+    </div>
+  );
+}
+
 /** Como o post fica no Instagram */
 export function InstagramPreview({ post, profile }: { post: Pick<SocialPost, "format" | "media" | "caption" | "scheduled_for">; profile: SocialProfile }) {
   if (post.format === "reels") return <Reels post={post} profile={profile} />;
+  if (post.format === "story") return <Story post={post} profile={profile} />;
   const when = post.scheduled_for
     ? new Date(post.scheduled_for).toLocaleDateString("pt-BR", { day: "numeric", month: "long" })
     : "Agora";

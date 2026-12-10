@@ -7,12 +7,27 @@ import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 import { api } from "@/lib/api";
 import { toast } from "sonner";
-import { Check, ChevronLeft, ChevronRight, Loader2, Pencil, Plus, ThumbsDown } from "lucide-react";
-import { InstagramPreview, PostThumb, SocialPost, SocialProfile, SocialStatus, StatusPill, isVideo, mediaUrl } from "./InstagramPreview";
+import { CalendarDays, Check, ChevronLeft, ChevronRight, CircleDashed, Clapperboard, Copy, ImageIcon, Loader2, Pencil, Plus, ThumbsDown } from "lucide-react";
+import { FORMAT_LABEL, InstagramPreview, PostThumb, SocialFormat, SocialPost, SocialProfile, SocialStage, SocialStatus, StatusPill, isVideo, mediaUrl } from "./InstagramPreview";
 import { ImageMark, ImageMarks, filledMarks } from "./ImageMarks";
 
-type SocialData = { profile: SocialProfile; posts: SocialPost[]; counts: Record<SocialStatus, number> & { total: number } };
-type Tab = "pending" | "all";
+type ClientRequest = { id: string; title: string | null; format: SocialFormat; scheduled_for: string | null; created_at: string; stage: SocialStage; status: SocialStatus | null; requested_by_client: string; is_calendar: boolean };
+type SocialData = { profile: SocialProfile; posts: SocialPost[]; counts: Record<SocialStatus, number> & { total: number }; requests?: ClientRequest[] };
+type Tab = "pending" | "all" | "requests";
+
+/** Situação do pedido como o cliente entende */
+const REQUEST_STATE: Record<SocialStage, { label: string; color: string }> = {
+  requested: { label: "Recebido", color: "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200" },
+  creating: { label: "Em produção", color: "bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300" },
+  internal_review: { label: "Em produção", color: "bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300" },
+  ready_for_client: { label: "Em produção", color: "bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300" },
+  client_review: { label: "Para você aprovar", color: "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300" },
+  adjust: { label: "Em ajuste", color: "bg-orange-100 text-orange-800 dark:bg-orange-950 dark:text-orange-300" },
+  to_schedule: { label: "Aprovado", color: "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300" },
+  scheduled: { label: "Agendado", color: "bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-300" },
+  published: { label: "Publicado", color: "bg-green-100 text-green-800 dark:bg-green-950 dark:text-green-300" },
+};
+const FORMAT_ICON: Record<SocialFormat, typeof ImageIcon> = { image: ImageIcon, carousel: Copy, reels: Clapperboard, story: CircleDashed };
 const NAME_KEY = "portal-tarefas:nome";
 const PAGE = 9;
 
@@ -40,10 +55,12 @@ export function SocialPortal({ token, onChanged }: { token: string; onChanged?: 
 
   // Começa em "Todos" quando não há nada para aprovar
   const pendingCount = data?.counts.pending ?? 0;
-  useEffect(() => { if (data && pendingCount === 0) setTab("all"); }, [data, pendingCount]);
+  useEffect(() => { if (data && pendingCount === 0) setTab((t) => (t === "pending" ? "all" : t)); }, [data, pendingCount]);
   useEffect(() => setShown(PAGE), [tab]);
 
   const list = useMemo(() => (data?.posts || []).filter((p) => tab === "all" || p.status === "pending"), [data, tab]);
+  const requests = data?.requests || [];
+  const openRequests = requests.filter((r) => !["published", "to_schedule", "scheduled"].includes(r.stage)).length;
   const current = list.find((p) => p.id === openId) || data?.posts.find((p) => p.id === openId) || null;
   const idx = current ? list.findIndex((p) => p.id === current.id) : -1;
 
@@ -78,11 +95,11 @@ export function SocialPortal({ token, onChanged }: { token: string; onChanged?: 
       </div>
 
       <div className="flex justify-center px-2">
-        <Button variant="outline" size="sm" onClick={() => setAsking(true)}><Plus className="mr-1.5 h-4 w-4" />Pedir post ou calendário</Button>
+        <Button variant="outline" size="sm" onClick={() => setAsking(true)}><Plus className="mr-1.5 h-4 w-4" />Fazer um pedido</Button>
       </div>
 
       <div className="flex justify-center gap-10 border-t text-xs font-semibold uppercase tracking-wider">
-        {([["pending", `Para aprovar${counts.pending ? ` (${counts.pending})` : ""}`], ["all", "Todos"]] as const).map(([v, label]) => (
+        {([["pending", `Para aprovar${counts.pending ? ` (${counts.pending})` : ""}`], ["all", "Todos"], ["requests", `Meus pedidos${openRequests ? ` (${openRequests})` : ""}`]] as const).map(([v, label]) => (
           <button key={v} type="button" onClick={() => setTab(v)}
             className={cn("-mt-px border-t py-3", tab === v ? "border-foreground text-foreground" : "border-transparent text-muted-foreground")}>
             {label}
@@ -90,7 +107,38 @@ export function SocialPortal({ token, onChanged }: { token: string; onChanged?: 
         ))}
       </div>
 
-      {list.length === 0 ? (
+      {tab === "requests" ? (
+        requests.length === 0 ? (
+          <div className="space-y-3 py-16 text-center text-sm text-muted-foreground">
+            <p>Você ainda não fez nenhum pedido.</p>
+            <Button variant="outline" size="sm" onClick={() => setAsking(true)}><Plus className="mr-1.5 h-4 w-4" />Fazer um pedido</Button>
+          </div>
+        ) : (
+          <ul className="space-y-2 px-2">
+            {requests.map((r) => {
+              const st = REQUEST_STATE[r.stage] || REQUEST_STATE.requested;
+              const Icon = r.is_calendar ? CalendarDays : FORMAT_ICON[r.format] || ImageIcon;
+              const canOpen = data.posts.some((p) => p.id === r.id);
+              return (
+                <li key={r.id}>
+                  <button type="button" disabled={!canOpen} onClick={() => canOpen && setOpenId(r.id)}
+                    className={cn("flex w-full items-center gap-3 rounded-lg border p-3 text-left", canOpen && "hover:bg-muted/50")}>
+                    <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md bg-muted"><Icon className="h-5 w-5" /></span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-sm font-medium">{r.title || "Pedido"}</span>
+                      <span className="block text-xs text-muted-foreground">
+                        {r.is_calendar ? "Calendário editorial" : FORMAT_LABEL[r.format]} · pedido por {r.requested_by_client} em {new Date(r.created_at).toLocaleDateString("pt-BR")}
+                        {r.scheduled_for ? ` · para ${new Date(r.scheduled_for).toLocaleDateString("pt-BR")}` : ""}
+                      </span>
+                    </span>
+                    <span className={cn("shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium", st.color)}>{st.label}</span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )
+      ) : list.length === 0 ? (
         <p className="py-16 text-center text-sm text-muted-foreground">{tab === "pending" ? "Tudo em dia! Nenhum post esperando você." : "Nenhum post ainda."}</p>
       ) : (
         <>
@@ -110,7 +158,7 @@ export function SocialPortal({ token, onChanged }: { token: string; onChanged?: 
         </>
       )}
 
-      <RequestDialog token={token} open={asking} onOpenChange={setAsking} />
+      <RequestDialog token={token} open={asking} onOpenChange={setAsking} onSent={() => { refresh(); setTab("requests"); }} />
       <PostDialog
         token={token} post={current} profile={profile}
         onClose={() => setOpenId(null)}
@@ -173,7 +221,7 @@ function PostDialog({ token, post, profile, onClose, onPrev, onNext, onAnswered 
             <div className="flex items-center justify-between gap-2 pr-6">
               <StatusPill status={post.status} />
               <span className="text-xs text-muted-foreground">
-                {post.format === "reels" ? "Reels" : post.format === "carousel" ? `Carrossel · ${post.media.length} itens` : "Foto"}
+                {post.format === "carousel" ? `Carrossel · ${post.media.length} itens` : FORMAT_LABEL[post.format]}
                 {post.version > 1 ? ` · versão ${post.version}` : ""}
               </span>
             </div>
@@ -253,24 +301,26 @@ function PostDialog({ token, post, profile, onClose, onPrev, onNext, onAnswered 
   );
 }
 
-function RequestDialog({ token, open, onOpenChange }: { token: string; open: boolean; onOpenChange: (v: boolean) => void }) {
+function RequestDialog({ token, open, onOpenChange, onSent }: { token: string; open: boolean; onOpenChange: (v: boolean) => void; onSent?: () => void }) {
   const [kind, setKind] = useState<"post" | "calendar">("post");
+  const [format, setFormat] = useState<SocialFormat>("image");
   const [title, setTitle] = useState("");
   const [brief, setBrief] = useState("");
   const [date, setDate] = useState("");
   const [name, setName] = useState(() => localStorage.getItem(NAME_KEY) || "");
   const [sending, setSending] = useState(false);
-  useEffect(() => { if (open) { setTitle(""); setBrief(""); setDate(""); setKind("post"); } }, [open]);
+  useEffect(() => { if (open) { setTitle(""); setBrief(""); setDate(""); setKind("post"); setFormat("image"); } }, [open]);
   const send = async () => {
     setSending(true);
     try {
       await api(`/api/task-portal/${token}/social/requests`, {
         method: "POST", auth: false,
-        body: { kind, title, brief, desired_date: date || null, author_name: name, device: deviceInfo() },
+        body: { kind, format: kind === "post" ? format : undefined, title, brief, desired_date: date || null, author_name: name, device: deviceInfo() },
       });
       localStorage.setItem(NAME_KEY, name.trim());
-      toast.success("Pedido enviado para a equipe");
+      toast.success("Pedido enviado! Acompanhe em Meus pedidos");
       onOpenChange(false);
+      onSent?.();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Erro ao enviar");
     } finally {
@@ -284,10 +334,23 @@ function RequestDialog({ token, open, onOpenChange }: { token: string; open: boo
         <DialogDescription>A equipe recebe o pedido e você acompanha por aqui quando as artes chegarem para aprovar.</DialogDescription>
         <div className="min-w-0 space-y-3">
           <div className="grid grid-cols-2 gap-2">
-            {([["post", "Um post"], ["calendar", "Calendário editorial"]] as const).map(([v, l]) => (
+            {([["post", "Um conteúdo"], ["calendar", "Calendário editorial"]] as const).map(([v, l]) => (
               <Button key={v} type="button" variant={kind === v ? "default" : "outline"} onClick={() => setKind(v)}>{l}</Button>
             ))}
           </div>
+          {kind === "post" && (
+            <div className="grid grid-cols-4 gap-1.5" role="radiogroup" aria-label="Tipo de conteúdo">
+              {(["image", "carousel", "reels", "story"] as SocialFormat[]).map((f) => {
+                const Icon = FORMAT_ICON[f];
+                return (
+                  <button key={f} type="button" role="radio" aria-checked={format === f} onClick={() => setFormat(f)}
+                    className={cn("flex flex-col items-center gap-1 rounded-md border p-2 text-xs", format === f ? "border-primary bg-primary/10 font-medium text-primary" : "text-muted-foreground hover:bg-muted")}>
+                    <Icon className="h-5 w-5" />{f === "image" ? "Post" : FORMAT_LABEL[f]}
+                  </button>
+                );
+              })}
+            </div>
+          )}
           <Input value={title} onChange={(e) => setTitle(e.target.value)} maxLength={200}
             placeholder={kind === "calendar" ? "Ex: Calendário de janeiro" : "Ex: Post da promoção de sábado"} />
           <Textarea rows={4} value={brief} onChange={(e) => setBrief(e.target.value)} maxLength={5000}

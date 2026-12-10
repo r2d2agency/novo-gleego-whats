@@ -20,7 +20,7 @@ import { logError } from '../logger.js';
  * Cada passo vira um evento (quem, quando, de onde). A resposta do cliente guarda IP,
  * aparelho, navegador e uma impressão digital (hash) do que foi aprovado.
  */
-export const SOCIAL_FORMATS = ['image', 'carousel', 'reels'];
+export const SOCIAL_FORMATS = ['image', 'carousel', 'reels', 'story'];
 export const SOCIAL_STATUSES = ['pending', 'approved', 'changes_requested', 'rejected'];
 export const STAGES = ['requested', 'creating', 'internal_review', 'ready_for_client', 'client_review', 'adjust', 'to_schedule', 'scheduled', 'published'];
 export const CLIENT_STAGES = ['client_review', 'adjust', 'to_schedule', 'scheduled', 'published'];
@@ -430,6 +430,7 @@ export function validateMedia(format, list, { allowEmpty = false } = {}) {
   if (format === 'image' && media.length !== 1) return { error: 'Post de foto tem uma imagem só. Para várias, use carrossel.' };
   if (format === 'carousel' && media.length < 2) return { error: 'Carrossel precisa de pelo menos 2 itens' };
   if (format === 'reels' && (media.length !== 1 || !isVideo(media[0]))) return { error: 'Reels precisa de um vídeo' };
+  if (format === 'story' && media.length !== 1) return { error: 'Story tem uma imagem ou um vídeo só' };
   return { media };
 }
 

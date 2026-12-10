@@ -509,18 +509,22 @@ router.post('/boards/:boardId/plan', async (req, res) => {
     const who = await actorName(req.userId);
     const created = [];
     const notify = new Set();
+    // Posts do calendário pedido pelo cliente continuam aparecendo em "Meus pedidos" no link
+    const reqRow = UUID.test(String(req.body?.request_post_id || ''))
+      ? (await query(`SELECT requested_by_client FROM social_posts WHERE id = $1 AND board_id = $2 AND stage = 'requested'`, [req.body.request_post_id, ctx.board.id])).rows[0]
+      : null;
     for (const it of items) {
       const title = text(it.title, 200);
       if (!title) return res.status(400).json({ error: 'Cada post do calendário precisa de um tema' });
       const assignee = await validAssignee(ctx.board.organization_id, it.assigned_to);
       if (assignee === undefined) return res.status(400).json({ error: 'Responsável inválido' });
-      const format = ['image', 'carousel', 'reels'].includes(it.format) ? it.format : 'image';
+      const format = ['image', 'carousel', 'reels', 'story'].includes(it.format) ? it.format : 'image';
       const category = await validCategory(ctx.board.organization_id, it.category_id);
       if (category === undefined) return res.status(400).json({ error: 'Categoria inválida' });
       const r = await query(
-        `INSERT INTO social_posts (organization_id, board_id, created_by, format, scheduled_for, stage, title, brief, assigned_to, category_id)
-         VALUES ($1, $2, $3, $4, $5, 'creating', $6, $7, $8, $9) RETURNING id`,
-        [ctx.board.organization_id, ctx.board.id, req.userId, format, cleanDate(it.scheduled_for), title, text(it.brief, 5000), assignee, category]
+        `INSERT INTO social_posts (organization_id, board_id, created_by, format, scheduled_for, stage, title, brief, assigned_to, category_id, requested_by_client)
+         VALUES ($1, $2, $3, $4, $5, 'creating', $6, $7, $8, $9, $10) RETURNING id`,
+        [ctx.board.organization_id, ctx.board.id, req.userId, format, cleanDate(it.scheduled_for), title, text(it.brief, 5000), assignee, category, reqRow?.requested_by_client || null]
       );
       await logEvent(r.rows[0].id, 'created', { version: 1, to: 'creating', userId: req.userId, actorName: who, note: 'Calendário editorial' });
       created.push(r.rows[0].id);
