@@ -61,6 +61,8 @@ import metaTemplatesRoutes from './routes/meta-templates.js';
 import metaLeadAdsRoutes, { webhookRouter as metaWebhookRouter, handlePageWebhook, validMetaSignature } from './routes/meta-lead-ads.js';
 import { warnExpiringConnections } from './lib/meta-connect.js';
 import { handleInboxWebhook } from './lib/meta-inbox.js';
+import { handleCommentsWebhook } from './lib/social-comments.js';
+import socialCommentsRoutes from './routes/social-comments.js';
 import metaOauthRoutes from './routes/meta-oauth.js';
 import docSignaturesRoutes from './routes/doc-signatures.js';
 import telehealthRoutes from './routes/telehealth.js';
@@ -539,7 +541,8 @@ app.post('/api/meta/webhook', async (req, res) => {
       }
       const leads = body.object === 'page' ? (await handlePageWebhook(body)).handled : 0;
       const inbox = await handleInboxWebhook(body);
-      logMetaEvent('page_processed', { request_id: req.requestId || null, object: body.object, leads, messages: inbox.saved });
+      const comments = await handleCommentsWebhook(body);
+      logMetaEvent('page_processed', { request_id: req.requestId || null, object: body.object, leads, messages: inbox.saved, comments: comments.saved, auto_replies: comments.auto });
       return;
     }
 
@@ -1116,6 +1119,7 @@ app.use('/api/lead-distribution', leadDistributionRoutes);
 app.use('/api/lead-webhooks', leadWebhooksRoutes);
 app.use('/api/lead-scoring', leadScoringRoutes);
 app.use('/api/instagram-automation', instagramAutomationRoutes);
+app.use('/api/social-comments', socialCommentsRoutes);
 app.use('/api/conversation-summary', conversationSummaryRoutes);
 app.use('/api/nurturing', nurturingRoutes);
 app.use('/api/ctwa', ctwaAnalyticsRoutes);

@@ -15,7 +15,7 @@ import { logError, logInfo } from '../logger.js';
 const GRAPH_VERSION = process.env.META_GRAPH_VERSION || 'v21.0';
 const GRAPH_BASE = `https://graph.facebook.com/${GRAPH_VERSION}`;
 /** Campos dos avisos da Página. 'messages' exige pages_messaging; sem ela, ficam só os leads. */
-export const PAGE_FIELDS = ['leadgen', 'messages', 'messaging_postbacks'];
+export const PAGE_FIELDS = ['leadgen', 'messages', 'messaging_postbacks', 'feed'];
 export const EXPIRED_MESSAGE = 'A conexão com o Facebook expirou. Clique em "Conectar de novo".';
 
 let graphFetch = (...args) => fetch(...args);
@@ -53,7 +53,8 @@ export async function exchangeLongLived(shortToken) {
 export async function subscribePage(pageId, pageToken) {
   if (!pageId || !pageToken) return { fields: [], error: 'Página sem acesso' };
   let lastError = null;
-  for (const fields of [PAGE_FIELDS, ['leadgen']]) {
+  // Sem a permissão de mensagens, tenta leads + comentários; por último só leads
+  for (const fields of [PAGE_FIELDS, ['leadgen', 'feed'], ['leadgen']]) {
     const r = await graph(`/${encodeURIComponent(pageId)}/subscribed_apps`, {
       method: 'POST', params: { subscribed_fields: fields.join(','), access_token: pageToken },
     });

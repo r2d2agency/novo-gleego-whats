@@ -46,7 +46,10 @@ function scopesFor(provider) {
       'instagram_basic',
       'instagram_manage_messages',
       'instagram_content_publish',
+      'instagram_manage_comments',
       'pages_manage_posts',
+      'pages_manage_engagement',
+      'pages_read_user_content',
       'pages_messaging',
       'leads_retrieval',
     ];
@@ -54,7 +57,7 @@ function scopesFor(provider) {
   if (provider === 'whatsapp') {
     return ['business_management', 'whatsapp_business_management', 'whatsapp_business_messaging'];
   }
-  return ['pages_show_list', 'pages_read_engagement', 'pages_manage_metadata', 'pages_manage_ads', 'pages_messaging', 'leads_retrieval', 'instagram_basic', 'instagram_manage_messages', 'instagram_content_publish', 'pages_manage_posts'];
+  return ['pages_show_list', 'pages_read_engagement', 'pages_manage_metadata', 'pages_manage_ads', 'pages_messaging', 'leads_retrieval', 'instagram_basic', 'instagram_manage_messages', 'instagram_content_publish', 'instagram_manage_comments', 'pages_manage_posts', 'pages_manage_engagement', 'pages_read_user_content'];
 }
 
 router.post('/start', authenticate, async (req, res) => {

@@ -80,8 +80,8 @@ function assetState(a: MetaAsset) {
   if (a.status !== "active") return { tone: "muted" as const, text: "Pausada (a Meta não devolveu mais este acesso)" };
   if (a.kind !== "facebook_page") return { tone: "ok" as const, text: "Ativa" };
   const f = a.metadata?.subscribed_fields || [];
-  if (f.includes("leadgen") && f.includes("messages")) return { tone: "ok" as const, text: "Recebendo leads e mensagens" };
-  if (f.includes("leadgen")) return { tone: "ok" as const, text: "Recebendo leads" };
+  const got = [f.includes("leadgen") && "leads", f.includes("messages") && "mensagens", f.includes("feed") && "comentários"].filter(Boolean) as string[];
+  if (got.length) return { tone: "ok" as const, text: `Recebendo ${got.length > 1 ? got.slice(0, -1).join(", ") + " e " + got[got.length - 1] : got[0]}` };
   if (a.metadata?.subscribe_error) return { tone: "bad" as const, text: `Avisos da Meta não ligados: ${a.metadata.subscribe_error}` };
   return { tone: "warn" as const, text: "Clique em Sincronizar para ligar os avisos" };
 }

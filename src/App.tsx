@@ -64,6 +64,7 @@ const SalesSEOAnalytics = lazy(() => import("./pages/SalesSEOAnalytics"));
 const Projetos = lazy(() => import("./pages/Projetos"));
 const TarefasKanban = lazy(() => import("./pages/TarefasKanban"));
 const SocialMidia = lazy(() => import("./pages/SocialMidia"));
+const Comentarios = lazy(() => import("./pages/Comentarios"));
 const LeadGleego = lazy(() => import("./pages/LeadGleego"));
 const AgentesIACliente = lazy(() => import("./pages/AgentesIACliente"));
 const AgentesModos = lazy(() => import("./pages/AgentesModos"));
@@ -194,6 +195,7 @@ const App = () => (
             <Route path="/projetos" element={<ProtectedRoute><Projetos /></ProtectedRoute>} />
             <Route path="/tarefas" element={<ProtectedRoute><TarefasKanban /></ProtectedRoute>} />
             <Route path="/social-midia" element={<ProtectedRoute><SocialMidia /></ProtectedRoute>} />
+            <Route path="/comentarios" element={<ProtectedRoute><Comentarios /></ProtectedRoute>} />
             <Route path="/lead-gleego" element={<ProtectedRoute><LeadGleego /></ProtectedRoute>} />
             <Route path="/agentes-ia-cliente" element={<ProtectedRoute><AgentesIACliente /></ProtectedRoute>} />
             <Route path="/agentes-modos" element={<ProtectedRoute><AgentesModos /></ProtectedRoute>} />

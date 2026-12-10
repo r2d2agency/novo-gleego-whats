@@ -125,6 +125,7 @@ const getNavSections = (hasConnections: boolean): NavSection[] => [
     moduleKey: 'social_media',
     items: [
       { name: "Produção e aprovação", href: "/social-midia", icon: Instagram, pageKey: 'social_midia' },
+      { name: "Comentários", href: "/comentarios", icon: MessageSquare, pageKey: 'social_comentarios' },
     ],
   },
   {
