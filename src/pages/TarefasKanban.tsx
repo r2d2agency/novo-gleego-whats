@@ -21,12 +21,13 @@ import { TaskCardDetailDialog } from "@/components/tasks/TaskCardDetailDialog";
 import { ChecklistTemplateManager } from "@/components/tasks/ChecklistTemplateManager";
 import { ClientPortalDialog } from "@/components/tasks/ClientPortalDialog";
 import { TaskTypeManager } from "@/components/tasks/TaskTypeManager";
+import { SocialMediaManager } from "@/components/social/SocialMediaManager";
 import { useAuth } from "@/contexts/AuthContext";
 import { useOrganizations } from "@/hooks/use-organizations";
 import { cn } from "@/lib/utils";
 import {
   Plus, Kanban, LayoutGrid, Settings, Trash2, ListChecks, Download, GanttChart,
-  Loader2, ChevronDown, Pencil, Filter, CalendarIcon, Users, X, Share2, Tags
+  Loader2, ChevronDown, Pencil, Filter, CalendarIcon, Users, X, Share2, Tags, Instagram
 } from "lucide-react";
 import { format, parseISO, differenceInDays } from "date-fns";
 import { ptBR } from "date-fns/locale";
@@ -48,6 +49,7 @@ export default function TarefasKanban() {
   const migrateTasks = useMigrateCRMTasks();
   const { data: taskTypes = [] } = useTaskTypes();
   const [showTypes, setShowTypes] = useState(false);
+  const [showSocial, setShowSocial] = useState(false);
   const [filterType, setFilterType] = useState<string>("all");
   const [newCardType, setNewCardType] = useState<string>("none");
 
@@ -346,6 +348,12 @@ export default function TarefasKanban() {
                 <Share2 className="h-3.5 w-3.5" />
                 <span className="hidden sm:inline">{selectedBoard.client_portal_enabled ? "Link do cliente ativo" : "Link do cliente"}</span>
               </Button>
+              {selectedBoard.social_enabled && (
+                <Button variant="ghost" size="sm" className="h-7 gap-1.5 text-xs" onClick={() => setShowSocial(true)} title="Artes para o cliente aprovar">
+                  <Instagram className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Social Mídia</span>
+                </Button>
+              )}
               <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => setShowColumnSettings(true)}>
                 <Settings className="h-3.5 w-3.5" />
               </Button>
@@ -537,6 +545,7 @@ export default function TarefasKanban() {
         {/* Checklist Templates */}
         <ChecklistTemplateManager open={showTemplates} onOpenChange={setShowTemplates} />
         <TaskTypeManager open={showTypes} onOpenChange={setShowTypes} />
+        {selectedBoard && <SocialMediaManager board={selectedBoard} open={showSocial} onOpenChange={setShowSocial} />}
       </div>
     </MainLayout>
   );

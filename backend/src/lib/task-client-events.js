@@ -68,3 +68,46 @@ export async function recordClientEvent(cardId, text, { force = false } = {}) {
     return { error: e.message };
   }
 }
+
+/**
+ * Aviso no WhatsApp para o cliente do quadro, sem card (ex.: posts do Social Mídia).
+ * No máximo um aviso por quadro a cada 10 minutos: subir 9 posts de uma vez manda 1 mensagem.
+ */
+export async function notifyBoardClient(boardId, text, { path = '' } = {}) {
+  try {
+    const r = await query(
+      `SELECT id, organization_id, client_portal_enabled, client_portal_token, client_portal_origin, client_notify_enabled,
+              client_whatsapp, client_notify_connection_id, client_name, social_notified_at
+         FROM task_boards WHERE id = $1`,
+      [boardId]
+    );
+    const b = r.rows[0];
+    if (!b || !b.client_portal_enabled || !b.client_notify_enabled || !b.client_whatsapp || !b.client_notify_connection_id) return { skipped: 'off' };
+    const last = b.social_notified_at ? new Date(b.social_notified_at).getTime() : 0;
+    if (Date.now() - last < THROTTLE_MS) return { throttled: true };
+    const conn = await query(
+      `SELECT * FROM connections WHERE id = $1 AND organization_id = $2 AND status = 'connected'`,
+      [b.client_notify_connection_id, b.organization_id]
+    );
+    const connection = conn.rows[0];
+    if (!connection) return { skipped: 'connection_offline' };
+    if (whatsappProvider.detectProvider(connection) === 'meta') return { skipped: 'meta_needs_template' };
+    const link = b.client_portal_origin && b.client_portal_token ? `${b.client_portal_origin}/t/${b.client_portal_token}${path}` : '';
+    const msg = [`Olá${b.client_name ? `, ${b.client_name}` : ''}! ${text}`, link ? `Veja aqui: ${link}` : null].filter(Boolean).join('\n');
+    await query(`UPDATE task_boards SET social_notified_at = NOW() WHERE id = $1`, [boardId]);
+    const phones = String(b.client_whatsapp).split(/[,;\n]/).map((p) => toWhatsAppNumber(p.trim())).filter((p) => p.length >= 10 && p.length <= 15);
+    const sent = [];
+    for (const phone of phones.slice(0, 5)) {
+      try {
+        await sender(connection, phone, msg);
+        sent.push(phone);
+      } catch (e) {
+        logError('[task-client-events] envio WhatsApp (quadro)', e);
+      }
+    }
+    return { sent };
+  } catch (e) {
+    logError('[task-client-events] aviso do quadro', e);
+    return { error: e.message };
+  }
+}

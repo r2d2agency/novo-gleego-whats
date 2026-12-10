@@ -6,6 +6,7 @@ import multer from 'multer';
 import { query } from '../db.js';
 import { logError } from '../logger.js';
 import { ensureTaskTypesSchema, listTaskTypes, validTaskTypeId } from '../lib/task-types.js';
+import { ensureSocialSchema, loadPosts, socialCounts } from '../lib/social-posts.js';
 
 /**
  * Portal do cliente do Gestor de Tarefas (público, pelo link do quadro).
@@ -49,9 +50,10 @@ const clean = (v, max) => (v === undefined || v === null ? '' : String(v)).trim(
 async function loadBoard(token) {
   if (!token || token.length < 20) return null;
   await ensureTaskTypesSchema();
+  await ensureSocialSchema();
   const r = await query(
     `SELECT b.id, b.organization_id, b.name, b.client_name, b.created_by, b.client_logo_url, b.client_welcome,
-            u.name AS team_name
+            b.social_enabled, b.social_handle, u.name AS team_name
        FROM task_boards b
        LEFT JOIN users u ON u.id = b.created_by
       WHERE b.client_portal_token = $1 AND b.client_portal_enabled = true`,
@@ -130,6 +132,8 @@ router.get('/:token', async (req, res) => {
         logo_url: board.client_logo_url,
         welcome: board.client_welcome,
         team_name: board.team_name,
+        social_enabled: !!board.social_enabled,
+        social_pending: board.social_enabled ? (await socialCounts(board.id)).pending : 0,
       },
       types: await listTaskTypes(board.organization_id, { clientOnly: true }).then((l) => l.map(({ id, name, color }) => ({ id, name, color }))),
       columns,
@@ -309,6 +313,57 @@ router.post('/:token/cards/:id/approval', async (req, res) => {
     res.json({ ok: true });
   } catch (error) {
     logError('[task-portal] approval', error);
+    res.status(500).json({ error: 'Erro ao registrar a resposta' });
+  }
+});
+
+// ---------- Social Mídia (aprovação de posts) ----------
+const socialProfile = (board) => ({
+  name: board.client_name || board.name,
+  handle: board.social_handle || String(board.client_name || board.name || 'cliente').toLowerCase().normalize('NFD').replace(/[^a-z0-9._]/g, '').slice(0, 30) || 'cliente',
+  avatar_url: board.client_logo_url,
+});
+
+router.get('/:token/social', async (req, res) => {
+  try {
+    const board = await loadBoard(req.params.token);
+    if (!board || !board.social_enabled) return res.status(404).json({ error: 'Social Mídia não está ligado neste link' });
+    const status = ['pending', 'approved', 'changes_requested', 'rejected'].includes(req.query.status) ? req.query.status : 'all';
+    const [posts, counts] = await Promise.all([loadPosts(board.id, { status }), socialCounts(board.id)]);
+    res.json({ profile: socialProfile(board), posts, counts });
+  } catch (error) {
+    logError('[task-portal] social list', error);
+    res.status(500).json({ error: 'Erro ao carregar os posts' });
+  }
+});
+
+router.post('/:token/social/:id/answer', async (req, res) => {
+  try {
+    const board = await loadBoard(req.params.token);
+    if (!board || !board.social_enabled) return res.status(404).json({ error: 'Social Mídia não está ligado neste link' });
+    if (tooMany(req.params.token)) return res.status(429).json({ error: 'Muitos envios seguidos. Tente de novo em 1 minuto.' });
+    if (!/^[0-9a-f-]{36}$/i.test(req.params.id)) return res.status(404).json({ error: 'Post não encontrado' });
+    const decision = req.body?.decision;
+    const map = { approve: 'approved', changes: 'changes_requested', reject: 'rejected' };
+    if (!map[decision]) return res.status(400).json({ error: 'Escolha aprovar, ajustar ou reprovar' });
+    const name = clean(req.body?.author_name, 120);
+    const note = clean(req.body?.note, 5000);
+    if (!name) return res.status(400).json({ error: 'Informe seu nome' });
+    if (decision !== 'approve' && !note) return res.status(400).json({ error: 'Escreva o motivo' });
+    const r = await query(
+      `UPDATE social_posts SET status = $3, client_note = $4, answered_by_name = $5, answered_at = NOW(), updated_at = NOW()
+        WHERE id = $1 AND board_id = $2 AND archived_at IS NULL AND status = 'pending'
+        RETURNING id, caption`,
+      [req.params.id, board.id, map[decision], note || null, name]
+    );
+    if (!r.rows[0]) return res.status(400).json({ error: 'Este post não está aguardando aprovação' });
+    const label = { approve: 'aprovou', changes: 'pediu ajuste em', reject: 'reprovou' }[decision];
+    const caption = String(r.rows[0].caption || '').split(/\r?\n/)[0].slice(0, 60) || 'um post';
+    notifyTeam(board, { id: null, assigned_to: null }, `${name} ${label} um post`, note || caption);
+    const [post] = await loadPosts(board.id, { ids: [r.rows[0].id] });
+    res.json(post);
+  } catch (error) {
+    logError('[task-portal] social answer', error);
     res.status(500).json({ error: 'Erro ao registrar a resposta' });
   }
 });

@@ -6,6 +6,7 @@ import { logInfo, logError } from '../logger.js';
 import { normalizeBrazilDateTime } from '../lib/timezone.js';
 import { recordClientEvent } from '../lib/task-client-events.js';
 import { ensureTaskTypesSchema, listTaskTypes, validTaskTypeId } from '../lib/task-types.js';
+import { ensureSocialSchema } from '../lib/social-posts.js';
 
 const router = express.Router();
 router.use(authenticate);
@@ -176,6 +177,7 @@ router.use(authenticate);
       try { await query(sql); } catch (e) { logError('[TaskBoards] portal column', e); }
     }
     try { await ensureTaskTypesSchema(); } catch {}
+    try { await ensureSocialSchema(); } catch {}
     logInfo('[TaskBoards] Self-healing tables check complete');
   } catch (e) {
     logError('[TaskBoards] Self-healing error', e);
@@ -183,7 +185,7 @@ router.use(authenticate);
 })();
 
 // Helper
-async function getUserOrg(userId) {
+export async function getUserOrg(userId) {
   const result = await query(
     `SELECT om.organization_id,
             CASE WHEN COALESCE(u.is_superadmin, false) = true THEN 'owner' ELSE om.role END AS role,
@@ -211,7 +213,7 @@ async function getUserOrg(userId) {
   return undefined;
 }
 
-function canManage(role) {
+export function canManage(role) {
   return ['owner', 'admin', 'manager'].includes(role);
 }
 
@@ -407,12 +409,15 @@ router.post('/boards/:id/client-portal', async (req, res) => {
     if (body.client_welcome !== undefined) set('client_welcome', text(body.client_welcome, 2000));
     if (body.client_whatsapp !== undefined) set('client_whatsapp', text(body.client_whatsapp, 255));
     if (typeof body.client_notify_enabled === 'boolean') set('client_notify_enabled', body.client_notify_enabled);
+    if (typeof body.social_enabled === 'boolean' || body.social_handle !== undefined) await ensureSocialSchema();
+    if (typeof body.social_enabled === 'boolean') set('social_enabled', body.social_enabled);
+    if (body.social_handle !== undefined) set('social_handle', text(String(body.social_handle || '').replace(/^@+/, '').replace(/\s+/g, ''), 60));
     if (body.client_notify_connection_id !== undefined) set('client_notify_connection_id', body.client_notify_connection_id || null);
     if (origin) set('client_portal_origin', origin);
     const r = await query(
       `UPDATE task_boards SET ${sets.join(', ')} WHERE id = $1
         RETURNING id, client_portal_token, client_portal_enabled, client_name, client_logo_url, client_welcome,
-                  client_whatsapp, client_notify_enabled, client_notify_connection_id`,
+                  client_whatsapp, client_notify_enabled, client_notify_connection_id${sets.some((s) => s.startsWith('social_')) ? ', social_enabled, social_handle' : ''}`,
       params
     );
     res.json(r.rows[0]);

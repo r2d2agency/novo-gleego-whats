@@ -6,7 +6,7 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Bell, Check, Copy, ExternalLink, Eye, EyeOff, ImagePlus, Loader2, MessageCircle, RefreshCw, Trash2 } from "lucide-react";
+import { Bell, Check, Instagram, Copy, ExternalLink, Eye, EyeOff, ImagePlus, Loader2, MessageCircle, RefreshCw, Trash2 } from "lucide-react";
 import { useUpload } from "@/hooks/use-upload";
 import { useConnections } from "@/hooks/use-connections";
 import { toast } from "sonner";
@@ -27,6 +27,7 @@ export function ClientPortalDialog({ open, onOpenChange, board, columns, columnM
   const [copied, setCopied] = useState(false);
   const [welcome, setWelcome] = useState(board.client_welcome || "");
   const [phones, setPhones] = useState(board.client_whatsapp || "");
+  const [handle, setHandle] = useState(board.social_handle || "");
   const { uploadFile, isUploading } = useUpload();
   const { data: connections = [] } = useConnections({ scope: "organization" });
   const sendable = connections.filter((c) => c.provider !== "meta");
@@ -36,6 +37,7 @@ export function ClientPortalDialog({ open, onOpenChange, board, columns, columnM
     setClientName(board.client_name || "");
     setWelcome(board.client_welcome || "");
     setPhones(board.client_whatsapp || "");
+    setHandle(board.social_handle || "");
   }, [open, board.id, board.client_name, board.client_welcome, board.client_whatsapp]);
 
   const save = (body: Omit<Parameters<typeof portal.mutate>[0], "boardId">) =>
@@ -153,6 +155,27 @@ export function ClientPortalDialog({ open, onOpenChange, board, columns, columnM
               </div>
             </div>
           )}
+
+          <div className="space-y-3 rounded-lg border p-3">
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-sm font-medium flex items-center gap-2"><Instagram className="h-4 w-4" />Social Mídia</p>
+                <p className="text-xs text-muted-foreground">O cliente aprova, pede ajuste ou reprova as artes (foto, carrossel e Reels) vendo como fica no Instagram.</p>
+              </div>
+              <Switch checked={!!board.social_enabled} onCheckedChange={(v) => save({ social_enabled: v })} aria-label="Ligar Social Mídia" />
+            </div>
+            {board.social_enabled && (
+              <div className="space-y-1">
+                <Label htmlFor="portal-handle" className="text-xs">@ do Instagram do cliente</Label>
+                <Input
+                  id="portal-handle" value={handle} placeholder="padariasol" maxLength={60}
+                  onChange={(e) => setHandle(e.target.value)}
+                  onBlur={() => { if ((board.social_handle || "") !== handle.replace(/^@+/, "").trim()) save({ social_handle: handle }); }}
+                />
+                <p className="text-[10px] text-muted-foreground">Aparece na prévia. A foto do perfil é a logo do cliente.</p>
+              </div>
+            )}
+          </div>
 
           <div className="space-y-3 rounded-lg border p-3">
             <div className="flex items-center justify-between gap-3">

@@ -1,0 +1,217 @@
+import { useEffect, useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { cn } from "@/lib/utils";
+import { api } from "@/lib/api";
+import { toast } from "sonner";
+import { Check, ChevronLeft, ChevronRight, Loader2, Pencil, ThumbsDown } from "lucide-react";
+import { InstagramPreview, PostThumb, SocialPost, SocialProfile, SocialStatus, StatusPill, mediaUrl } from "./InstagramPreview";
+
+type SocialData = { profile: SocialProfile; posts: SocialPost[]; counts: Record<SocialStatus, number> & { total: number } };
+type Tab = "pending" | "all";
+const NAME_KEY = "portal-tarefas:nome";
+const PAGE = 9;
+
+/** Social Mídia no link do cliente: grade estilo Instagram e aprovação de cada post */
+export function SocialPortal({ token, onChanged }: { token: string; onChanged?: () => void }) {
+  const qc = useQueryClient();
+  const { data, isLoading, error } = useQuery({
+    queryKey: ["portal-social", token],
+    queryFn: () => api<SocialData>(`/api/task-portal/${token}/social`, { auth: false }),
+    refetchInterval: 30000,
+  });
+  const [tab, setTab] = useState<Tab>("pending");
+  const [shown, setShown] = useState(PAGE);
+  const [openId, setOpenId] = useState<string | null>(null);
+
+  // Começa em "Todos" quando não há nada para aprovar
+  const pendingCount = data?.counts.pending ?? 0;
+  useEffect(() => { if (data && pendingCount === 0) setTab("all"); }, [data, pendingCount]);
+  useEffect(() => setShown(PAGE), [tab]);
+
+  const list = useMemo(() => (data?.posts || []).filter((p) => tab === "all" || p.status === "pending"), [data, tab]);
+  const current = list.find((p) => p.id === openId) || data?.posts.find((p) => p.id === openId) || null;
+  const idx = current ? list.findIndex((p) => p.id === current.id) : -1;
+
+  const refresh = async () => {
+    await qc.invalidateQueries({ queryKey: ["portal-social", token] });
+    onChanged?.();
+  };
+
+  if (isLoading) return <div className="flex justify-center py-20"><Loader2 className="h-7 w-7 animate-spin text-muted-foreground" /></div>;
+  if (error || !data) return <p className="py-20 text-center text-sm text-muted-foreground">Social Mídia indisponível neste link.</p>;
+
+  const { profile, counts } = data;
+  return (
+    <div className="mx-auto max-w-[935px] space-y-4">
+      <div className="flex items-center gap-5 px-2 sm:gap-10 sm:px-8">
+        <span className="inline-flex shrink-0 rounded-full bg-gradient-to-tr from-amber-400 via-pink-500 to-purple-600 p-[3px]">
+          <span className="block h-20 w-20 rounded-full bg-background p-[3px] sm:h-28 sm:w-28">
+            {profile.avatar_url
+              ? <img src={mediaUrl(profile.avatar_url)} alt="" className="h-full w-full rounded-full bg-white object-contain" />
+              : <span className="flex h-full w-full items-center justify-center rounded-full bg-muted text-2xl font-bold uppercase">{profile.name.slice(0, 2)}</span>}
+          </span>
+        </span>
+        <div className="min-w-0 space-y-2">
+          <p className="truncate text-xl">{profile.handle}</p>
+          <div className="flex gap-5 text-sm">
+            <span><b>{counts.total}</b> posts</span>
+            <span><b className={cn(counts.pending && "text-amber-600")}>{counts.pending}</b> para aprovar</span>
+            <span className="hidden sm:inline"><b>{counts.approved}</b> aprovados</span>
+          </div>
+          <p className="text-sm font-semibold">{profile.name}</p>
+        </div>
+      </div>
+
+      <div className="flex justify-center gap-10 border-t text-xs font-semibold uppercase tracking-wider">
+        {([["pending", `Para aprovar${counts.pending ? ` (${counts.pending})` : ""}`], ["all", "Todos"]] as const).map(([v, label]) => (
+          <button key={v} type="button" onClick={() => setTab(v)}
+            className={cn("-mt-px border-t py-3", tab === v ? "border-foreground text-foreground" : "border-transparent text-muted-foreground")}>
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {list.length === 0 ? (
+        <p className="py-16 text-center text-sm text-muted-foreground">{tab === "pending" ? "Tudo em dia! Nenhum post esperando você." : "Nenhum post ainda."}</p>
+      ) : (
+        <>
+          <div className="grid grid-cols-3 gap-0.5 sm:gap-1">
+            {list.slice(0, shown).map((p) => (
+              <button key={p.id} type="button" onClick={() => setOpenId(p.id)} className="relative transition hover:opacity-90" aria-label="Abrir post">
+                <PostThumb post={p} showStatus={tab === "all" || p.status !== "pending"} />
+                {p.status === "pending" && tab === "all" && <span className="absolute inset-0 ring-2 ring-inset ring-amber-400" />}
+              </button>
+            ))}
+          </div>
+          {list.length > shown && (
+            <div className="flex justify-center">
+              <Button variant="outline" onClick={() => setShown((s) => s + PAGE)}>Ver mais {Math.min(PAGE, list.length - shown)}</Button>
+            </div>
+          )}
+        </>
+      )}
+
+      <PostDialog
+        token={token} post={current} profile={profile}
+        onClose={() => setOpenId(null)}
+        onPrev={idx > 0 ? () => setOpenId(list[idx - 1].id) : undefined}
+        onNext={idx >= 0 && idx < list.length - 1 ? () => setOpenId(list[idx + 1].id) : undefined}
+        onAnswered={async (id) => {
+          await refresh();
+          // Segue para o próximo que ainda espera aprovação
+          const next = list.find((p) => p.id !== id && p.status === "pending");
+          setOpenId(next ? next.id : null);
+        }}
+      />
+    </div>
+  );
+}
+
+function PostDialog({ token, post, profile, onClose, onPrev, onNext, onAnswered }: {
+  token: string; post: SocialPost | null; profile: SocialProfile; onClose: () => void;
+  onPrev?: () => void; onNext?: () => void; onAnswered: (id: string) => void;
+}) {
+  const [mode, setMode] = useState<null | "changes" | "reject">(null);
+  const [note, setNote] = useState("");
+  const [name, setName] = useState(() => localStorage.getItem(NAME_KEY) || "");
+  const [sending, setSending] = useState(false);
+  const hasName = !!localStorage.getItem(NAME_KEY);
+  useEffect(() => { setMode(null); setNote(""); }, [post?.id]);
+
+  const answer = async (decision: "approve" | "changes" | "reject") => {
+    if (!post) return;
+    if (!name.trim()) return toast.error("Informe seu nome");
+    setSending(true);
+    try {
+      await api(`/api/task-portal/${token}/social/${post.id}/answer`, {
+        method: "POST", auth: false, body: { decision, note: decision === "approve" ? undefined : note, author_name: name },
+      });
+      localStorage.setItem(NAME_KEY, name.trim());
+      toast.success(decision === "approve" ? "Post aprovado!" : decision === "changes" ? "Ajuste enviado para a equipe" : "Post reprovado. A equipe foi avisada.");
+      onAnswered(post.id);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Erro ao enviar");
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return (
+    <Dialog open={!!post} onOpenChange={(v) => !v && onClose()}>
+      <DialogContent className="max-h-[94vh] max-w-[520px] overflow-y-auto p-4 sm:p-6">
+        <DialogTitle className="sr-only">Post</DialogTitle>
+        <DialogDescription className="sr-only">Prévia do post e aprovação</DialogDescription>
+        {post && (
+          <div className="min-w-0 space-y-4">
+            <div className="flex items-center justify-between gap-2 pr-6">
+              <StatusPill status={post.status} />
+              <span className="text-xs text-muted-foreground">
+                {post.format === "reels" ? "Reels" : post.format === "carousel" ? `Carrossel · ${post.media.length} itens` : "Foto"}
+                {post.version > 1 ? ` · versão ${post.version}` : ""}
+              </span>
+            </div>
+
+            <div className="relative">
+              <InstagramPreview post={post} profile={profile} />
+              {onPrev && (
+                <button type="button" aria-label="Post anterior" onClick={onPrev} className="absolute -left-3 top-1/2 hidden -translate-y-1/2 rounded-full border bg-background p-1.5 shadow sm:block">
+                  <ChevronLeft className="h-4 w-4" />
+                </button>
+              )}
+              {onNext && (
+                <button type="button" aria-label="Próximo post" onClick={onNext} className="absolute -right-3 top-1/2 hidden -translate-y-1/2 rounded-full border bg-background p-1.5 shadow sm:block">
+                  <ChevronRight className="h-4 w-4" />
+                </button>
+              )}
+            </div>
+
+            {post.scheduled_for && (
+              <p className="text-center text-xs text-muted-foreground">
+                Publicação prevista: {new Date(post.scheduled_for).toLocaleString("pt-BR", { day: "2-digit", month: "long", hour: "2-digit", minute: "2-digit" })}
+              </p>
+            )}
+
+            {post.status === "pending" ? (
+              <div className="space-y-3 rounded-lg border p-3">
+                {!hasName && <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="Seu nome" maxLength={120} />}
+                {mode === null ? (
+                  <div className="grid grid-cols-3 gap-2">
+                    <Button onClick={() => answer("approve")} disabled={sending} className="bg-emerald-600 hover:bg-emerald-700">
+                      {sending ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <Check className="mr-1.5 h-4 w-4" />}Aprovar
+                    </Button>
+                    <Button variant="outline" onClick={() => setMode("changes")} disabled={sending}><Pencil className="mr-1.5 h-4 w-4" />Ajustar</Button>
+                    <Button variant="outline" onClick={() => setMode("reject")} disabled={sending} className="text-red-600 hover:text-red-700"><ThumbsDown className="mr-1.5 h-4 w-4" />Reprovar</Button>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    <p className="text-sm font-medium">{mode === "changes" ? "O que precisa ajustar?" : "Por que reprovou?"}</p>
+                    <Textarea
+                      autoFocus rows={4} value={note} onChange={(e) => setNote(e.target.value)} maxLength={5000}
+                      placeholder={mode === "changes" ? "Ex: trocar a foto 2 e corrigir o preço na legenda" : "Ex: não combina com a campanha deste mês"}
+                    />
+                    <div className="flex gap-2">
+                      <Button onClick={() => answer(mode)} disabled={sending || !note.trim()} className={mode === "reject" ? "bg-red-600 hover:bg-red-700" : undefined}>
+                        {sending && <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />}{mode === "changes" ? "Enviar ajuste" : "Reprovar post"}
+                      </Button>
+                      <Button variant="ghost" onClick={() => setMode(null)}>Voltar</Button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-1 rounded-lg border p-3 text-sm">
+                <p><b>{post.answered_by_name}</b> <span className="text-muted-foreground">respondeu em {post.answered_at ? new Date(post.answered_at).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : ""}</span></p>
+                {post.client_note && <p className="whitespace-pre-wrap">"{post.client_note}"</p>}
+                {post.status !== "approved" && <p className="text-xs text-muted-foreground">A equipe vai mandar uma nova versão aqui.</p>}
+              </div>
+            )}
+          </div>
+        )}
+      </DialogContent>
+    </Dialog>
+  );
+}

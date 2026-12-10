@@ -20,6 +20,8 @@ export interface TaskBoard {
   client_whatsapp?: string | null;
   client_notify_enabled?: boolean;
   client_notify_connection_id?: string | null;
+  social_enabled?: boolean;
+  social_handle?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -463,6 +465,7 @@ export function useClientPortal() {
     mutationFn: ({ boardId, ...body }: {
       boardId: string; enabled?: boolean; client_name?: string; regenerate?: boolean; client_logo_url?: string | null;
       client_welcome?: string | null; client_whatsapp?: string | null; client_notify_enabled?: boolean; client_notify_connection_id?: string | null;
+      social_enabled?: boolean; social_handle?: string | null;
     }) =>
       api<{ id: string; client_portal_token: string; client_portal_enabled: boolean; client_name: string | null }>(
         `/api/task-boards/boards/${boardId}/client-portal`, { method: "POST", body, auth: true }),

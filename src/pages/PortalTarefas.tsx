@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useParams } from "react-router-dom";
+import { useParams, useSearchParams } from "react-router-dom";
+import { SocialPortal } from "@/components/social/SocialPortal";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
@@ -29,7 +30,7 @@ type PortalCard = {
   approval_status: Approval; approval_note: string | null; approval_requested_at: string | null; approval_answered_at: string | null;
 };
 type PortalData = {
-  board: { name: string; client_name: string | null; logo_url: string | null; welcome: string | null; team_name: string | null };
+  board: { name: string; client_name: string | null; logo_url: string | null; welcome: string | null; team_name: string | null; social_enabled?: boolean; social_pending?: number };
   columns: Column[];
   cards: PortalCard[];
   types: TaskTypeOption[];
@@ -149,6 +150,9 @@ function Stat({ label, value, tone, onClick, active }: { label: string; value: s
 
 export default function PortalTarefas() {
   const { token = "" } = useParams();
+  const [params, setParams] = useSearchParams();
+  const view = params.get("aba") === "social" ? "social" : "pedidos";
+  const setView = (v: "social" | "pedidos") => setParams(v === "social" ? { aba: "social" } : {}, { replace: true });
   const qc = useQueryClient();
   const { data, isLoading, error } = useQuery({
     queryKey: ["portal-tarefas", token],
@@ -225,7 +229,8 @@ export default function PortalTarefas() {
   }, [visible]);
 
   const title = data?.board.client_name || data?.board.name || "Seus pedidos";
-  const alerts = stats.approval + stats.news;
+  const socialPending = data?.board.social_enabled ? data.board.social_pending || 0 : 0;
+  const alerts = stats.approval + stats.news + socialPending;
   useEffect(() => { document.title = `${alerts ? `(${alerts}) ` : ""}${title} · Pedidos`; }, [title, alerts]);
 
   const open = (id: string) => { setOpenCard(id); markSeen(id); };
@@ -263,12 +268,36 @@ export default function PortalTarefas() {
           </div>
           <div className="flex items-center gap-1">
             <ThemeToggle />
-            <Button onClick={() => setNewOpen(true)}><Plus className="h-4 w-4 mr-2" />Nova solicitação</Button>
+            {view === "pedidos" && <Button onClick={() => setNewOpen(true)}><Plus className="h-4 w-4 mr-2" />Nova solicitação</Button>}
           </div>
         </div>
+        {data.board.social_enabled && (
+          <nav className="mx-auto flex max-w-7xl gap-1 px-4" aria-label="Seções">
+            {([["pedidos", "Pedidos", 0], ["social", "Social Mídia", socialPending]] as const).map(([v, label, n]) => (
+              <button key={v} type="button" onClick={() => setView(v)}
+                className={cn("-mb-px inline-flex items-center gap-2 border-b-2 px-3 py-2 text-sm font-medium",
+                  view === v ? "border-primary text-foreground" : "border-transparent text-muted-foreground hover:text-foreground")}>
+                {label}
+                {n > 0 && <span className="rounded-full bg-amber-500 px-1.5 text-[10px] font-bold text-white">{n}</span>}
+              </button>
+            ))}
+          </nav>
+        )}
       </header>
 
+      {view === "social" && data.board.social_enabled ? (
+        <main className="px-2 py-6 sm:px-4">
+          <SocialPortal token={token} onChanged={() => qc.invalidateQueries({ queryKey: ["portal-tarefas", token] })} />
+        </main>
+      ) : (
       <main className="mx-auto max-w-7xl space-y-4 px-4 py-4">
+        {socialPending > 0 && (
+          <button type="button" onClick={() => setView("social")}
+            className="inline-flex items-center gap-2 rounded-lg border border-pink-300 bg-pink-50 px-3 py-2 text-sm font-medium text-pink-900 hover:bg-pink-100 dark:border-pink-800 dark:bg-pink-950/40 dark:text-pink-200">
+            <ThumbsUp className="h-4 w-4" />
+            {socialPending} {socialPending === 1 ? "post aguarda" : "posts aguardam"} sua aprovação no Social Mídia
+          </button>
+        )}
         {(stats.approval > 0 || stats.news > 0) && (
           <div className="flex flex-wrap gap-2">
             {stats.approval > 0 && (
@@ -417,6 +446,7 @@ export default function PortalTarefas() {
           </div>
         )}
       </main>
+      )}
 
       <NewRequestDialog token={token} types={data.types || []} open={newOpen} onOpenChange={setNewOpen} onDone={() => qc.invalidateQueries({ queryKey: ["portal-tarefas", token] })} />
       <CardDialog token={token} cardId={openCard} columns={data.columns} onClose={() => setOpenCard(null)}
