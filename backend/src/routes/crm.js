@@ -791,11 +791,11 @@ router.put('/companies/:id', async (req, res) => {
         name = $1, razao_social = $2, nome_fantasia = $3, cnpj = $4, inscricao_estadual = $5, inscricao_municipal = $6,
         porte = $7, cnae = $8, email = $9, phone = $10, website = $11, 
         address = $12, city = $13, state = $14, zip_code = $15, notes = $16, more_info = $17,
-        segment_id = $18, custom_fields = $19, owner_id = $20, group_id = $21, updated_at = NOW()
+        segment_id = $18, custom_fields = COALESCE($19::jsonb, custom_fields), owner_id = $20, group_id = $21, updated_at = NOW()
        WHERE id = $22 AND organization_id = $23 RETURNING *`,
       [name, razao_social || null, nome_fantasia || null, cnpj, inscricao_estadual || null, inscricao_municipal || null,
        porte || null, cnae || null, email, phone, website, address, city, state, zip_code, notes, more_info || null, segment_id || null,
-       custom_fields ? JSON.stringify(custom_fields) : '{}', owner_id || null, group_id || null, req.params.id, org.organization_id]
+       custom_fields && typeof custom_fields === 'object' ? JSON.stringify(custom_fields) : null, owner_id || null, group_id || null, req.params.id, org.organization_id]
     );
     res.json(result.rows[0]);
   } catch (error) {

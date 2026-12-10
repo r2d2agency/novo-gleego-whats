@@ -8,7 +8,23 @@ import { query } from '../db.js';
 import { logError } from '../logger.js';
 
 // Limites das colunas de crm_companies
-const FIELDS = { name: 255, cnpj: 20, email: 255, phone: 50, website: 500, address: 5000, city: 100, state: 50, notes: 10000 };
+const FIELDS = {
+  name: 255, cnpj: 20, email: 255, phone: 50, website: 500, address: 5000, city: 100, state: 50, notes: 10000,
+  razao_social: 255, nome_fantasia: 255, zip_code: 20,
+};
+const MAX_EXTRA_KEYS = 80;
+
+/** Colunas extras da planilha (sem campo próprio) viram custom_fields: { "Instagram": "@loja", ... } */
+function cleanExtras(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const out = {};
+  for (const [k, val] of Object.entries(v).slice(0, MAX_EXTRA_KEYS)) {
+    const key = String(k).trim().slice(0, 100);
+    const value = val == null ? '' : String(val).trim().slice(0, 2000);
+    if (key && value) out[key] = value;
+  }
+  return Object.keys(out).length ? out : null;
+}
 const COLUMNS = Object.keys(FIELDS);
 export const MAX_BATCH = 2000;
 const INSERT_CHUNK = 500;
@@ -130,12 +146,31 @@ export async function importCompanies({ companies, updateExisting, duplicates, c
 
   const result = { imported: 0, updated: 0, skipped: 0, failed: 0, segments_created: missing.size };
 
+  // Usuário responsável: acha pelo nome ou e-mail de quem é da empresa
+  const ownerByKey = new Map();
+  if (companies.some((c) => c?.owner)) {
+    const members = await query(
+      `SELECT u.id, u.name, u.email FROM organization_members om JOIN users u ON u.id = om.user_id WHERE om.organization_id = $1`,
+      [organizationId]
+    );
+    for (const m of members.rows) {
+      for (const k of [nameKey(m.name), String(m.email || '').trim().toLowerCase()]) if (k && !ownerByKey.has(k)) ownerByKey.set(k, m.id);
+    }
+  }
+  const ownerOf = (v) => {
+    const s = String(v || '').trim();
+    if (!s) return null;
+    return ownerByKey.get(s.toLowerCase()) || ownerByKey.get(nameKey(s)) || null;
+  };
+
   // Limpa as linhas
   const rows = [];
   for (const raw of companies) {
     const row = {};
     for (const f of COLUMNS) row[f] = raw?.[f] == null ? null : String(raw[f]).trim().slice(0, FIELDS[f]) || null;
     if (!row.name) { result.failed++; continue; }
+    row.custom_fields = cleanExtras(raw.custom_fields);
+    row.owner_id = ownerOf(raw.owner);
     row.segment_id = raw.segment_id
       ? (segmentIds.has(raw.segment_id) ? raw.segment_id : null)
       : segmentByKey.get(segmentKey(raw.segment_name)) || null;
@@ -158,9 +193,12 @@ export async function importCompanies({ companies, updateExisting, duplicates, c
       await query(
         `UPDATE crm_companies
             SET ${COLUMNS.slice(1).map((f, i) => `${f} = COALESCE(NULLIF(${f}, ''), $${i + 1})`).join(', ')},
-                segment_id = COALESCE(segment_id, $${COLUMNS.length}), updated_at = NOW()
+                segment_id = COALESCE(segment_id, $${COLUMNS.length}),
+                owner_id = COALESCE(owner_id, $${COLUMNS.length + 2}),
+                custom_fields = COALESCE($${COLUMNS.length + 3}::jsonb, '{}'::jsonb) || COALESCE(custom_fields, '{}'::jsonb),
+                updated_at = NOW()
           WHERE id = $${COLUMNS.length + 1}`,
-        [...COLUMNS.slice(1).map((f) => row[f]), row.segment_id, existing.id]
+        [...COLUMNS.slice(1).map((f) => row[f]), row.segment_id, existing.id, row.owner_id, row.custom_fields ? JSON.stringify(row.custom_fields) : null]
       );
       for (const f of ['cnpj', 'phone', 'city']) existing[f] = existing[f] || row[f];
       if (digits(row.cnpj)) index.byCnpj.set(digits(row.cnpj), existing);
@@ -172,17 +210,20 @@ export async function importCompanies({ companies, updateExisting, duplicates, c
   }
 
   // Grava em blocos (um INSERT para várias empresas)
-  const width = COLUMNS.length + 3;
+  const width = COLUMNS.length + 5;
+  const insertCols = `${COLUMNS.join(', ')}, segment_id, organization_id, created_by, owner_id, custom_fields`;
+  const insertParams = (row) => [...COLUMNS.map((f) => row[f]), row.segment_id, organizationId, userId, row.owner_id,
+    JSON.stringify(row.custom_fields || {})];
   for (let i = 0; i < toInsert.length; i += INSERT_CHUNK) {
     const chunk = toInsert.slice(i, i + INSERT_CHUNK);
     const params = [];
     const values = chunk.map((row, n) => {
-      params.push(...COLUMNS.map((f) => row[f]), row.segment_id, organizationId, userId);
+      params.push(...insertParams(row));
       return `(${Array.from({ length: width }, (_, k) => `$${n * width + k + 1}`).join(', ')})`;
     });
     try {
       await query(
-        `INSERT INTO crm_companies (${COLUMNS.join(', ')}, segment_id, organization_id, created_by) VALUES ${values.join(', ')}`,
+        `INSERT INTO crm_companies (${insertCols}) VALUES ${values.join(', ')}`,
         params
       );
       result.imported += chunk.length;
@@ -192,9 +233,9 @@ export async function importCompanies({ companies, updateExisting, duplicates, c
       for (const row of chunk) {
         try {
           await query(
-            `INSERT INTO crm_companies (${COLUMNS.join(', ')}, segment_id, organization_id, created_by)
+            `INSERT INTO crm_companies (${insertCols})
              VALUES (${Array.from({ length: width }, (_, k) => `$${k + 1}`).join(', ')})`,
-            [...COLUMNS.map((f) => row[f]), row.segment_id, organizationId, userId]
+            insertParams(row)
           );
           result.imported++;
         } catch {

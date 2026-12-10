@@ -18,6 +18,7 @@ import { cn } from "@/lib/utils";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { toast } from "sonner";
+import { CompanyExtraFields, ExtraField, customFromExtras, extrasFromCustom } from "./CompanyExtraFields";
 
 interface CompanyContact {
   id?: string;
@@ -60,6 +61,7 @@ export function CompanyDialog({ company, open, onOpenChange, onCreated }: Compan
   });
 
   const [contacts, setContacts] = useState<CompanyContact[]>([]);
+  const [extras, setExtras] = useState<ExtraField[]>([]);
   const [newContact, setNewContact] = useState({ name: "", phone: "", email: "", role: "" });
   const [contactMode, setContactMode] = useState<"new" | "existing">("new");
   const [contactLists, setContactLists] = useState<ContactList[]>([]);
@@ -140,9 +142,11 @@ export function CompanyDialog({ company, open, onOpenChange, onCreated }: Compan
         owner_id: company.owner_id || "",
         group_id: company.group_id || "",
       });
+      setExtras(extrasFromCustom(company.custom_fields));
       // TODO: Load existing contacts from API
       setContacts([]);
     } else {
+      setExtras([]);
       setFormData({
         name: "",
         razao_social: "",
@@ -311,6 +315,7 @@ export function CompanyDialog({ company, open, onOpenChange, onCreated }: Compan
       owner_id: formData.owner_id || undefined,
       group_id: formData.group_id || undefined,
       contacts: contacts.length > 0 ? contacts : undefined,
+      custom_fields: customFromExtras(extras, company?.custom_fields),
     };
     if (company) {
       updateCompany.mutate({ id: company.id, ...data } as any);
@@ -774,6 +779,8 @@ export function CompanyDialog({ company, open, onOpenChange, onCreated }: Compan
                 </div>
               )}
             </div>
+
+            <CompanyExtraFields value={extras} onChange={setExtras} />
 
             <div className="space-y-2 border-t pt-4">
               <Label className="text-base font-semibold">📋 Mais Informações</Label>

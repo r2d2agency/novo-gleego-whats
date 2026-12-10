@@ -59,6 +59,13 @@ interface ImportedCompany {
   address?: string;
   website?: string;
   notes?: string;
+  razao_social?: string;
+  nome_fantasia?: string;
+  zip_code?: string;
+  /** Nome ou e-mail do usuário responsável */
+  owner?: string;
+  /** Colunas sem campo próprio, guardadas como informação extra */
+  custom_fields?: Record<string, string>;
   /** Texto da coluna de segmento na planilha */
   segment?: string;
   selected: boolean;
@@ -75,6 +82,14 @@ interface ColumnMapping {
   website?: string;
   notes?: string;
   segment?: string;
+  razao_social?: string;
+  nome_fantasia?: string;
+  zip_code?: string;
+  owner?: string;
+  street?: string;
+  number?: string;
+  complement?: string;
+  district?: string;
 }
 
 interface CompanyToImport extends Partial<Omit<ImportedCompany, "segment">> {
@@ -115,18 +130,26 @@ function readSpreadsheet(file: File): Promise<{ headers: string[]; rows: string[
   });
 }
 
-// Field aliases for dynamic column detection
+// Nomes de coluna que cada campo reconhece (o primeiro é o preferido)
 const FIELD_ALIASES: Record<keyof ColumnMapping, string[]> = {
-  name: ["nome", "empresa", "razao social", "razão social", "company", "name", "organização", "organizacao"],
-  cnpj: ["cnpj", "cpf/cnpj", "documento", "tax id", "ein"],
-  email: ["email", "e-mail", "correio", "mail"],
-  phone: ["telefone", "phone", "celular", "fone", "tel", "contato"],
-  city: ["cidade", "city", "município", "municipio"],
-  state: ["estado", "state", "uf"],
-  address: ["endereço", "endereco", "address", "rua", "logradouro"],
-  website: ["website", "site", "url", "web", "página", "pagina"],
-  notes: ["observação", "observacao", "notas", "notes", "obs", "descrição", "descricao"],
-  segment: ["segmento", "segmentacao", "segment", "ramo", "setor", "nicho", "area de atuacao"],
+  name: ["nome fantasia", "nome", "fantasia", "nome da empresa", "empresa", "company", "name", "organizacao", "razao social"],
+  razao_social: ["razao social", "nome empresarial"],
+  nome_fantasia: ["nome fantasia", "fantasia"],
+  cnpj: ["cnpj", "cpf/cnpj", "cnpj/cpf", "documento", "tax id", "ein"],
+  email: ["e-mail", "email", "correio eletronico"],
+  phone: ["telefone", "fone", "phone", "telefone principal", "tel"],
+  city: ["cidade", "municipio", "city"],
+  state: ["estado", "uf", "state"],
+  zip_code: ["cep", "codigo postal", "zip"],
+  address: ["endereco", "endereco completo", "address"],
+  street: ["rua", "logradouro", "avenida"],
+  number: ["numero", "nº", "n"],
+  complement: ["complemento"],
+  district: ["bairro"],
+  website: ["website", "site", "url", "pagina"],
+  notes: ["observacao", "observacoes", "obs", "notas", "notes", "descricao"],
+  segment: ["segmento", "categoria", "setor", "ramo", "nicho", "segmentacao", "area de atuacao", "segment"],
+  owner: ["usuario responsavel", "responsavel", "vendedor", "consultor", "owner", "atendente"],
 };
 
 function normalizeText(text: string): string {
@@ -137,40 +160,36 @@ function normalizeText(text: string): string {
     .trim();
 }
 
+/**
+ * Liga cada campo à coluna mais parecida: nome igual vale mais que "começa com",
+ * que vale mais que "contém". Cada coluna vai para um campo só.
+ */
 function detectColumnMapping(headers: string[]): ColumnMapping {
-  const mapping: ColumnMapping = { name: "" };
-
+  const options: { field: keyof ColumnMapping; header: string; score: number }[] = [];
   for (const header of headers) {
-    const normalized = normalizeText(header);
-
-    // Antes dos outros: "Segmento da empresa" não pode ser lido como nome da empresa
-    if (normalized === "categoria" || FIELD_ALIASES.segment.some((alias) => normalized.startsWith(alias))) {
-      if (!mapping.segment || normalized === "segmento") mapping.segment = header;
-      continue;
-    }
-
-    for (const [field, aliases] of Object.entries(FIELD_ALIASES)) {
-      // Exact match
-      if (aliases.includes(normalized)) {
-        mapping[field as keyof ColumnMapping] = header;
-        continue;
-      }
-      // Starts with
-      if (aliases.some((alias) => normalized.startsWith(alias))) {
-        if (!mapping[field as keyof ColumnMapping]) {
-          mapping[field as keyof ColumnMapping] = header;
-        }
-        continue;
-      }
-      // Contains
-      if (aliases.some((alias) => normalized.includes(alias))) {
-        if (!mapping[field as keyof ColumnMapping]) {
-          mapping[field as keyof ColumnMapping] = header;
-        }
-      }
+    const h = normalizeText(header);
+    if (!h || /^(codigo|cod\.?|id)\b/.test(h)) continue;
+    for (const [field, aliases] of Object.entries(FIELD_ALIASES) as [keyof ColumnMapping, string[]][]) {
+      aliases.forEach((alias, i) => {
+        let score = 0;
+        if (h === alias) score = 300;
+        else if (h.startsWith(alias + " ")) score = 200;
+        else if (alias.length >= 4 && h.includes(alias)) score = 100;
+        if (score) options.push({ field, header, score: score - i });
+      });
     }
   }
-
+  options.sort((a, b) => b.score - a.score);
+  const mapping: ColumnMapping = { name: "" };
+  const used = new Set<string>();
+  for (const o of options) {
+    if (o.field === "name" || mapping[o.field] || used.has(o.header)) continue;
+    mapping[o.field] = o.header;
+    used.add(o.header);
+  }
+  // O nome que aparece no sistema pode repetir a coluna do nome fantasia ou da razão social
+  const ownName = options.find((o) => o.field === "name" && !used.has(o.header));
+  mapping.name = mapping.nome_fantasia || ownName?.header || mapping.razao_social || "";
   return mapping;
 }
 
@@ -199,6 +218,8 @@ export function CompanyImportDialog({
   const [step, setStep] = useState<"upload" | "mapping" | "segments" | "preview" | "importing">("upload");
   const [segmentRows, setSegmentRows] = useState<SegmentRow[]>([]);
   const [duplicates, setDuplicates] = useState<Duplicates>("skip");
+  /** Colunas sem campo que serão guardadas como informação extra */
+  const [extraCols, setExtraCols] = useState<Set<string>>(new Set());
   const [reading, setReading] = useState<string | null>(null);
   const [headers, setHeaders] = useState<string[]>([]);
   const [rawRows, setRawRows] = useState<string[][]>([]);
@@ -250,7 +271,10 @@ export function CompanyImportDialog({
       }
       setHeaders(hs);
       setColumns(hs.filter(Boolean));
-      setMapping(detectColumnMapping(hs));
+      const auto = detectColumnMapping(hs);
+      setMapping(auto);
+      const mapped = new Set(Object.values(auto).filter(Boolean));
+      setExtraCols(new Set(hs.filter((h) => h && !mapped.has(h))));
       setRawRows(rows);
       setCompanies([]);
       setSegmentRows([]);
@@ -296,16 +320,37 @@ export function CompanyImportDialog({
     const idx = {
       name: col(mapping.name), cnpj: col(mapping.cnpj), email: col(mapping.email), phone: col(mapping.phone), city: col(mapping.city),
       state: col(mapping.state), address: col(mapping.address), website: col(mapping.website), notes: col(mapping.notes), segment: col(mapping.segment),
+      razao_social: col(mapping.razao_social), nome_fantasia: col(mapping.nome_fantasia), zip_code: col(mapping.zip_code), owner: col(mapping.owner),
+      street: col(mapping.street), number: col(mapping.number), complement: col(mapping.complement), district: col(mapping.district),
+    };
+    const mappedCols = new Set(Object.values(mapping).filter(Boolean));
+    const extras = headers.map((h, i) => [h, i] as const).filter(([h]) => h && extraCols.has(h) && !mappedCols.has(h));
+    /** Rua, número - complemento - bairro (quando não há coluna de endereço completo) */
+    const address = (r: string[]) => {
+      const full = get(r, idx.address);
+      if (full) return full;
+      const street = [get(r, idx.street), get(r, idx.number)].filter(Boolean).join(", ");
+      return [street, get(r, idx.complement), get(r, idx.district)].filter(Boolean).join(" - ") || undefined;
+    };
+    const extraOf = (r: string[]) => {
+      const out: Record<string, string> = {};
+      for (const [h, i] of extras) if (r[i]) out[h] = r[i];
+      return Object.keys(out).length ? out : undefined;
     };
     const get = (r: string[], i: number) => (i >= 0 ? r[i] || undefined : undefined);
     const mappedCompanies: ImportedCompany[] = rawRows.map((r) => ({
-      name: get(r, idx.name) || "Sem nome",
+      name: get(r, idx.name) || get(r, idx.nome_fantasia) || get(r, idx.razao_social) || "Sem nome",
       cnpj: idx.cnpj >= 0 ? normalizeValue(r[idx.cnpj], "cnpj") || undefined : undefined,
       email: get(r, idx.email),
       phone: idx.phone >= 0 ? normalizeValue(r[idx.phone], "phone") || undefined : undefined,
       city: get(r, idx.city),
       state: get(r, idx.state),
-      address: get(r, idx.address),
+      address: address(r),
+      razao_social: get(r, idx.razao_social),
+      nome_fantasia: get(r, idx.nome_fantasia),
+      zip_code: get(r, idx.zip_code),
+      owner: get(r, idx.owner),
+      custom_fields: extraOf(r),
       website: get(r, idx.website),
       notes: get(r, idx.notes),
       segment: get(r, idx.segment),
@@ -398,6 +443,7 @@ export function CompanyImportDialog({
       payload.push({
         name: c.name, cnpj: c.cnpj, email: c.email, phone: c.phone, city: c.city, state: c.state,
         address: c.address, website: c.website, notes: c.notes,
+        razao_social: c.razao_social, nome_fantasia: c.nome_fantasia, zip_code: c.zip_code, owner: c.owner, custom_fields: c.custom_fields,
         segment_id: row?.choice === "link" ? row.segmentId || undefined : undefined,
         segment_name: row?.choice === "create" ? row.newName.trim() : undefined,
       });
@@ -415,16 +461,26 @@ export function CompanyImportDialog({
   const selectedCount = companies.filter((c) => c.selected).length;
 
   const OPTIONAL_FIELDS: { key: keyof ColumnMapping; label: string }[] = [
+    { key: "razao_social", label: "Razão Social" },
+    { key: "nome_fantasia", label: "Nome Fantasia" },
     { key: "cnpj", label: "CNPJ" },
     { key: "email", label: "E-mail" },
     { key: "phone", label: "Telefone" },
     { key: "city", label: "Cidade" },
     { key: "state", label: "Estado" },
-    { key: "address", label: "Endereço" },
+    { key: "zip_code", label: "CEP" },
+    { key: "address", label: "Endereço completo" },
+    { key: "street", label: "Rua" },
+    { key: "number", label: "Número" },
+    { key: "complement", label: "Complemento" },
+    { key: "district", label: "Bairro" },
     { key: "website", label: "Website" },
     { key: "notes", label: "Observações" },
     { key: "segment", label: "Segmento" },
+    { key: "owner", label: "Usuário responsável" },
   ];
+  const mappedNow = new Set(Object.values(mapping).filter(Boolean));
+  const unmapped = columns.filter((c) => !mappedNow.has(c));
 
   return (
     <Dialog open={open} onOpenChange={handleClose}>
@@ -549,12 +605,33 @@ export function CompanyImportDialog({
               </div>
 
               <div className="rounded-lg bg-muted/50 p-4">
-                <p className="text-sm font-medium mb-2">Colunas detectadas:</p>
-                <div className="flex flex-wrap gap-2">
-                  {columns.map((col) => (
-                    <Badge key={col} variant="secondary">{col}</Badge>
-                  ))}
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-sm font-medium">Outras colunas: guardar como informação extra da empresa</p>
+                  {unmapped.length > 0 && (
+                    <div className="flex gap-2 text-xs">
+                      <button type="button" className="underline" onClick={() => setExtraCols(new Set(unmapped))}>Marcar todas</button>
+                      <button type="button" className="underline" onClick={() => setExtraCols(new Set())}>Nenhuma</button>
+                    </div>
+                  )}
                 </div>
+                {unmapped.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">Todas as colunas já estão ligadas a um campo.</p>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    {unmapped.map((col) => {
+                      const on = extraCols.has(col);
+                      return (
+                        <button key={col} type="button"
+                          onClick={() => setExtraCols((s) => { const n = new Set(s); if (on) n.delete(col); else n.add(col); return n; })}
+                          className={cn("inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs transition",
+                            on ? "border-primary bg-primary/10 text-primary" : "text-muted-foreground line-through")}>
+                          {on ? <Check className="h-3 w-3" /> : <X className="h-3 w-3" />}{col}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+                <p className="mt-2 text-xs text-muted-foreground">As marcadas aparecem na ficha da empresa, em "Outras informações". As riscadas não são importadas.</p>
               </div>
 
               <div className="rounded-lg bg-accent/50 p-4">
