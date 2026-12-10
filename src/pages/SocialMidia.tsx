@@ -9,7 +9,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { toast } from "sonner";
 import { useAuth } from "@/contexts/AuthContext";
 import { useOrganizations } from "@/hooks/use-organizations";
-import { useSocialClientToggle, useSocialOverview } from "@/hooks/use-social-posts";
+import { useOrgPublishAccounts, useSocialClientToggle, useSocialOverview } from "@/hooks/use-social-posts";
 import { SocialWorkspace, type Member } from "@/components/social/SocialMediaManager";
 import { STAGE_COLOR, STAGE_LABEL, STAGES } from "@/components/social/InstagramPreview";
 import { Instagram, Loader2, Lock, Settings2, User } from "lucide-react";
@@ -129,14 +129,17 @@ export default function SocialMidia() {
 
 function ClientsDialog({ open, onOpenChange, clients, others }: {
   open: boolean; onOpenChange: (v: boolean) => void;
-  clients: { id: string; name: string; client_name: string | null; social_enabled: boolean; social_handle: string | null; client_portal_enabled: boolean }[];
+  clients: { id: string; name: string; client_name: string | null; social_enabled: boolean; social_handle: string | null; client_portal_enabled: boolean; social_ig_page_pk?: string | null; social_fb_page_pk?: string | null }[];
   others: { id: string; name: string; client_name: string | null }[];
 }) {
   const toggle = useSocialClientToggle();
+  const { data: accData } = useOrgPublishAccounts(open);
+  const igAccounts = (accData?.accounts || []).filter((a) => a.kind === "instagram_account");
+  const fbAccounts = (accData?.accounts || []).filter((a) => a.kind === "facebook_page");
   const [handles, setHandles] = useState<Record<string, string>>({});
   useEffect(() => { if (open) setHandles(Object.fromEntries(clients.map((c) => [c.id, c.social_handle || ""]))); }, [open, clients]);
   const all = [...clients, ...others.map((o) => ({ ...o, social_enabled: false, social_handle: null, client_portal_enabled: false }))];
-  const save = (boardId: string, body: { enabled?: boolean; handle?: string }, msg: string) =>
+  const save = (boardId: string, body: { enabled?: boolean; handle?: string; instagram_asset_id?: string | null; facebook_asset_id?: string | null }, msg: string) =>
     toggle.mutate({ boardId, ...body }, { onSuccess: () => toast.success(msg), onError: (e) => toast.error(e instanceof Error ? e.message : "Erro") });
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -161,6 +164,27 @@ function ClientsDialog({ open, onOpenChange, clients, others }: {
                   <Button size="sm" variant="outline" className="h-8" disabled={(handles[c.id] ?? "") === (c.social_handle || "")}
                     onClick={() => save(c.id, { handle: handles[c.id] }, "Perfil salvo")}>Salvar</Button>
                 </div>
+              )}
+              {c.social_enabled && (igAccounts.length > 0 || fbAccounts.length > 0) && (
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <Select value={(c as { social_ig_page_pk?: string | null }).social_ig_page_pk || "none"} onValueChange={(v) => save(c.id, { instagram_asset_id: v === "none" ? null : v }, v === "none" ? "Instagram desligado do cliente" : "Instagram ligado ao cliente")}>
+                    <SelectTrigger className="h-8 text-xs" aria-label="Instagram para publicar"><SelectValue placeholder="Instagram para publicar" /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="none">Sem Instagram (não publica)</SelectItem>
+                      {igAccounts.map((a) => <SelectItem key={a.id} value={a.id}>Instagram · {a.external_name || a.external_id}</SelectItem>)}
+                    </SelectContent>
+                  </Select>
+                  <Select value={(c as { social_fb_page_pk?: string | null }).social_fb_page_pk || "none"} onValueChange={(v) => save(c.id, { facebook_asset_id: v === "none" ? null : v }, v === "none" ? "Página desligada do cliente" : "Página ligada ao cliente")}>
+                    <SelectTrigger className="h-8 text-xs" aria-label="Página para publicar"><SelectValue placeholder="Página para publicar" /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="none">Sem Página (não publica)</SelectItem>
+                      {fbAccounts.map((a) => <SelectItem key={a.id} value={a.id}>Facebook · {a.external_name || a.external_id}</SelectItem>)}
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
+              {c.social_enabled && igAccounts.length === 0 && fbAccounts.length === 0 && accData && (
+                <p className="text-[11px] text-muted-foreground">Para publicar direto, conecte o Facebook/Instagram em Conectar Meta.</p>
               )}
             </li>
           ))}

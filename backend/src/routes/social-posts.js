@@ -11,6 +11,7 @@ import {
 } from '../lib/social-posts.js';
 import { notifyBoardClient } from '../lib/task-client-events.js';
 import { cleanRule } from '../lib/social-rules.js';
+import { PUBLISH_TARGETS, checkPublishable, boardAccounts, runDuePublications } from '../lib/social-publish.js';
 
 /** Social Mídia (lado da equipe): produção, revisão, envio ao cliente e agendamento */
 const router = express.Router();
@@ -122,7 +123,7 @@ async function changeStage(ctx, post, to, { note, userId, publishedUrl } = {}) {
   const params = [post.id, to];
   const add = (sql, v) => { params.push(v); sets.push(sql.replace('?', `$${params.length}`)); };
   if (to === 'scheduled' && post.stage === 'to_schedule') { sets.push('scheduled_done_at = NOW()'); add('scheduled_done_by = ?', userId); }
-  if (to === 'to_schedule' && post.stage === 'scheduled') sets.push('scheduled_done_at = NULL', 'scheduled_done_by = NULL');
+  if (to === 'to_schedule' && post.stage === 'scheduled') sets.push('scheduled_done_at = NULL', 'scheduled_done_by = NULL', "publish_status = CASE WHEN publish_status = 'publishing' THEN publish_status ELSE NULL END", 'publish_at = NULL');
   if (to === 'published') { sets.push('published_at = NOW()'); add('published_url = ?', text(publishedUrl, 2000)); }
   if (post.stage === 'published' && to === 'scheduled') sets.push('published_at = NULL', 'published_url = NULL');
   if (post.stage === 'client_review' && to === 'ready_for_client') sets.push('status = NULL', 'sent_to_client_at = NULL');
@@ -177,7 +178,9 @@ router.get('/overview', async (req, res) => {
     const manager = canManage(org.role);
     const boards = await query(
       `SELECT b.id, b.name, b.client_name, b.social_enabled, b.social_handle, b.client_logo_url, b.is_global, b.created_by,
-              b.client_portal_enabled,
+              b.client_portal_enabled, b.social_ig_page_pk, b.social_fb_page_pk,
+              (SELECT external_name FROM meta_pages mp WHERE mp.id = b.social_ig_page_pk AND mp.status = 'active') AS social_ig_name,
+              (SELECT external_name FROM meta_pages mp WHERE mp.id = b.social_fb_page_pk AND mp.status = 'active') AS social_fb_name,
               (SELECT COUNT(*)::int FROM social_posts p WHERE p.board_id = b.id AND p.archived_at IS NULL) AS post_count
          FROM task_boards b
         WHERE b.organization_id = $1
@@ -225,8 +228,19 @@ router.put('/boards/:boardId/social', async (req, res) => {
     if (typeof b.enabled === 'boolean') { params.push(b.enabled); sets.push(`social_enabled = $${params.length}`); }
     if (b.handle !== undefined) { params.push(String(b.handle || '').replace(/[@\s]/g, '').slice(0, 60) || null); sets.push(`social_handle = $${params.length}`); }
     if (b.client_name !== undefined) { params.push(text(b.client_name, 255)); sets.push(`client_name = $${params.length}`); }
+    for (const [key, col, kind] of [['instagram_asset_id', 'social_ig_page_pk', 'instagram_account'], ['facebook_asset_id', 'social_fb_page_pk', 'facebook_page']]) {
+      if (b[key] === undefined) continue;
+      let v = null;
+      if (b[key]) {
+        if (!UUID.test(String(b[key]))) return res.status(400).json({ error: 'Conta inválida' });
+        const a = await query(`SELECT id FROM meta_pages WHERE id = $1 AND organization_id = $2 AND kind = $3`, [b[key], ctx.board.organization_id, kind]);
+        if (!a.rows[0]) return res.status(400).json({ error: 'Conta não encontrada nesta empresa' });
+        v = b[key];
+      }
+      params.push(v); sets.push(`${col} = $${params.length}`);
+    }
     if (!sets.length) return res.status(400).json({ error: 'Nada para mudar' });
-    const r = await query(`UPDATE task_boards SET ${sets.join(', ')} WHERE id = $1 RETURNING id, name, client_name, social_enabled, social_handle`, params);
+    const r = await query(`UPDATE task_boards SET ${sets.join(', ')} WHERE id = $1 RETURNING id, name, client_name, social_enabled, social_handle, social_ig_page_pk, social_fb_page_pk`, params);
     res.json(r.rows[0]);
   } catch (error) {
     logError('[social] board toggle', error);
@@ -674,6 +688,97 @@ router.post('/posts/:id/move', async (req, res) => {
     res.json(await full(ctx.board.id, post.id));
   } catch (error) {
     logError('[social] move', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ---------------- Publicar no Instagram / Página ----------------
+
+/** Contas do Instagram e Páginas conectadas da empresa (para ligar a cada cliente) */
+router.get('/publish-accounts', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'Sem organização' });
+    const r = await query(
+      `SELECT id, kind, external_name, external_id FROM meta_pages
+        WHERE organization_id = $1 AND kind IN ('instagram_account', 'facebook_page') AND status = 'active'
+        ORDER BY kind, external_name`,
+      [org.organization_id]
+    );
+    res.json({ accounts: r.rows });
+  } catch (error) {
+    logError('[social] publish accounts', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/** Contas ligadas a um cliente (para o botão Publicar) */
+router.get('/boards/:boardId/publish-accounts', async (req, res) => {
+  try {
+    const ctx = await boardFor(req, res, req.params.boardId);
+    if (!ctx) return;
+    const acc = await boardAccounts(ctx.board);
+    const pick = (a) => (a && a.status === 'active' ? { id: a.id, name: a.external_name || a.external_id } : null);
+    res.json({ instagram: pick(acc.instagram), facebook: pick(acc.facebook) });
+  } catch (error) {
+    logError('[social] board accounts', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/** Publicar agora ou agendar: o post aprovado entra na fila e o agendador publica */
+router.post('/posts/:id/publish', async (req, res) => {
+  try {
+    const ctx = await postFor(req, res);
+    if (!ctx) return;
+    const { post, board } = ctx;
+    if (!['to_schedule', 'scheduled'].includes(post.stage)) return res.status(400).json({ error: 'Só posts aprovados pelo cliente podem ser publicados' });
+    if (post.publish_status === 'publishing') return res.status(409).json({ error: 'Este post já está sendo publicado' });
+    const targets = [...new Set((Array.isArray(req.body?.targets) ? req.body.targets : []).map(String))].filter((t) => PUBLISH_TARGETS.includes(t));
+    if (!targets.length) return res.status(400).json({ error: 'Escolha onde publicar' });
+    const accounts = await boardAccounts(board);
+    const missing = targets.find((t) => !accounts[t] || accounts[t].status !== 'active');
+    if (missing) return res.status(400).json({ error: `Ligue ${missing === 'instagram' ? 'o Instagram' : 'a Página do Facebook'} deste cliente em Social Mídia → Clientes` });
+    const media = (await query(`SELECT url, mimetype FROM social_post_media WHERE post_id = $1 ORDER BY position`, [post.id])).rows;
+    const problem = checkPublishable(post, media, targets);
+    if (problem) return res.status(400).json({ error: problem });
+    let at = new Date();
+    if (req.body?.at) {
+      at = new Date(req.body.at);
+      if (Number.isNaN(at.getTime())) return res.status(400).json({ error: 'Data inválida' });
+      if (at.getTime() < Date.now() - 60000) return res.status(400).json({ error: 'Escolha uma data no futuro' });
+      if (at.getTime() > Date.now() + 75 * 86400000) return res.status(400).json({ error: 'Agende para no máximo 75 dias' });
+    }
+    if (post.stage === 'to_schedule') await changeStage(ctx, post, 'scheduled', { userId: req.userId });
+    // Se mudou de destino, o que já foi publicado continua guardado e não repete
+    await query(
+      `UPDATE social_posts SET publish_targets = $2, publish_at = $3, publish_status = 'queued', publish_error = NULL, publish_by = $4, updated_at = NOW()
+        WHERE id = $1`,
+      [post.id, targets, at.toISOString(), req.userId]
+    );
+    const now = at.getTime() <= Date.now() + 1000;
+    await logEvent(post.id, now ? 'publish_requested' : 'publish_scheduled', {
+      version: post.version, userId: req.userId, actorName: await actorName(req.userId), extra: { targets, at: at.toISOString() },
+    });
+    if (now) runDuePublications().catch((e) => logError('[social] publish now', e));
+    res.json(await full(board.id, post.id));
+  } catch (error) {
+    logError('[social] publish', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/** Tira da fila (o post continua em "Agendado") */
+router.post('/posts/:id/publish/cancel', async (req, res) => {
+  try {
+    const ctx = await postFor(req, res);
+    if (!ctx) return;
+    if (!['queued', 'failed'].includes(ctx.post.publish_status)) return res.status(400).json({ error: ctx.post.publish_status === 'publishing' ? 'Já está publicando' : 'Não há publicação marcada' });
+    await query(`UPDATE social_posts SET publish_status = NULL, publish_at = NULL, publish_error = NULL, updated_at = NOW() WHERE id = $1`, [ctx.post.id]);
+    await logEvent(ctx.post.id, 'publish_cancelled', { version: ctx.post.version, userId: req.userId, actorName: await actorName(req.userId) });
+    res.json(await full(ctx.board.id, ctx.post.id));
+  } catch (error) {
+    logError('[social] publish cancel', error);
     res.status(500).json({ error: error.message });
   }
 });

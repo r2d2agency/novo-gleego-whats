@@ -31,6 +31,9 @@ export type SocialPost = {
   history?: { version: number; caption: string | null; media: SocialMedia[]; status: SocialStatus | null; client_note: string | null; answered_by_name: string | null; answered_at: string | null; marks?: SocialMark[] }[];
   marks?: SocialMark[];
   category_id?: string | null; category?: { id: string; name: string; color: string } | null;
+  publish_targets?: ("instagram" | "facebook")[] | null; publish_at?: string | null;
+  publish_status?: "queued" | "publishing" | "published" | "failed" | null; publish_error?: string | null;
+  publish_result?: Partial<Record<"instagram" | "facebook", { id: string; permalink: string | null; at?: string }>>;
   events?: SocialEvent[];
 };
 

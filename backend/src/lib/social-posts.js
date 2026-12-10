@@ -165,6 +165,17 @@ export function ensureSocialSchema() {
         `ALTER TABLE social_posts ADD COLUMN IF NOT EXISTS marks JSONB NOT NULL DEFAULT '[]'`,
         `ALTER TABLE social_post_versions ADD COLUMN IF NOT EXISTS marks JSONB`,
         `CREATE INDEX IF NOT EXISTS idx_social_post_versions_post ON social_post_versions(post_id)`,
+        // Publicação direta no Instagram / Página (conta ligada ao cliente e fila)
+        `ALTER TABLE task_boards ADD COLUMN IF NOT EXISTS social_ig_page_pk UUID REFERENCES meta_pages(id) ON DELETE SET NULL`,
+        `ALTER TABLE task_boards ADD COLUMN IF NOT EXISTS social_fb_page_pk UUID REFERENCES meta_pages(id) ON DELETE SET NULL`,
+        `ALTER TABLE social_posts ADD COLUMN IF NOT EXISTS publish_targets TEXT[]`,
+        `ALTER TABLE social_posts ADD COLUMN IF NOT EXISTS publish_at TIMESTAMPTZ`,
+        `ALTER TABLE social_posts ADD COLUMN IF NOT EXISTS publish_status VARCHAR(20)`,
+        `ALTER TABLE social_posts ADD COLUMN IF NOT EXISTS publish_error TEXT`,
+        `ALTER TABLE social_posts ADD COLUMN IF NOT EXISTS publish_result JSONB NOT NULL DEFAULT '{}'`,
+        `ALTER TABLE social_posts ADD COLUMN IF NOT EXISTS publish_started_at TIMESTAMPTZ`,
+        `ALTER TABLE social_posts ADD COLUMN IF NOT EXISTS publish_by UUID`,
+        `CREATE INDEX IF NOT EXISTS idx_social_posts_publish_due ON social_posts (publish_at) WHERE publish_status = 'queued'`,
         // Registro de tudo que acontece com o post (auditoria)
         `CREATE TABLE IF NOT EXISTS social_post_events (
           id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -311,6 +322,7 @@ export function postFields(withHistory) {
             p.version, p.created_at, p.updated_at, p.scheduled_done_at, p.stage, p.title, p.brief, p.assigned_to,
             p.requested_by_client, p.internal_note, p.sent_to_client_at, p.published_at, p.published_url, p.media_purged_at,
             p.stage_changed_at, p.marks, p.category_id,
+            p.publish_targets, p.publish_at, p.publish_status, p.publish_error, p.publish_result,
             (SELECT json_build_object('id', c.id, 'name', c.name, 'color', c.color) FROM social_categories c WHERE c.id = p.category_id) AS category,
             (SELECT u.name FROM users u WHERE u.id = p.scheduled_done_by) AS scheduled_done_by_name,
             (SELECT u.name FROM users u WHERE u.id = p.assigned_to) AS assigned_name,

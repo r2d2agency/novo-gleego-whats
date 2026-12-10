@@ -11,8 +11,8 @@ import { toast } from "sonner";
 import { useAuth } from "@/contexts/AuthContext";
 import { useUpload } from "@/hooks/use-upload";
 import {
-  downloadSocialMedia, formatBytes, PlanItem, SocialStorage, useSocialCategories, useSocialPostMutations, useSocialPosts, useStorageCandidates,
-  useStorageSettings,
+  downloadSocialMedia, formatBytes, PlanItem, PublishTarget, SocialStorage, useBoardPublishAccounts, useSocialCategories, useSocialPostMutations,
+  useSocialPosts, useStorageCandidates, useStorageSettings,
 } from "@/hooks/use-social-posts";
 import { CategoryTag, SocialSettingsDialog } from "./SocialSettingsDialog";
 import type { TaskBoard } from "@/hooks/use-task-boards";
@@ -26,7 +26,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft, ArrowRight, CalendarCheck, CalendarDays, CalendarPlus, Check, Clapperboard, ClipboardCopy, Copy, Download,
   ExternalLink, HardDrive, History, ImageIcon, KanbanSquare, LayoutGrid, Loader2, Monitor, Plus, Send, ShieldCheck,
-  MapPin, Settings2, Smartphone, Tablet, Trash2, Upload, User, X,
+  MapPin, Settings2, Smartphone, Tablet, Trash2, Upload, User, X, Instagram, Facebook, Rocket, AlertTriangle,
 } from "lucide-react";
 
 export type Member = { user_id: string; name: string };
@@ -99,6 +99,10 @@ const ACTION_LABEL: Record<string, string> = {
   team_marks: "Marcou notas na arte",
   media_purged: "Apagou os arquivos (espaço)",
   planned: "Virou calendário",
+  publish_requested: "Mandou publicar agora",
+  publish_scheduled: "Agendou a publicação",
+  publish_cancelled: "Cancelou a publicação",
+  publish_failed: "A publicação falhou",
   deleted: "Excluiu",
 };
 const DeviceIcon = ({ d }: { d: SocialEvent["device"] }) =>
@@ -143,6 +147,76 @@ function Timeline({ events }: { events: SocialEvent[] }) {
 }
 
 // ---------------- Pronto para agendar ----------------
+
+const TARGET_LABEL: Record<PublishTarget, string> = { instagram: "Instagram", facebook: "Facebook" };
+const targetsText = (t: PublishTarget[] | null | undefined) => (t || []).map((x) => TARGET_LABEL[x]).join(" e ");
+
+/** Publicar direto no Instagram / Página, agora ou numa data */
+function PublishBox({ board, post }: { board: Board; post: SocialPost }) {
+  const boardId = post.board_id || board.id;
+  const { data: acc, isLoading } = useBoardPublishAccounts(boardId);
+  const { publish, cancelPublish } = useSocialPostMutations(boardId);
+  const future = post.scheduled_for && new Date(post.scheduled_for).getTime() > Date.now() + 120000 ? post.scheduled_for : null;
+  const [at, setAt] = useState(toLocalInput(post.publish_at || future));
+  const available = (["instagram", "facebook"] as PublishTarget[]).filter((t) => acc?.[t]);
+  const [targets, setTargets] = useState<PublishTarget[]>([]);
+  useEffect(() => { setTargets(post.publish_targets?.length ? post.publish_targets : available); }, [acc, post.publish_targets?.join()]); // eslint-disable-line react-hooks/exhaustive-deps
+  if (isLoading) return null;
+  if (!available.length) {
+    return <p className="text-xs text-muted-foreground">Para publicar direto daqui, ligue o Instagram ou a Página deste cliente em Social Mídia → Clientes.</p>;
+  }
+  const status = post.publish_status;
+  const go = (when: string | null) => publish.mutate({ id: post.id, targets, at: when }, {
+    onSuccess: () => toast.success(when ? `Agendado para ${when ? new Date(when).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : ""}` : "Publicando… avisamos quando sair"),
+    onError: (e) => toast.error(errMsg(e)),
+  });
+  const done = post.publish_result || {};
+  return (
+    <div className="space-y-2 rounded-md border bg-background p-3">
+      <p className="flex items-center gap-1.5 text-sm font-medium"><Rocket className="h-4 w-4 text-primary" />Publicar direto</p>
+      {status === "queued" && (
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <span className="inline-flex items-center gap-1 text-sky-700 dark:text-sky-300"><CalendarCheck className="h-4 w-4" />Vai publicar em {when(post.publish_at)} no {targetsText(post.publish_targets)}</span>
+          <Button size="sm" variant="ghost" disabled={cancelPublish.isPending} onClick={() => cancelPublish.mutate(post.id, { onSuccess: () => toast.success("Publicação cancelada"), onError: (e) => toast.error(errMsg(e)) })}>Cancelar</Button>
+        </div>
+      )}
+      {status === "publishing" && <p className="inline-flex items-center gap-2 text-sm text-sky-700 dark:text-sky-300"><Loader2 className="h-4 w-4 animate-spin" />Publicando no {targetsText(post.publish_targets)}… pode levar alguns minutos em vídeos</p>}
+      {status === "failed" && (
+        <div className="space-y-1 rounded border border-red-300 bg-red-50 p-2 text-sm text-red-800 dark:border-red-900 dark:bg-red-950/30 dark:text-red-300">
+          <p className="flex items-start gap-1.5"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />{post.publish_error}</p>
+          {Object.keys(done).length > 0 && <p className="text-xs">Já saiu no {targetsText(Object.keys(done) as PublishTarget[])}: tentar de novo não repete.</p>}
+        </div>
+      )}
+      {status !== "queued" && status !== "publishing" && (
+        <>
+          <div className="flex flex-wrap gap-3">
+            {available.map((t) => (
+              <label key={t} className="flex cursor-pointer items-center gap-2 text-sm">
+                <Checkbox checked={targets.includes(t)} onCheckedChange={(v) => setTargets((s) => (v ? [...new Set([...s, t])] : s.filter((x) => x !== t)))} />
+                {t === "instagram" ? <Instagram className="h-4 w-4 text-pink-600" /> : <Facebook className="h-4 w-4 text-blue-600" />}
+                <span className="truncate">{acc?.[t]?.name}</span>
+                {done[t] && <span className="text-[11px] text-emerald-600">já publicado</span>}
+              </label>
+            ))}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" disabled={!targets.length || publish.isPending} onClick={() => go(null)}>
+              {publish.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Rocket className="mr-2 h-4 w-4" />}{status === "failed" ? "Tentar de novo agora" : "Publicar agora"}
+            </Button>
+            <span className="text-xs text-muted-foreground">ou</span>
+            <Input type="datetime-local" value={at} onChange={(e) => setAt(e.target.value)} className="h-8 w-auto" aria-label="Data da publicação" />
+            <Button size="sm" variant="outline" disabled={!targets.length || !at || publish.isPending} onClick={() => go(new Date(at).toISOString())}>
+              <CalendarCheck className="mr-2 h-4 w-4" />Agendar
+            </Button>
+            {status === "failed" && (
+              <Button size="sm" variant="ghost" onClick={() => cancelPublish.mutate(post.id, { onError: (e) => toast.error(errMsg(e)) })}>Desistir</Button>
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
 
 function ReadyPanel({ board, post }: { board: Board; post: SocialPost }) {
   const { move } = useSocialPostMutations(board.id);
@@ -189,6 +263,7 @@ function ReadyPanel({ board, post }: { board: Board; post: SocialPost }) {
           </Button>
         </div>
       )}
+      {(stage === "to_schedule" || stage === "scheduled") && !post.media_purged_at && <PublishBox board={board} post={post} />}
       {stage === "to_schedule" && (
         <Button size="sm" className="bg-emerald-600 hover:bg-emerald-700" disabled={move.isPending}
           onClick={() => move.mutate({ id: post.id, stage: "scheduled" }, { onSuccess: () => toast.success("Marcado como agendado"), onError: (e) => toast.error(errMsg(e)) })}>
@@ -200,7 +275,7 @@ function ReadyPanel({ board, post }: { board: Board; post: SocialPost }) {
           <p className="flex items-center gap-1 text-xs text-emerald-800 dark:text-emerald-300">
             <CalendarCheck className="h-3.5 w-3.5" />Agendado por {post.scheduled_done_by_name || "alguém da equipe"} em {when(post.scheduled_done_at)}
           </p>
-          <p className="text-sm font-medium">Foi postado?</p>
+          <p className="text-sm font-medium">{post.publish_status ? "Ou, se postou por fora:" : "Foi postado?"}</p>
           <div className="flex flex-wrap gap-2">
             <Input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="Link do post (opcional)" className="h-8 max-w-xs bg-background" />
             <Button size="sm" disabled={move.isPending}
@@ -214,7 +289,11 @@ function ReadyPanel({ board, post }: { board: Board; post: SocialPost }) {
       {stage === "published" && (
         <p className="flex flex-wrap items-center gap-2 text-xs text-emerald-800 dark:text-emerald-300">
           <Check className="h-3.5 w-3.5" />Publicado em {when(post.published_at)}
-          {post.published_url && <a href={post.published_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 underline">ver post<ExternalLink className="h-3 w-3" /></a>}
+          {post.publish_result && Object.keys(post.publish_result).length > 0
+            ? (Object.entries(post.publish_result) as [PublishTarget, { permalink: string | null }][]).map(([t, r]) => r.permalink && (
+                <a key={t} href={r.permalink} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 underline">ver no {TARGET_LABEL[t]}<ExternalLink className="h-3 w-3" /></a>
+              ))
+            : post.published_url && <a href={post.published_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 underline">ver post<ExternalLink className="h-3 w-3" /></a>}
         </p>
       )}
       {ids.length > 1 && !post.media_purged_at && (
@@ -618,6 +697,9 @@ function KanbanCard({ post, client, onOpen, onDragStart }: { post: SocialPost; c
           {post.assigned_name && <span className="inline-flex items-center gap-0.5"><User className="h-3 w-3" />{post.assigned_name.split(" ")[0]}</span>}
           {post.version > 1 && <span>v{post.version}</span>}
         </div>
+        {post.publish_status === "queued" && <p className="inline-flex items-center gap-0.5 text-[11px] text-sky-700 dark:text-sky-300"><Rocket className="h-3 w-3" />Publica {when(post.publish_at)}</p>}
+        {post.publish_status === "publishing" && <p className="inline-flex items-center gap-0.5 text-[11px] text-sky-700 dark:text-sky-300"><Loader2 className="h-3 w-3 animate-spin" />Publicando…</p>}
+        {post.publish_status === "failed" && <p className="inline-flex items-center gap-0.5 text-[11px] font-medium text-red-600"><AlertTriangle className="h-3 w-3" />Não publicou</p>}
       </div>
     </button>
   );

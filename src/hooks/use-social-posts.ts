@@ -104,6 +104,15 @@ export function useSocialPostMutations(boardId: string | null) {
         api<{ created: number }>(`/api/social-posts/boards/${boardId}/plan`, { method: "POST", body, auth: true }),
       onSuccess: done,
     }),
+    publish: useMutation({
+      mutationFn: ({ id, ...body }: { id: string; targets: PublishTarget[]; at?: string | null }) =>
+        api<SocialPost>(`/api/social-posts/posts/${id}/publish`, { method: "POST", body, auth: true }),
+      onSuccess: done,
+    }),
+    cancelPublish: useMutation({
+      mutationFn: (id: string) => api<SocialPost>(`/api/social-posts/posts/${id}/publish/cancel`, { method: "POST", auth: true }),
+      onSuccess: done,
+    }),
     purge: useMutation({
       mutationFn: (id: string) => api<{ freed_bytes: number }>(`/api/social-posts/posts/${id}/purge-media`, { method: "POST", auth: true }),
       onSuccess: () => { done(); qc.invalidateQueries({ queryKey: ["social-storage-candidates"] }); },
@@ -168,8 +177,31 @@ export function useOrgStorage(orgId: string | null) {
   return { ...q, set };
 }
 
+export type PublishTarget = "instagram" | "facebook";
+export type PublishAccount = { id: string; kind: "instagram_account" | "facebook_page"; external_name: string | null; external_id: string };
+
+/** Contas ligadas a um cliente (o que o botão Publicar pode usar) */
+export function useBoardPublishAccounts(boardId: string | null | undefined) {
+  return useQuery({
+    queryKey: ["social-publish-accounts", boardId],
+    queryFn: () => api<{ instagram: { id: string; name: string } | null; facebook: { id: string; name: string } | null }>(`/api/social-posts/boards/${boardId}/publish-accounts`, { auth: true }),
+    enabled: !!boardId,
+    staleTime: 60000,
+  });
+}
+
+/** Instagram e Páginas conectados na empresa */
+export function useOrgPublishAccounts(enabled: boolean) {
+  return useQuery({
+    queryKey: ["social-org-publish-accounts"],
+    queryFn: () => api<{ accounts: PublishAccount[] }>(`/api/social-posts/publish-accounts`, { auth: true }),
+    enabled,
+  });
+}
+
 export type SocialClient = {
   id: string; name: string; client_name: string | null; social_enabled: boolean; social_handle: string | null;
+  social_ig_page_pk?: string | null; social_fb_page_pk?: string | null; social_ig_name?: string | null; social_fb_name?: string | null;
   client_logo_url: string | null; client_portal_enabled: boolean; post_count: number;
 };
 export type SocialOverview = {
@@ -192,10 +224,11 @@ export function useSocialOverview(boardId: string | null, mine: boolean) {
 export function useSocialClientToggle() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ boardId, ...body }: { boardId: string; enabled?: boolean; handle?: string; client_name?: string }) =>
+    mutationFn: ({ boardId, ...body }: { boardId: string; enabled?: boolean; handle?: string; client_name?: string; instagram_asset_id?: string | null; facebook_asset_id?: string | null }) =>
       api(`/api/social-posts/boards/${boardId}/social`, { method: "PUT", body, auth: true }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["social-overview"] });
+      qc.invalidateQueries({ queryKey: ["social-publish-accounts"] });
       qc.invalidateQueries({ queryKey: ["task-boards"] });
     },
   });
