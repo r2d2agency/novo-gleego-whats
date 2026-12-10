@@ -8,7 +8,8 @@ import { cn } from "@/lib/utils";
 import { api } from "@/lib/api";
 import { toast } from "sonner";
 import { Check, ChevronLeft, ChevronRight, Loader2, Pencil, Plus, ThumbsDown } from "lucide-react";
-import { InstagramPreview, PostThumb, SocialPost, SocialProfile, SocialStatus, StatusPill, mediaUrl } from "./InstagramPreview";
+import { InstagramPreview, PostThumb, SocialPost, SocialProfile, SocialStatus, StatusPill, isVideo, mediaUrl } from "./InstagramPreview";
+import { ImageMark, ImageMarks, filledMarks } from "./ImageMarks";
 
 type SocialData = { profile: SocialProfile; posts: SocialPost[]; counts: Record<SocialStatus, number> & { total: number } };
 type Tab = "pending" | "all";
@@ -134,8 +135,12 @@ function PostDialog({ token, post, profile, onClose, onPrev, onNext, onAnswered 
   const [note, setNote] = useState("");
   const [name, setName] = useState(() => localStorage.getItem(NAME_KEY) || "");
   const [sending, setSending] = useState(false);
+  const [marks, setMarks] = useState<ImageMark[]>([]);
   const hasName = !!localStorage.getItem(NAME_KEY);
-  useEffect(() => { setMode(null); setNote(""); }, [post?.id]);
+  useEffect(() => { setMode(null); setNote(""); setMarks([]); }, [post?.id]);
+  // Dá para marcar na imagem quando o post tem alguma foto
+  const canMark = !!post && post.media.some((m) => !isVideo(m));
+  const filled = filledMarks(marks);
 
   const answer = async (decision: "approve" | "changes" | "reject") => {
     if (!post) return;
@@ -143,7 +148,10 @@ function PostDialog({ token, post, profile, onClose, onPrev, onNext, onAnswered 
     setSending(true);
     try {
       await api(`/api/task-portal/${token}/social/${post.id}/answer`, {
-        method: "POST", auth: false, body: { decision, note: decision === "approve" ? undefined : note, author_name: name, device: deviceInfo() },
+        method: "POST", auth: false, body: {
+          decision, note: decision === "approve" ? undefined : note, author_name: name, device: deviceInfo(),
+          marks: decision === "approve" ? undefined : filled.map(({ id, media, x, y, text }) => ({ id, media, x, y, text })),
+        },
       });
       localStorage.setItem(NAME_KEY, name.trim());
       toast.success(decision === "approve" ? "Post aprovado!" : decision === "changes" ? "Ajuste enviado para a equipe" : "Post reprovado. A equipe foi avisada.");
@@ -170,6 +178,12 @@ function PostDialog({ token, post, profile, onClose, onPrev, onNext, onAnswered 
               </span>
             </div>
 
+            {mode !== null && canMark ? (
+              <ImageMarks
+                media={post.media} marks={marks} onChange={setMarks} canAdd author={name}
+                hint="Toque na imagem no ponto que quer mudar e escreva a nota."
+              />
+            ) : (
             <div className="relative">
               <InstagramPreview post={post} profile={profile} />
               {onPrev && (
@@ -183,6 +197,7 @@ function PostDialog({ token, post, profile, onClose, onPrev, onNext, onAnswered 
                 </button>
               )}
             </div>
+            )}
 
             {post.scheduled_for && (
               <p className="text-center text-xs text-muted-foreground">
@@ -204,12 +219,13 @@ function PostDialog({ token, post, profile, onClose, onPrev, onNext, onAnswered 
                 ) : (
                   <div className="space-y-2">
                     <p className="text-sm font-medium">{mode === "changes" ? "O que precisa ajustar?" : "Por que reprovou?"}</p>
+                    {canMark && <p className="text-xs text-muted-foreground">Escreva aqui ou marque os pontos direto na imagem acima.</p>}
                     <Textarea
                       autoFocus rows={4} value={note} onChange={(e) => setNote(e.target.value)} maxLength={5000}
                       placeholder={mode === "changes" ? "Ex: trocar a foto 2 e corrigir o preço na legenda" : "Ex: não combina com a campanha deste mês"}
                     />
                     <div className="flex gap-2">
-                      <Button onClick={() => answer(mode)} disabled={sending || !note.trim()} className={mode === "reject" ? "bg-red-600 hover:bg-red-700" : undefined}>
+                      <Button onClick={() => answer(mode)} disabled={sending || (!note.trim() && !filled.length)} className={mode === "reject" ? "bg-red-600 hover:bg-red-700" : undefined}>
                         {sending && <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />}{mode === "changes" ? "Enviar ajuste" : "Reprovar post"}
                       </Button>
                       <Button variant="ghost" onClick={() => setMode(null)}>Voltar</Button>
@@ -221,6 +237,12 @@ function PostDialog({ token, post, profile, onClose, onPrev, onNext, onAnswered 
               <div className="space-y-1 rounded-lg border p-3 text-sm">
                 <p><b>{post.answered_by_name}</b> <span className="text-muted-foreground">respondeu em {post.answered_at ? new Date(post.answered_at).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : ""}</span></p>
                 {post.client_note && <p className="whitespace-pre-wrap">"{post.client_note}"</p>}
+                {!!post.marks?.length && (
+                  <div className="pt-2">
+                    <p className="mb-2 text-xs font-medium text-muted-foreground">Notas na imagem</p>
+                    <ImageMarks media={post.media} marks={post.marks} />
+                  </div>
+                )}
                 {post.status !== "approved" && <p className="text-xs text-muted-foreground">A equipe vai mandar uma nova versão aqui.</p>}
               </div>
             )}

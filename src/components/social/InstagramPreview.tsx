@@ -9,6 +9,7 @@ import {
 export type SocialFormat = "image" | "carousel" | "reels";
 export type SocialStatus = "pending" | "approved" | "changes_requested" | "rejected";
 export type SocialMedia = { id?: string; url: string; mimetype?: string | null };
+export type SocialMark = { id: string; media: number; x: number; y: number; text: string; by: "client" | "team"; author?: string | null; at?: string; done?: boolean };
 export type SocialProfile = { name: string; handle: string; avatar_url?: string | null };
 export type SocialStage =
   | "requested" | "creating" | "internal_review" | "ready_for_client" | "client_review"
@@ -27,7 +28,8 @@ export type SocialPost = {
   stage?: SocialStage; title?: string | null; brief?: string | null; assigned_to?: string | null; assigned_name?: string | null;
   requested_by_client?: string | null; internal_note?: string | null; sent_to_client_at?: string | null;
   published_at?: string | null; published_url?: string | null; media_purged_at?: string | null; stage_changed_at?: string | null;
-  history?: { version: number; caption: string | null; media: SocialMedia[]; status: SocialStatus | null; client_note: string | null; answered_by_name: string | null; answered_at: string | null }[];
+  history?: { version: number; caption: string | null; media: SocialMedia[]; status: SocialStatus | null; client_note: string | null; answered_by_name: string | null; answered_at: string | null; marks?: SocialMark[] }[];
+  marks?: SocialMark[];
   events?: SocialEvent[];
 };
 

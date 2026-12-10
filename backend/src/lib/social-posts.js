@@ -126,6 +126,9 @@ export function ensureSocialSchema() {
           created_at TIMESTAMPTZ DEFAULT NOW()
         )`,
         `ALTER TABLE social_post_versions ADD COLUMN IF NOT EXISTS size_bytes BIGINT DEFAULT 0`,
+        // Notas marcadas em cima da arte (do cliente e da equipe), por versão
+        `ALTER TABLE social_posts ADD COLUMN IF NOT EXISTS marks JSONB NOT NULL DEFAULT '[]'`,
+        `ALTER TABLE social_post_versions ADD COLUMN IF NOT EXISTS marks JSONB`,
         `CREATE INDEX IF NOT EXISTS idx_social_post_versions_post ON social_post_versions(post_id)`,
         // Registro de tudo que acontece com o post (auditoria)
         `CREATE TABLE IF NOT EXISTS social_post_events (
@@ -260,13 +263,14 @@ export function postFields(withHistory) {
   return `p.id, p.board_id, p.format, p.caption, p.scheduled_for, p.status, p.client_note, p.answered_by_name, p.answered_at,
             p.version, p.created_at, p.updated_at, p.scheduled_done_at, p.stage, p.title, p.brief, p.assigned_to,
             p.requested_by_client, p.internal_note, p.sent_to_client_at, p.published_at, p.published_url, p.media_purged_at,
-            p.stage_changed_at,
+            p.stage_changed_at, p.marks,
             (SELECT u.name FROM users u WHERE u.id = p.scheduled_done_by) AS scheduled_done_by_name,
             (SELECT u.name FROM users u WHERE u.id = p.assigned_to) AS assigned_name,
             COALESCE((SELECT json_agg(json_build_object('id', m.id, 'url', m.url, 'mimetype', m.mimetype, 'size', m.size_bytes) ORDER BY m.position)
                         FROM social_post_media m WHERE m.post_id = p.id), '[]') AS media
             ${withHistory ? `, COALESCE((SELECT json_agg(json_build_object('version', v.version, 'caption', v.caption, 'media', v.media,
-                 'status', v.status, 'client_note', v.client_note, 'answered_by_name', v.answered_by_name, 'answered_at', v.answered_at)
+                 'status', v.status, 'client_note', v.client_note, 'answered_by_name', v.answered_by_name, 'answered_at', v.answered_at,
+                 'marks', COALESCE(v.marks, '[]'::jsonb))
                  ORDER BY v.version DESC) FROM social_post_versions v WHERE v.post_id = p.id), '[]') AS history,
                COALESCE((SELECT json_agg(json_build_object('id', e.id, 'version', e.version, 'action', e.action, 'from', e.from_stage,
                  'to', e.to_stage, 'note', e.note, 'actor', COALESCE(e.actor_name, eu.name), 'client_name', e.client_name, 'ip', e.ip,
@@ -274,6 +278,38 @@ export function postFields(withHistory) {
                  'extra', e.extra, 'at', e.created_at) ORDER BY e.created_at)
                  FROM social_post_events e LEFT JOIN users eu ON eu.id = e.actor_user_id WHERE e.post_id = p.id), '[]') AS events` : ''}`;
 }
+
+/**
+ * Notas marcadas na arte: um ponto (x, y de 0 a 1) numa imagem do post, com o texto.
+ * by = 'client' (veio pelo link, faz parte da resposta) ou 'team' (interna, o cliente não vê).
+ */
+export const MAX_MARKS = 30;
+export function cleanMarks(list, mediaCount, { by, author }) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const m of list) {
+    if (out.length >= MAX_MARKS) break;
+    if (!m || typeof m !== 'object') continue;
+    const media = Number(m.media);
+    const x = Number(m.x);
+    const y = Number(m.y);
+    const txt = String(m.text ?? '').trim().slice(0, 500);
+    if (!Number.isInteger(media) || media < 0 || media >= mediaCount) continue;
+    if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1) || !txt) continue;
+    let id = typeof m.id === 'string' && /^[A-Za-z0-9_-]{4,40}$/.test(m.id) ? m.id : crypto.randomUUID().slice(0, 8);
+    if (seen.has(id)) id = crypto.randomUUID().slice(0, 8);
+    seen.add(id);
+    out.push({
+      id, media, x: Math.round(x * 10000) / 10000, y: Math.round(y * 10000) / 10000, text: txt,
+      by, author: author ? String(author).slice(0, 120) : null, at: new Date().toISOString(), done: m.done === true,
+    });
+  }
+  return out;
+}
+
+/** O cliente só vê as notas que ele mesmo marcou */
+export const clientMarks = (marks) => (Array.isArray(marks) ? marks.filter((m) => m.by === 'client') : []);
 
 export async function socialCounts(boardId, { clientOnly = false } = {}) {
   await ensureSocialSchema();

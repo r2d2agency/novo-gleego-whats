@@ -6,7 +6,7 @@ import multer from 'multer';
 import { query } from '../db.js';
 import { logError } from '../logger.js';
 import { ensureTaskTypesSchema, listTaskTypes, validTaskTypeId } from '../lib/task-types.js';
-import { ensureSocialSchema, loadPosts, socialCounts, logEvent, contentHash, clientIp, parseUserAgent } from '../lib/social-posts.js';
+import { ensureSocialSchema, loadPosts, socialCounts, logEvent, contentHash, clientIp, parseUserAgent, cleanMarks, clientMarks } from '../lib/social-posts.js';
 
 /**
  * Portal do cliente do Gestor de Tarefas (público, pelo link do quadro).
@@ -335,7 +335,7 @@ router.get('/:token/social', async (req, res) => {
       socialCounts(board.id, { clientOnly: true }),
     ]);
     // O cliente não vê anotações internas nem quem é o responsável
-    const safe = posts.map(({ internal_note, assigned_to, assigned_name, brief, ...p }) => p);
+    const safe = posts.map(({ internal_note, assigned_to, assigned_name, brief, marks, ...p }) => ({ ...p, marks: clientMarks(marks) }));
     res.json({ profile: socialProfile(board), posts: safe, counts });
   } catch (error) {
     logError('[task-portal] social list', error);
@@ -374,14 +374,21 @@ router.post('/:token/social/:id/answer', async (req, res) => {
     const name = clean(req.body?.author_name, 120);
     const note = clean(req.body?.note, 5000);
     if (!name) return res.status(400).json({ error: 'Informe seu nome' });
-    if (decision !== 'approve' && !note) return res.status(400).json({ error: 'Escreva o motivo' });
+    // Notas marcadas na imagem contam como motivo
+    let marks = [];
+    if (decision !== 'approve' && Array.isArray(req.body?.marks) && req.body.marks.length) {
+      const n = (await query(`SELECT COUNT(*)::int AS n FROM social_post_media WHERE post_id = $1`, [req.params.id])).rows[0].n;
+      marks = cleanMarks(req.body.marks, n, { by: 'client', author: name });
+    }
+    if (decision !== 'approve' && !note && !marks.length) return res.status(400).json({ error: 'Escreva o motivo ou marque na imagem' });
     const stage = decision === 'approve' ? 'to_schedule' : 'adjust';
     const r = await query(
       `UPDATE social_posts SET status = $3, client_note = $4, answered_by_name = $5, answered_at = NOW(),
-              stage = $6, stage_changed_at = NOW(), updated_at = NOW()
+              stage = $6, stage_changed_at = NOW(), updated_at = NOW(),
+              marks = (SELECT COALESCE(jsonb_agg(m), '[]'::jsonb) FROM jsonb_array_elements(COALESCE(marks, '[]'::jsonb)) m WHERE m->>'by' <> 'client') || $7::jsonb
         WHERE id = $1 AND board_id = $2 AND archived_at IS NULL AND status = 'pending' AND stage = 'client_review'
         RETURNING *`,
-      [req.params.id, board.id, map[decision], note || null, name, stage]
+      [req.params.id, board.id, map[decision], note || null, name, stage, JSON.stringify(marks)]
     );
     const post = r.rows[0];
     if (!post) return res.status(400).json({ error: 'Este post não está aguardando aprovação' });
@@ -390,13 +397,15 @@ router.post('/:token/social/:id/answer', async (req, res) => {
     await logEvent(post.id, { approve: 'client_approved', changes: 'client_changes', reject: 'client_rejected' }[decision], {
       version: post.version, from: 'client_review', to: stage, note: note || null,
       actorName: name, clientName: board.client_name || board.name, hash: contentHash(post, media), ...dev,
+      ...(marks.length ? { extra: { ...dev.extra, marks: marks.map(({ media: i, x, y, text }) => ({ media: i, x, y, text })) } } : {}),
     });
     const label = { approve: 'aprovou', changes: 'pediu ajuste em', reject: 'reprovou' }[decision];
     const caption = post.title || String(post.caption || '').split(/\r?\n/)[0].slice(0, 60) || 'um post';
-    notifyTeam(board, { id: null, assigned_to: post.assigned_to }, `${name} ${label} "${caption}"`, note || 'Pronto para agendar');
+    const marksText = marks.length ? `${marks.length} nota(s) marcada(s) na imagem` : '';
+    notifyTeam(board, { id: null, assigned_to: post.assigned_to }, `${name} ${label} "${caption}"`, [note, marksText].filter(Boolean).join(' · ') || 'Pronto para agendar');
     const [out] = await loadPosts(board.id, { ids: [post.id], clientOnly: true });
-    const { internal_note, assigned_to, assigned_name, brief, ...safe } = out;
-    res.json(safe);
+    const { internal_note, assigned_to, assigned_name, brief, marks: allMarks, ...safe } = out;
+    res.json({ ...safe, marks: clientMarks(allMarks) });
   } catch (error) {
     logError('[task-portal] social answer', error);
     res.status(500).json({ error: 'Erro ao registrar a resposta' });

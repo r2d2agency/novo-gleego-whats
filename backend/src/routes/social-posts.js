@@ -7,7 +7,7 @@ import { logError } from '../logger.js';
 import { getUserOrg, canManage } from './task-boards.js';
 import {
   ensureSocialSchema, loadPosts, socialCounts, saveMedia, validateMedia, stageNeedsMedia, logEvent, contentHash,
-  storageUsage, purgePostMedia, autoCleanup, fileSize, postFields, MOVES, STAGES, STAGE_LABEL, socialModuleEnabled,
+  storageUsage, purgePostMedia, autoCleanup, fileSize, postFields, MOVES, STAGES, STAGE_LABEL, socialModuleEnabled, cleanMarks,
 } from '../lib/social-posts.js';
 import { notifyBoardClient } from '../lib/task-client-events.js';
 
@@ -365,11 +365,11 @@ router.put('/posts/:id', async (req, res) => {
     }
     if (newVersion) {
       await query(
-        `INSERT INTO social_post_versions (post_id, version, format, caption, media, status, client_note, answered_by_name, answered_at, size_bytes)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+        `INSERT INTO social_post_versions (post_id, version, format, caption, media, status, client_note, answered_by_name, answered_at, size_bytes, marks)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
         [post.id, post.version, post.format, post.caption, JSON.stringify(currentMedia.map(({ url, mimetype }) => ({ url, mimetype }))),
          post.status, post.client_note, post.answered_by_name, post.answered_at,
-         currentMedia.reduce((s, m) => s + Number(m.size_bytes || 0), 0)]
+         currentMedia.reduce((s, m) => s + Number(m.size_bytes || 0), 0), JSON.stringify(post.marks || [])]
       );
     }
     const sets = ['format = $2', 'updated_at = NOW()'];
@@ -380,7 +380,7 @@ router.put('/posts/:id', async (req, res) => {
     if (b.brief !== undefined) set('brief', text(b.brief, 5000));
     if (b.scheduled_for !== undefined) set('scheduled_for', cleanDate(b.scheduled_for));
     if (assignee !== undefined) set('assigned_to', assignee);
-    if (newVersion) sets.push('version = version + 1', 'status = NULL', 'client_note = NULL', 'answered_by_name = NULL', 'answered_at = NULL');
+    if (newVersion) sets.push('version = version + 1', `marks = '[]'`, 'status = NULL', 'client_note = NULL', 'answered_by_name = NULL', 'answered_at = NULL');
     if (reopen) sets.push(`stage = 'internal_review'`, 'stage_changed_at = NOW()', 'scheduled_done_at = NULL', 'scheduled_done_by = NULL');
     await query(`UPDATE social_posts SET ${sets.join(', ')} WHERE id = $1`, params);
     if (media) await saveMedia(post.id, media);
@@ -394,6 +394,47 @@ router.put('/posts/:id', async (req, res) => {
     res.json(await full(board.id, post.id));
   } catch (error) {
     logError('[social] update', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/**
+ * Notas na arte (lado da equipe). Recebe a lista inteira:
+ * - as notas do cliente não mudam de texto nem de lugar, só podem ser marcadas como resolvidas;
+ * - as da equipe podem ser criadas, editadas e apagadas.
+ */
+router.put('/posts/:id/marks', async (req, res) => {
+  try {
+    const ctx = await postFor(req, res);
+    if (!ctx) return;
+    const { post, board } = ctx;
+    if (!Array.isArray(req.body?.marks)) return res.status(400).json({ error: 'Envie as notas' });
+    const body = req.body.marks.filter((m) => m && typeof m === 'object');
+    const current = Array.isArray(post.marks) ? post.marks : [];
+    const sent = new Map(body.filter((m) => typeof m.id === 'string').map((m) => [m.id, m]));
+    const fromClient = current.filter((m) => m.by === 'client')
+      .map((m) => ({ ...m, done: sent.has(m.id) ? sent.get(m.id).done === true : m.done === true }));
+    const clientIds = new Set(fromClient.map((m) => m.id));
+    const oldTeam = new Map(current.filter((m) => m.by === 'team').map((m) => [m.id, m]));
+    const mediaCount = (await query(`SELECT COUNT(*)::int AS n FROM social_post_media WHERE post_id = $1`, [post.id])).rows[0].n;
+    const who = await actorName(req.userId);
+    const team = cleanMarks(body.filter((m) => !clientIds.has(m.id)), mediaCount, { by: 'team', author: who })
+      .slice(0, Math.max(0, 50 - fromClient.length))
+      .map((m) => {
+        const old = oldTeam.get(m.id);
+        return old ? { ...m, author: old.author, at: old.at } : m;
+      });
+    const added = team.filter((m) => !oldTeam.has(m.id)).length;
+    await query(`UPDATE social_posts SET marks = $2, updated_at = NOW() WHERE id = $1`, [post.id, JSON.stringify([...fromClient, ...team])]);
+    if (added) {
+      await logEvent(post.id, 'team_marks', { version: post.version, userId: req.userId, actorName: who, note: `${added} nota(s) na arte` });
+      if (post.assigned_to && post.assigned_to !== req.userId) {
+        await push([post.assigned_to], 'Notas na arte', `${who} marcou ${added} nota(s) em "${post.title || 'um post'}"`, { board_id: board.id });
+      }
+    }
+    res.json(await full(board.id, post.id));
+  } catch (error) {
+    logError('[social] marks', error);
     res.status(500).json({ error: error.message });
   }
 });

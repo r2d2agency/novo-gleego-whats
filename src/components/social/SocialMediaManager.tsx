@@ -19,10 +19,13 @@ import {
   InstagramPreview, PostThumb, SocialEvent, SocialFormat, SocialMedia, SocialPost, SocialProfile, SocialStage, StatusPill,
   STAGE_COLOR, STAGE_LABEL, STAGES, isVideo, mediaUrl,
 } from "./InstagramPreview";
+import { ImageMark, ImageMarks, filledMarks, openMarks } from "./ImageMarks";
+import { api } from "@/lib/api";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft, ArrowRight, CalendarCheck, CalendarDays, CalendarPlus, Check, Clapperboard, ClipboardCopy, Copy, Download,
   ExternalLink, HardDrive, History, ImageIcon, KanbanSquare, LayoutGrid, Loader2, Monitor, Plus, Send, ShieldCheck,
-  Smartphone, Tablet, Trash2, Upload, User, X,
+  MapPin, Smartphone, Tablet, Trash2, Upload, User, X,
 } from "lucide-react";
 
 export type Member = { user_id: string; name: string };
@@ -92,6 +95,7 @@ const ACTION_LABEL: Record<string, string> = {
   new_version: "Nova versão",
   edited: "Editou",
   assigned: "Trocou o responsável",
+  team_marks: "Marcou notas na arte",
   media_purged: "Apagou os arquivos (espaço)",
   planned: "Virou calendário",
   deleted: "Excluiu",
@@ -231,6 +235,65 @@ function ReadyPanel({ board, post }: { board: Board; post: SocialPost }) {
 }
 
 // ---------------- Ações da etapa ----------------
+
+/** Notas na arte: as do cliente (laranja) e as da equipe (roxo, o cliente não vê) */
+function MarksPanel({ post }: { post: SocialPost }) {
+  const qc = useQueryClient();
+  const { user } = useAuth();
+  const saved = useMemo(() => (post.marks || []) as ImageMark[], [post.marks]);
+  const [marks, setMarks] = useState<ImageMark[]>(saved);
+  const [open, setOpen] = useState(saved.length > 0);
+  const [saving, setSaving] = useState(false);
+  const savedKey = JSON.stringify(saved);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => setMarks(saved), [savedKey]);
+  const images = post.media.some((m) => !isVideo(m));
+  if (!images) return null;
+  const dirty = JSON.stringify(filledMarks(marks).map(({ id, x, y, text, done }) => [id, x, y, text, !!done]))
+    !== JSON.stringify(saved.map(({ id, x, y, text, done }) => [id, x, y, text, !!done]));
+  const pending = openMarks(saved);
+
+  const save = async () => {
+    setSaving(true);
+    try {
+      await api(`/api/social-posts/posts/${post.id}/marks`, { method: "PUT", auth: true, body: { marks: filledMarks(marks) } });
+      toast.success("Notas salvas");
+      ["social-posts", "social-mine", "social-overview"].forEach((k) => qc.invalidateQueries({ queryKey: [k] }));
+    } catch (e) {
+      toast.error(errMsg(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="space-y-3 rounded-lg border p-3">
+      <button type="button" onClick={() => setOpen(!open)} className="flex w-full items-center justify-between gap-2 text-left">
+        <span className="flex items-center gap-2 text-sm font-medium">
+          <MapPin className="h-4 w-4" />Notas na arte
+          {pending > 0 && <span className="rounded-full bg-orange-500 px-1.5 text-[10px] font-bold text-white">{pending} abertas</span>}
+        </span>
+        <span className="text-xs text-muted-foreground">{open ? "Fechar" : saved.length ? "Ver" : "Marcar na arte"}</span>
+      </button>
+      {open && (
+        <>
+          <ImageMarks
+            media={post.media} marks={marks} onChange={setMarks} canAdd newBy="team" author={user?.name}
+            isEditable={(m) => m.by === "team"} showDone
+            hint="Clique na imagem para deixar uma nota para a equipe. O cliente não vê as notas roxas."
+          />
+          <div className="flex items-center gap-2">
+            <Button size="sm" onClick={save} disabled={saving || !dirty}>
+              {saving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}Salvar notas
+            </Button>
+            {dirty && <Button size="sm" variant="ghost" onClick={() => setMarks(saved)}>Desfazer</Button>}
+            <span className="text-[11px] text-muted-foreground"><span className="text-orange-600">●</span> cliente <span className="ml-1 text-violet-600">●</span> equipe</span>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
 
 function StageActions({ board, post, members, onDone }: { board: Board; post: SocialPost; members: Member[]; onDone: () => void }) {
   const { move } = useSocialPostMutations(board.id);
@@ -372,6 +435,7 @@ function Editor({ board, post, members, onClose }: { board: Board; post: SocialP
             <p className="text-xs text-muted-foreground">Ao mudar a arte ou a legenda, vira a versão {post.version + 1}.</p>
           </div>
         )}
+        {post && post.media.length > 0 && <MarksPanel post={post} />}
         {post && (stage === "to_schedule" || stage === "scheduled" || stage === "published") && <ReadyPanel board={board} post={post} />}
         {post?.requested_by_client && stage === "requested" && (
           <p className="text-xs text-muted-foreground">Pedido do cliente por <b>{post.requested_by_client}</b> em {when(post.created_at)}</p>
@@ -486,6 +550,7 @@ function Editor({ board, post, members, onClose }: { board: Board; post: SocialP
                 <div className="min-w-0 space-y-1">
                   <div className="flex flex-wrap items-center gap-2"><span className="font-medium">Versão {h.version}</span>{h.status && <StatusPill status={h.status} />}</div>
                   {h.client_note && <p className="break-words">"{h.client_note}" <span className="text-muted-foreground">({h.answered_by_name})</span></p>}
+                  {!!h.marks?.length && <p className="text-muted-foreground">{h.marks.length} nota(s) na arte: {h.marks.map((m, i) => `${i + 1}. ${m.text}`).join(" · ")}</p>}
                   {h.caption && <p className="line-clamp-2 break-words text-muted-foreground">{h.caption}</p>}
                 </div>
               </div>
@@ -525,6 +590,7 @@ function KanbanCard({ post, client, onOpen, onDragStart }: { post: SocialPost; c
         {client && <p className="truncate text-[10px] font-semibold uppercase tracking-wide text-primary">{client}</p>}
         <p className="line-clamp-2 text-xs font-medium">{postLabel(post)}</p>
         {post.stage === "adjust" && post.client_note && <p className="line-clamp-2 text-[11px] text-orange-700 dark:text-orange-400">Cliente: "{post.client_note}"</p>}
+        {openMarks(post.marks as ImageMark[]) > 0 && <p className="inline-flex items-center gap-0.5 text-[11px] text-orange-700 dark:text-orange-400"><MapPin className="h-3 w-3" />{openMarks(post.marks as ImageMark[])} nota(s) na arte</p>}
         {post.internal_note && post.stage === "creating" && <p className="line-clamp-2 text-[11px] text-orange-700 dark:text-orange-400">Voltou: "{post.internal_note}"</p>}
         {post.requested_by_client && post.stage === "requested" && <p className="text-[11px] text-muted-foreground">Pedido por {post.requested_by_client}</p>}
         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-muted-foreground">
