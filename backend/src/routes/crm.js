@@ -835,6 +835,7 @@ router.post('/companies/import', async (req, res) => {
     const result = await importCompanies({
       companies,
       updateExisting: req.body.update_existing === true,
+      duplicates: req.body.duplicates,
       canCreateSegments: canManage(org.role),
       organizationId: org.organization_id,
       userId: req.userId,

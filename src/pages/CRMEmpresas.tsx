@@ -30,7 +30,7 @@ export default function CRMEmpresas() {
   const [selectedCompanyForDeal, setSelectedCompanyForDeal] = useState<CRMCompany | null>(null);
 
   const { data: companies, isLoading } = useCRMCompanies();
-  const { importCompanies, deleteCompany } = useCRMCompanyMutations();
+  const { deleteCompany } = useCRMCompanyMutations();
   const { data: funnels } = useCRMFunnels();
   const { data: segments = [] } = useCRMSegments();
 
@@ -362,9 +362,6 @@ export default function CRMEmpresas() {
       <CompanyImportDialog
         open={importDialogOpen}
         onOpenChange={setImportDialogOpen}
-        onImport={async (companies, updateExisting) => {
-          await importCompanies.mutateAsync({ companies, update_existing: updateExisting });
-        }}
       />
 
       <DealFormDialog

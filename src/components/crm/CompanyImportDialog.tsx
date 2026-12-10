@@ -1,4 +1,8 @@
-import { Fragment, useState, useCallback } from "react";
+import { Fragment, useState, useCallback, useRef } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { Progress } from "@/components/ui/progress";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
+import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -36,16 +40,16 @@ import {
   Building2,
   Check,
   X,
+  Pause,
+  Play,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/contexts/AuthContext";
 import { useCRMSegments } from "@/hooks/use-crm-config";
 import { segmentKey } from "@/lib/segment-match";
 import { CompanyImportSegments, SegmentRow, buildSegmentRows, isSegmentRowPending } from "./CompanyImportSegments";
-import * as XLSX from "xlsx";
 
 interface ImportedCompany {
-  id: string;
   name: string;
   cnpj?: string;
   email?: string;
@@ -58,7 +62,6 @@ interface ImportedCompany {
   /** Texto da coluna de segmento na planilha */
   segment?: string;
   selected: boolean;
-  rawData: Record<string, string>;
 }
 
 interface ColumnMapping {
@@ -83,7 +86,33 @@ interface CompanyToImport extends Partial<Omit<ImportedCompany, "segment">> {
 interface CompanyImportDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onImport: (companies: CompanyToImport[], updateExisting: boolean) => Promise<void>;
+}
+
+/** Empresas por envio: pequeno o bastante para não pesar no banco, grande o bastante para ser rápido */
+const BATCH = 1000;
+/** Linhas mostradas na revisão (todas são importadas) */
+const PREVIEW = 200;
+type Duplicates = "skip" | "update";
+type Totals = { done: number; imported: number; updated: number; skipped: number; failed: number };
+type ImportState = {
+  total: number; totals: Totals; startedAt: number; status: "running" | "paused" | "error" | "done" | "cancelled"; error?: string;
+};
+const ZERO: Totals = { done: 0, imported: 0, updated: 0, skipped: 0, failed: 0 };
+const fmt = (n: number) => n.toLocaleString("pt-BR");
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Lê a planilha num worker (não trava a tela) */
+function readSpreadsheet(file: File): Promise<{ headers: string[]; rows: string[][] }> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL("../../workers/spreadsheet.worker.ts", import.meta.url), { type: "module" });
+    worker.onmessage = (e) => {
+      worker.terminate();
+      if (e.data?.ok) resolve({ headers: e.data.headers, rows: e.data.rows });
+      else reject(new Error(e.data?.error || "Erro ao ler a planilha"));
+    };
+    worker.onerror = (e) => { worker.terminate(); reject(new Error(e.message || "Erro ao ler a planilha")); };
+    file.arrayBuffer().then((buf) => worker.postMessage(buf, [buf]), reject);
+  });
 }
 
 // Field aliases for dynamic column detection
@@ -164,12 +193,17 @@ function normalizeValue(value: string, field: string): string {
 export function CompanyImportDialog({
   open,
   onOpenChange,
-  onImport,
 }: CompanyImportDialogProps) {
+  const qc = useQueryClient();
   const UNMAPPED_VALUE = "__unmapped__";
-  const [step, setStep] = useState<"upload" | "mapping" | "segments" | "preview">("upload");
+  const [step, setStep] = useState<"upload" | "mapping" | "segments" | "preview" | "importing">("upload");
   const [segmentRows, setSegmentRows] = useState<SegmentRow[]>([]);
-  const [updateExisting, setUpdateExisting] = useState(true);
+  const [duplicates, setDuplicates] = useState<Duplicates>("skip");
+  const [reading, setReading] = useState<string | null>(null);
+  const [headers, setHeaders] = useState<string[]>([]);
+  const [rawRows, setRawRows] = useState<string[][]>([]);
+  const [progress, setProgress] = useState<ImportState | null>(null);
+  const run = useRef<{ stop: boolean; next: number; payload: CompanyToImport[]; totals: Totals } | null>(null);
   const { user } = useAuth();
   const canCreateSegments = user?.is_superadmin || ["owner", "admin", "manager"].includes(user?.role || "");
   const { data: segments = [], isLoading: loadingSegments } = useCRMSegments();
@@ -177,8 +211,7 @@ export function CompanyImportDialog({
   const [columns, setColumns] = useState<string[]>([]);
   const [mapping, setMapping] = useState<ColumnMapping>({ name: "" });
   const [companies, setCompanies] = useState<ImportedCompany[]>([]);
-  const [isImporting, setIsImporting] = useState(false);
-  const [editingCompany, setEditingCompany] = useState<string | null>(null);
+  const [editingCompany, setEditingCompany] = useState<number | null>(null);
 
   const resetState = () => {
     setStep("upload");
@@ -186,67 +219,48 @@ export function CompanyImportDialog({
     setMapping({ name: "" });
     setCompanies([]);
     setSegmentRows([]);
-    setUpdateExisting(true);
-    setIsImporting(false);
+    setDuplicates("skip");
     setEditingCompany(null);
+    setHeaders([]);
+    setRawRows([]);
+    setProgress(null);
+    setReading(null);
+    run.current = null;
   };
 
+  const running = progress?.status === "running";
   const handleClose = () => {
+    if (running && !confirm("A importação está em andamento. Parar e fechar? O que já foi importado fica salvo.")) return;
+    if (run.current) run.current.stop = true;
+    if (progress && progress.totals.done > 0) {
+      qc.invalidateQueries({ queryKey: ["crm-companies"] });
+      qc.invalidateQueries({ queryKey: ["crm-segments"] });
+    }
     resetState();
     onOpenChange(false);
   };
 
-  const parseExcelFile = useCallback((file: File) => {
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      try {
-        const data = new Uint8Array(e.target?.result as ArrayBuffer);
-        const workbook = XLSX.read(data, { type: "array" });
-        const sheetName = workbook.SheetNames[0];
-        const worksheet = workbook.Sheets[sheetName];
-        const jsonData = XLSX.utils.sheet_to_json<Record<string, string>>(worksheet, {
-          header: 1,
-          raw: false,
-        });
-
-        if (jsonData.length < 2) {
-          alert("Arquivo vazio ou sem dados válidos");
-          return;
-        }
-
-        const headers = (jsonData[0] as unknown as string[]).map((h) => String(h || "").trim());
-        setColumns(headers.filter(Boolean));
-
-        // Auto-detect mapping using aliases
-        const autoMapping = detectColumnMapping(headers);
-        setMapping(autoMapping);
-
-        // Parse companies
-        const rows = jsonData.slice(1) as unknown as string[][];
-        const parsedCompanies: ImportedCompany[] = rows
-          .filter((row) => row && row.length > 0)
-          .map((row, index) => {
-            const rawData: Record<string, string> = {};
-            headers.forEach((header, i) => {
-              rawData[header] = String(row[i] || "").trim();
-            });
-            return {
-              id: `company-${index}`,
-              name: "",
-              selected: true,
-              rawData,
-            };
-          });
-
-        setCompanies(parsedCompanies);
-        setSegmentRows([]);
-        setStep("mapping");
-      } catch (error) {
-        console.error("Error parsing Excel:", error);
-        alert("Erro ao processar arquivo. Verifique o formato.");
+  const parseExcelFile = useCallback(async (file: File) => {
+    setReading(file.name);
+    try {
+      const { headers: hs, rows } = await readSpreadsheet(file);
+      if (!rows.length) {
+        alert("Arquivo vazio ou sem dados válidos");
+        return;
       }
-    };
-    reader.readAsArrayBuffer(file);
+      setHeaders(hs);
+      setColumns(hs.filter(Boolean));
+      setMapping(detectColumnMapping(hs));
+      setRawRows(rows);
+      setCompanies([]);
+      setSegmentRows([]);
+      setStep("mapping");
+    } catch (error) {
+      console.error("Error parsing Excel:", error);
+      alert("Erro ao processar arquivo. Verifique o formato.");
+    } finally {
+      setReading(null);
+    }
   }, []);
 
   const handleDrop = useCallback(
@@ -254,10 +268,10 @@ export function CompanyImportDialog({
       e.preventDefault();
       setIsDragging(false);
       const file = e.dataTransfer.files[0];
-      if (file && (file.name.endsWith(".xlsx") || file.name.endsWith(".xls"))) {
+      if (file && /\.(xlsx|xls|csv)$/i.test(file.name)) {
         parseExcelFile(file);
       } else {
-        alert("Por favor, envie um arquivo Excel (.xlsx ou .xls)");
+        alert("Por favor, envie um arquivo Excel (.xlsx, .xls) ou .csv");
       }
     },
     [parseExcelFile]
@@ -278,18 +292,24 @@ export function CompanyImportDialog({
       return;
     }
 
-    const mappedCompanies = companies.map((company) => ({
-      ...company,
-      name: company.rawData[mapping.name] || "Sem nome",
-      cnpj: mapping.cnpj ? normalizeValue(company.rawData[mapping.cnpj], "cnpj") : undefined,
-      email: mapping.email ? company.rawData[mapping.email]?.trim() : undefined,
-      phone: mapping.phone ? normalizeValue(company.rawData[mapping.phone], "phone") : undefined,
-      city: mapping.city ? company.rawData[mapping.city]?.trim() : undefined,
-      state: mapping.state ? company.rawData[mapping.state]?.trim() : undefined,
-      address: mapping.address ? company.rawData[mapping.address]?.trim() : undefined,
-      website: mapping.website ? company.rawData[mapping.website]?.trim() : undefined,
-      notes: mapping.notes ? company.rawData[mapping.notes]?.trim() : undefined,
-      segment: mapping.segment ? company.rawData[mapping.segment]?.trim() : undefined,
+    const col = (h?: string) => (h ? headers.indexOf(h) : -1);
+    const idx = {
+      name: col(mapping.name), cnpj: col(mapping.cnpj), email: col(mapping.email), phone: col(mapping.phone), city: col(mapping.city),
+      state: col(mapping.state), address: col(mapping.address), website: col(mapping.website), notes: col(mapping.notes), segment: col(mapping.segment),
+    };
+    const get = (r: string[], i: number) => (i >= 0 ? r[i] || undefined : undefined);
+    const mappedCompanies: ImportedCompany[] = rawRows.map((r) => ({
+      name: get(r, idx.name) || "Sem nome",
+      cnpj: idx.cnpj >= 0 ? normalizeValue(r[idx.cnpj], "cnpj") || undefined : undefined,
+      email: get(r, idx.email),
+      phone: idx.phone >= 0 ? normalizeValue(r[idx.phone], "phone") || undefined : undefined,
+      city: get(r, idx.city),
+      state: get(r, idx.state),
+      address: get(r, idx.address),
+      website: get(r, idx.website),
+      notes: get(r, idx.notes),
+      segment: get(r, idx.segment),
+      selected: true,
     }));
 
     const validCompanies = mappedCompanies.filter((c) => c.name && c.name !== "Sem nome");
@@ -311,10 +331,8 @@ export function CompanyImportDialog({
     return row?.choice === "link" ? segments.find((s) => s.id === row.segmentId)?.name || "-" : "-";
   };
 
-  const toggleCompanySelection = (companyId: string) => {
-    setCompanies((prev) =>
-      prev.map((c) => (c.id === companyId ? { ...c, selected: !c.selected } : c))
-    );
+  const toggleCompanySelection = (index: number) => {
+    setCompanies((prev) => prev.map((c, i) => (i === index ? { ...c, selected: !c.selected } : c)));
   };
 
   const toggleSelectAll = () => {
@@ -322,50 +340,76 @@ export function CompanyImportDialog({
     setCompanies((prev) => prev.map((c) => ({ ...c, selected: !allSelected })));
   };
 
-  const deleteCompany = (companyId: string) => {
-    setCompanies((prev) => prev.filter((c) => c.id !== companyId));
+  const deleteCompany = (index: number) => {
+    setCompanies((prev) => prev.filter((_, i) => i !== index));
   };
 
-  const updateCompany = (companyId: string, updates: Partial<ImportedCompany>) => {
-    setCompanies((prev) => prev.map((c) => (c.id === companyId ? { ...c, ...updates } : c)));
-    setEditingCompany(null);
+  const updateCompany = (index: number, updates: Partial<ImportedCompany>) => {
+    setCompanies((prev) => prev.map((c, i) => (i === index ? { ...c, ...updates } : c)));
   };
 
-  const handleImport = async () => {
-    const companiesToImport = companies
-      .filter((c) => c.selected && c.name)
-      .map((c) => {
-        const row = segmentByKey.get(segmentKey(c.segment || ""));
-        return {
-          name: c.name,
-          cnpj: c.cnpj,
-          email: c.email,
-          phone: c.phone,
-          city: c.city,
-          state: c.state,
-          address: c.address,
-          website: c.website,
-          notes: c.notes,
-          segment_id: row?.choice === "link" ? row.segmentId || undefined : undefined,
-          segment_name: row?.choice === "create" ? row.newName.trim() : undefined,
-        };
+  /** Manda os lotes um atrás do outro; tenta de novo 3 vezes antes de pausar */
+  const runBatches = async () => {
+    const r = run.current;
+    if (!r) return;
+    setProgress((p) => p && { ...p, status: "running", error: undefined });
+    while (r.next < r.payload.length) {
+      if (r.stop) {
+        setProgress((p) => p && { ...p, status: "cancelled" });
+        return;
+      }
+      const batch = r.payload.slice(r.next, r.next + BATCH);
+      let res: { imported: number; updated?: number; skipped?: number; failed?: number } | null = null;
+      let lastError = "";
+      for (let attempt = 0; attempt < 3 && !res; attempt++) {
+        try {
+          res = await api("/api/crm/companies/import", { method: "POST", body: { companies: batch, duplicates } });
+        } catch (e) {
+          lastError = e instanceof Error ? e.message : "Erro ao enviar";
+          // Erro de permissão não adianta repetir
+          if (/segmento|permiss|403/i.test(lastError)) break;
+          await wait(1500 * (attempt + 1));
+        }
+      }
+      if (!res) {
+        setProgress((p) => p && { ...p, status: "error", error: lastError });
+        return;
+      }
+      r.next += batch.length;
+      r.totals = {
+        done: r.totals.done + batch.length,
+        imported: r.totals.imported + (res.imported || 0),
+        updated: r.totals.updated + (res.updated || 0),
+        skipped: r.totals.skipped + (res.skipped || 0),
+        failed: r.totals.failed + (res.failed || 0),
+      };
+      setProgress((p) => p && { ...p, totals: r.totals });
+    }
+    setProgress((p) => p && { ...p, status: "done" });
+    qc.invalidateQueries({ queryKey: ["crm-companies"] });
+    qc.invalidateQueries({ queryKey: ["crm-segments"] });
+  };
+
+  const handleImport = () => {
+    const payload: CompanyToImport[] = [];
+    for (const c of companies) {
+      if (!c.selected || !c.name) continue;
+      const row = segmentByKey.get(segmentKey(c.segment || ""));
+      payload.push({
+        name: c.name, cnpj: c.cnpj, email: c.email, phone: c.phone, city: c.city, state: c.state,
+        address: c.address, website: c.website, notes: c.notes,
+        segment_id: row?.choice === "link" ? row.segmentId || undefined : undefined,
+        segment_name: row?.choice === "create" ? row.newName.trim() : undefined,
       });
-
-    if (companiesToImport.length === 0) {
+    }
+    if (payload.length === 0) {
       alert("Nenhuma empresa válida para importar");
       return;
     }
-
-    setIsImporting(true);
-    try {
-      await onImport(companiesToImport, updateExisting);
-      handleClose();
-    } catch (error) {
-      console.error("Import error:", error);
-      alert(error instanceof Error && error.message ? error.message : "Erro ao importar empresas");
-    } finally {
-      setIsImporting(false);
-    }
+    run.current = { stop: false, next: 0, payload, totals: { ...ZERO } };
+    setProgress({ total: payload.length, totals: { ...ZERO }, startedAt: Date.now(), status: "running" });
+    setStep("importing");
+    runBatches();
   };
 
   const selectedCount = companies.filter((c) => c.selected).length;
@@ -395,6 +439,7 @@ export function CompanyImportDialog({
             {step === "mapping" && "Mapeie as colunas da planilha para os campos"}
             {step === "segments" && "Ligue os segmentos da planilha aos do sistema"}
             {step === "preview" && "Revise as empresas antes de importar"}
+            {step === "importing" && "Importando em lotes. Pode acompanhar por aqui."}
           </DialogDescription>
         </DialogHeader>
 
@@ -405,6 +450,7 @@ export function CompanyImportDialog({
             ["mapping", "Mapeamento"],
             ...(segmentRows.length > 0 ? [["segments", "Segmentos"]] : []),
             ["preview", "Preview"],
+            ["importing", "Importação"],
           ].map(([key, label], i) => (
             <Fragment key={key}>
               {i > 0 && <div className="flex-1 h-px bg-border" />}
@@ -428,6 +474,13 @@ export function CompanyImportDialog({
               onDragLeave={() => setIsDragging(false)}
               onDrop={handleDrop}
             >
+              {reading ? (
+                <div className="space-y-3">
+                  <Loader2 className="h-10 w-10 mx-auto animate-spin text-primary" />
+                  <p className="font-medium">Lendo a planilha...</p>
+                  <p className="text-sm text-muted-foreground">{reading}<br />Planilhas grandes podem levar até 1 minuto. A tela continua funcionando.</p>
+                </div>
+              ) : <>
               <Upload className="h-12 w-12 mx-auto mb-4 text-muted-foreground" />
               <p className="text-lg font-medium mb-2">Arraste seu arquivo Excel aqui</p>
               <p className="text-muted-foreground mb-4">ou</p>
@@ -438,14 +491,15 @@ export function CompanyImportDialog({
                 <Input
                   id="company-file-upload"
                   type="file"
-                  accept=".xlsx,.xls"
+                  accept=".xlsx,.xls,.csv"
                   className="hidden"
                   onChange={handleFileSelect}
                 />
               </Label>
               <p className="text-xs text-muted-foreground mt-4">
-                Formatos suportados: .xlsx, .xls
+                Formatos suportados: .xlsx, .xls, .csv · planilhas grandes são importadas em lotes
               </p>
+              </>}
             </div>
           )}
 
@@ -531,17 +585,23 @@ export function CompanyImportDialog({
           {step === "preview" && (
             <div className="flex flex-col gap-4 min-h-0 flex-1">
               {/* Stats */}
-              <div className="flex items-center gap-4 flex-wrap">
-                <Badge variant="secondary">
-                  {selectedCount} selecionadas
-                </Badge>
-                <Badge variant="outline">
-                  {companies.length} total
-                </Badge>
-                <label className="flex cursor-pointer items-center gap-2 text-sm">
-                  <Checkbox checked={updateExisting} onCheckedChange={(v) => setUpdateExisting(v === true)} />
-                  Não duplicar: completar os campos vazios das empresas já cadastradas
-                </label>
+              <div className="flex items-center gap-3 flex-wrap">
+                <Badge variant="secondary">{fmt(selectedCount)} selecionadas</Badge>
+                <Badge variant="outline">{fmt(companies.length)} na planilha</Badge>
+                {companies.length > PREVIEW && (
+                  <span className="text-xs text-muted-foreground">Mostrando as {PREVIEW} primeiras. Todas as selecionadas serão importadas.</span>
+                )}
+              </div>
+              <div className="rounded-lg border p-3">
+                <p className="mb-2 text-sm font-medium">Se a empresa já existir (mesmo CNPJ ou mesmo nome e cidade)</p>
+                <RadioGroup value={duplicates} onValueChange={(v) => setDuplicates(v as Duplicates)} className="gap-2">
+                  <label className="flex cursor-pointer items-center gap-2 text-sm">
+                    <RadioGroupItem value="skip" />Ignorar a duplicada (recomendado)
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-2 text-sm">
+                    <RadioGroupItem value="update" />Completar os campos vazios da que já existe
+                  </label>
+                </RadioGroup>
               </div>
 
               {/* Table */}
@@ -551,7 +611,7 @@ export function CompanyImportDialog({
                     <TableRow>
                       <TableHead className="w-[40px]">
                         <Checkbox
-                          checked={companies.length > 0 && companies.every((c) => c.selected)}
+                          checked={companies.length > 0 && selectedCount === companies.length}
                           onCheckedChange={toggleSelectAll}
                         />
                       </TableHead>
@@ -565,19 +625,19 @@ export function CompanyImportDialog({
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {companies.map((company) => (
-                      <TableRow key={company.id} className={cn(!company.selected && "opacity-50")}>
+                    {companies.slice(0, PREVIEW).map((company, index) => (
+                      <TableRow key={index} className={cn(!company.selected && "opacity-50")}>
                         <TableCell>
                           <Checkbox
                             checked={company.selected}
-                            onCheckedChange={() => toggleCompanySelection(company.id)}
+                            onCheckedChange={() => toggleCompanySelection(index)}
                           />
                         </TableCell>
                         <TableCell>
-                          {editingCompany === company.id ? (
+                          {editingCompany === index ? (
                             <Input
                               value={company.name}
-                              onChange={(e) => updateCompany(company.id, { name: e.target.value })}
+                              onChange={(e) => updateCompany(index, { name: e.target.value })}
                               className="h-8"
                               autoFocus
                               onBlur={() => setEditingCompany(null)}
@@ -604,7 +664,7 @@ export function CompanyImportDialog({
                               variant="ghost"
                               size="icon"
                               className="h-7 w-7"
-                              onClick={() => setEditingCompany(company.id)}
+                              onClick={() => setEditingCompany(index)}
                             >
                               <Edit className="h-3.5 w-3.5" />
                             </Button>
@@ -612,7 +672,7 @@ export function CompanyImportDialog({
                               variant="ghost"
                               size="icon"
                               className="h-7 w-7 text-destructive hover:text-destructive"
-                              onClick={() => deleteCompany(company.id)}
+                              onClick={() => deleteCompany(index)}
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </Button>
@@ -629,25 +689,70 @@ export function CompanyImportDialog({
                 <Button variant="outline" onClick={() => setStep(segmentRows.length > 0 ? "segments" : "mapping")}>
                   Voltar
                 </Button>
-                <Button onClick={handleImport} disabled={isImporting || selectedCount === 0}>
-                  {isImporting ? (
-                    <>
-                      <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-                      Importando...
-                    </>
-                  ) : (
-                    <>
-                      <Check className="h-4 w-4 mr-2" />
-                      Importar {selectedCount} Empresas
-                    </>
-                  )}
+                <Button onClick={handleImport} disabled={selectedCount === 0}>
+                  <Check className="h-4 w-4 mr-2" />
+                  Importar {fmt(selectedCount)} empresas
                 </Button>
               </div>
             </div>
           )}
+
+          {step === "importing" && progress && <ImportProgress state={progress}
+            onPause={() => { if (run.current) run.current.stop = true; }}
+            onResume={() => { if (run.current) { run.current.stop = false; runBatches(); } }}
+            onClose={handleClose} />}
         </div>
       </DialogContent>
     </Dialog>
   );
 }
 
+
+function ImportProgress({ state, onPause, onResume, onClose }: {
+  state: ImportState; onPause: () => void; onResume: () => void; onClose: () => void;
+}) {
+  const { total, totals, status } = state;
+  const pct = total ? Math.round((totals.done / total) * 100) : 0;
+  const elapsed = (Date.now() - state.startedAt) / 1000;
+  const rate = totals.done && elapsed ? totals.done / elapsed : 0;
+  const left = rate ? Math.max(0, (total - totals.done) / rate) : 0;
+  const eta = left > 90 ? `cerca de ${Math.ceil(left / 60)} min` : `cerca de ${Math.ceil(left)} s`;
+  const Stat = ({ label, value, className }: { label: string; value: number; className?: string }) => (
+    <div className="rounded-lg border p-3">
+      <p className="text-xs text-muted-foreground">{label}</p>
+      <p className={cn("text-2xl font-semibold tabular-nums", className)}>{fmt(value)}</p>
+    </div>
+  );
+  return (
+    <div className="flex flex-col gap-5 overflow-auto py-2">
+      <div className="space-y-2">
+        <div className="flex items-baseline justify-between gap-2 text-sm">
+          <span className="font-medium">
+            {status === "done" ? "Importação concluída" : status === "cancelled" ? "Importação pausada" : status === "error" ? "Parou num erro" : "Importando..."}
+          </span>
+          <span className="tabular-nums text-muted-foreground">{fmt(totals.done)} de {fmt(total)} ({pct}%)</span>
+        </div>
+        <Progress value={pct} className="h-3" />
+        {status === "running" && totals.done > 0 && <p className="text-xs text-muted-foreground">Faltam {eta} · lotes de {fmt(BATCH)}</p>}
+      </div>
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <Stat label="Importadas" value={totals.imported} className="text-emerald-600" />
+        <Stat label="Duplicadas ignoradas" value={totals.skipped} className="text-amber-600" />
+        <Stat label="Já existiam e foram completadas" value={totals.updated} className="text-sky-600" />
+        <Stat label="Com erro" value={totals.failed} className={totals.failed ? "text-destructive" : undefined} />
+      </div>
+      {status === "error" && (
+        <p className="rounded-md border border-destructive/40 bg-destructive/5 p-3 text-sm">
+          {state.error || "Erro ao enviar"}. O que já foi importado está salvo. Tente continuar de onde parou.
+        </p>
+      )}
+      <div className="flex flex-wrap justify-end gap-2">
+        {status === "running" && <Button variant="outline" onClick={onPause}><Pause className="mr-2 h-4 w-4" />Pausar</Button>}
+        {(status === "cancelled" || status === "error") && (
+          <Button onClick={onResume}><Play className="mr-2 h-4 w-4" />Continuar de onde parou</Button>
+        )}
+        {status !== "running" && <Button variant={status === "done" ? "default" : "outline"} onClick={onClose}>{status === "done" ? "Concluir" : "Fechar"}</Button>}
+      </div>
+    </div>
+  );
+}
