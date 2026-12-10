@@ -14,6 +14,7 @@ export type SocialPost = {
   id: string; format: SocialFormat; caption: string | null; scheduled_for: string | null; status: SocialStatus;
   client_note: string | null; answered_by_name: string | null; answered_at: string | null; version: number;
   created_at: string; updated_at: string; media: SocialMedia[];
+  scheduled_done_at?: string | null; scheduled_done_by_name?: string | null;
   history?: { version: number; caption: string | null; media: SocialMedia[]; status: SocialStatus; client_note: string | null; answered_by_name: string | null; answered_at: string | null }[];
 };
 

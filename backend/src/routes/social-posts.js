@@ -1,4 +1,6 @@
 import express from 'express';
+import fs from 'fs';
+import path from 'path';
 import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
 import { logError } from '../logger.js';
@@ -126,6 +128,58 @@ router.put('/posts/:id', async (req, res) => {
     res.json(out);
   } catch (error) {
     logError('[social] update', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Marcar (ou desmarcar) como já agendado na rede social
+router.post('/posts/:id/scheduled', async (req, res) => {
+  try {
+    const ctx = await postFor(req, res);
+    if (!ctx) return;
+    if (ctx.post.status !== 'approved') return res.status(400).json({ error: 'Só posts aprovados podem ser marcados como agendados' });
+    const done = req.body?.done !== false;
+    await query(
+      `UPDATE social_posts SET scheduled_done_at = CASE WHEN $2 THEN NOW() ELSE NULL END,
+              scheduled_done_by = CASE WHEN $2 THEN $3::uuid ELSE NULL END WHERE id = $1`,
+      [ctx.post.id, done, req.userId]
+    );
+    const [out] = await loadPosts(ctx.board.id, { ids: [ctx.post.id], withHistory: true });
+    res.json(out);
+  } catch (error) {
+    logError('[social] scheduled', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Baixar o arquivo original de um post (imagem ou vídeo), com nome organizado
+const uploadsDir = path.join(process.cwd(), 'uploads');
+router.get('/media/:mediaId/download', async (req, res) => {
+  try {
+    await ensureSocialSchema();
+    if (!/^[0-9a-f-]{36}$/i.test(req.params.mediaId)) return res.status(404).json({ error: 'Arquivo não encontrado' });
+    const m = await query(
+      `SELECT m.url, m.position, p.id AS post_id, p.board_id, p.scheduled_for, p.created_at,
+              (SELECT COUNT(*) FROM social_post_media x WHERE x.post_id = p.id)::int AS total
+         FROM social_post_media m JOIN social_posts p ON p.id = m.post_id WHERE m.id = $1`,
+      [req.params.mediaId]
+    );
+    const row = m.rows[0];
+    if (!row) return res.status(404).json({ error: 'Arquivo não encontrado' });
+    const ctx = await boardFor(req, res, row.board_id);
+    if (!ctx) return;
+    const name = path.basename(String(row.url).split(/[?#]/)[0]);
+    const local = path.join(uploadsDir, name);
+    const ext = path.extname(name) || '';
+    const slug = String(ctx.board.social_handle || ctx.board.client_name || ctx.board.name || 'post')
+      .toLowerCase().normalize('NFD').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 30) || 'post';
+    const day = new Date(row.scheduled_for || row.created_at).toISOString().slice(0, 10);
+    const nice = `${slug}-${day}${row.total > 1 ? `-${row.position + 1}` : ''}${ext}`;
+    if (/\/uploads\//.test(row.url) && name && fs.existsSync(local)) return res.download(local, nice);
+    // Arquivo fora deste servidor: manda o endereço para baixar direto
+    res.json({ url: row.url, filename: nice });
+  } catch (error) {
+    logError('[social] download', error);
     res.status(500).json({ error: error.message });
   }
 });

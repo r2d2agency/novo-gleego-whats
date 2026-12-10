@@ -35,6 +35,8 @@ export function ensureSocialSchema() {
           updated_at TIMESTAMPTZ DEFAULT NOW()
         )`,
         `CREATE INDEX IF NOT EXISTS idx_social_posts_board ON social_posts(board_id, created_at DESC)`,
+        `ALTER TABLE social_posts ADD COLUMN IF NOT EXISTS scheduled_done_at TIMESTAMPTZ`,
+        `ALTER TABLE social_posts ADD COLUMN IF NOT EXISTS scheduled_done_by UUID`,
         `CREATE TABLE IF NOT EXISTS social_post_media (
           id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
           post_id UUID NOT NULL REFERENCES social_posts(id) ON DELETE CASCADE,
@@ -74,7 +76,9 @@ export async function loadPosts(boardId, { status, ids, withHistory = false, lim
   await ensureSocialSchema();
   const params = [boardId];
   let where = 'p.board_id = $1 AND p.archived_at IS NULL';
-  if (status && status !== 'all') {
+  if (status === 'to_schedule') {
+    where += ` AND p.status = 'approved' AND p.scheduled_done_at IS NULL`;
+  } else if (status && status !== 'all') {
     params.push(status);
     where += ` AND p.status = $${params.length}`;
   }
@@ -85,7 +89,8 @@ export async function loadPosts(boardId, { status, ids, withHistory = false, lim
   params.push(limit);
   const r = await query(
     `SELECT p.id, p.format, p.caption, p.scheduled_for, p.status, p.client_note, p.answered_by_name, p.answered_at,
-            p.version, p.created_at, p.updated_at,
+            p.version, p.created_at, p.updated_at, p.scheduled_done_at,
+            (SELECT u.name FROM users u WHERE u.id = p.scheduled_done_by) AS scheduled_done_by_name,
             COALESCE((SELECT json_agg(json_build_object('id', m.id, 'url', m.url, 'mimetype', m.mimetype) ORDER BY m.position)
                         FROM social_post_media m WHERE m.post_id = p.id), '[]') AS media
             ${withHistory ? `, COALESCE((SELECT json_agg(json_build_object('version', v.version, 'caption', v.caption, 'media', v.media,
@@ -106,11 +111,16 @@ export async function socialCounts(boardId) {
     `SELECT status, COUNT(*)::int AS n FROM social_posts WHERE board_id = $1 AND archived_at IS NULL GROUP BY status`,
     [boardId]
   );
-  const out = { pending: 0, approved: 0, changes_requested: 0, rejected: 0, total: 0 };
+  const out = { pending: 0, approved: 0, changes_requested: 0, rejected: 0, total: 0, to_schedule: 0 };
   for (const row of r.rows) {
     out[row.status] = row.n;
     out.total += row.n;
   }
+  const s = await query(
+    `SELECT COUNT(*)::int AS n FROM social_posts WHERE board_id = $1 AND archived_at IS NULL AND status = 'approved' AND scheduled_done_at IS NULL`,
+    [boardId]
+  );
+  out.to_schedule = s.rows[0].n;
   return out;
 }
 

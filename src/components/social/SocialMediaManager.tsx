@@ -7,21 +7,94 @@ import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
 import { useUpload } from "@/hooks/use-upload";
-import { useSocialPostMutations, useSocialPosts } from "@/hooks/use-social-posts";
+import { downloadSocialMedia, useSocialPostMutations, useSocialPosts } from "@/hooks/use-social-posts";
 import type { TaskBoard } from "@/hooks/use-task-boards";
 import {
   InstagramPreview, PostThumb, SocialFormat, SocialMedia, SocialPost, SocialProfile, SocialStatus, StatusPill, isVideo, mediaUrl,
 } from "./InstagramPreview";
-import { ArrowLeft, ArrowRight, Clapperboard, Copy, History, ImageIcon, Loader2, Plus, Trash2, Upload, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, CalendarCheck, Check, Clapperboard, ClipboardCopy, Copy, Download, History, ImageIcon, Loader2, Plus, Trash2, Upload, X } from "lucide-react";
 
-type Filter = "all" | SocialStatus;
+type Filter = "all" | SocialStatus | "to_schedule";
 const FILTERS: { value: Filter; label: string }[] = [
   { value: "all", label: "Todos" },
   { value: "pending", label: "Aguardando" },
   { value: "changes_requested", label: "Ajuste" },
   { value: "rejected", label: "Reprovados" },
+  { value: "to_schedule", label: "Para agendar" },
   { value: "approved", label: "Aprovados" },
 ];
+const matches = (p: SocialPost, f: Filter) =>
+  f === "all" || (f === "to_schedule" ? p.status === "approved" && !p.scheduled_done_at : p.status === f);
+
+/** Depois de aprovado: baixar arquivos, copiar legenda e marcar como agendado */
+function ReadyPanel({ board, post }: { board: TaskBoard; post: SocialPost }) {
+  const { markScheduled } = useSocialPostMutations(board.id);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const dl = async (ids: string[]) => {
+    setBusy(ids.length > 1 ? "all" : ids[0]);
+    try {
+      for (const id of ids) await downloadSocialMedia(id);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Erro ao baixar");
+    } finally {
+      setBusy(null);
+    }
+  };
+  const copy = async () => {
+    await navigator.clipboard.writeText(post.caption || "");
+    setCopied(true);
+    toast.success("Legenda copiada");
+    setTimeout(() => setCopied(false), 2000);
+  };
+  const ids = post.media.map((m) => m.id).filter(Boolean) as string[];
+  return (
+    <div className="space-y-3 rounded-lg border border-emerald-300 bg-emerald-50 p-3 dark:border-emerald-800 dark:bg-emerald-950/30">
+      <div className="flex flex-wrap items-center gap-2">
+        <p className="text-sm font-semibold text-emerald-900 dark:text-emerald-200">Aprovado: pronto para agendar</p>
+        <span className="text-xs text-muted-foreground">{post.answered_by_name} · {when(post.answered_at)}</span>
+      </div>
+      {post.client_note && <p className="text-sm">"{post.client_note}"</p>}
+      <div className="flex flex-wrap gap-2">
+        <Button size="sm" variant="outline" className="bg-background" onClick={copy} disabled={!post.caption}>
+          {copied ? <Check className="mr-2 h-4 w-4" /> : <ClipboardCopy className="mr-2 h-4 w-4" />}Copiar legenda
+        </Button>
+        <Button size="sm" variant="outline" className="bg-background" onClick={() => dl(ids)} disabled={!!busy || !ids.length}>
+          {busy === "all" ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Download className="mr-2 h-4 w-4" />}
+          {ids.length > 1 ? `Baixar os ${ids.length} arquivos` : post.format === "reels" ? "Baixar vídeo" : "Baixar imagem"}
+        </Button>
+        {post.scheduled_done_at ? (
+          <Button size="sm" variant="ghost" onClick={() => markScheduled.mutate({ id: post.id, done: false })} disabled={markScheduled.isPending}>
+            Desmarcar agendado
+          </Button>
+        ) : (
+          <Button size="sm" className="bg-emerald-600 hover:bg-emerald-700" onClick={() => markScheduled.mutate({ id: post.id, done: true }, { onSuccess: () => toast.success("Marcado como agendado") })} disabled={markScheduled.isPending}>
+            <CalendarCheck className="mr-2 h-4 w-4" />Marcar como agendado
+          </Button>
+        )}
+      </div>
+      {post.scheduled_done_at && (
+        <p className="flex items-center gap-1 text-xs text-emerald-800 dark:text-emerald-300">
+          <CalendarCheck className="h-3.5 w-3.5" />Agendado por {post.scheduled_done_by_name || "alguém da equipe"} em {when(post.scheduled_done_at)}
+        </p>
+      )}
+      {ids.length > 1 && (
+        <div className="flex flex-wrap gap-2">
+          {post.media.map((m, i) => m.id && (
+            <button key={m.id} type="button" onClick={() => dl([m.id!])} disabled={!!busy} title={`Baixar item ${i + 1}`}
+              className="group relative h-16 w-14 overflow-hidden rounded border bg-muted">
+              {isVideo(m) ? <video src={`${mediaUrl(m.url)}#t=0.1`} muted preload="metadata" className="h-full w-full object-cover" /> : <img src={mediaUrl(m.url)} alt="" className="h-full w-full object-cover" />}
+              <span className="absolute inset-0 flex items-center justify-center bg-black/40 text-white opacity-0 transition group-hover:opacity-100">
+                {busy === m.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
+              </span>
+              <span className="absolute left-0.5 top-0.5 rounded bg-black/70 px-1 text-[9px] text-white">{i + 1}</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
 const FORMATS: { value: SocialFormat; label: string; icon: typeof ImageIcon; hint: string }[] = [
   { value: "image", label: "Foto", icon: ImageIcon, hint: "1 imagem" },
   { value: "carousel", label: "Carrossel", icon: Copy, hint: "2 a 20 itens" },
@@ -97,11 +170,13 @@ function Editor({ board, post, onClose }: { board: TaskBoard; post: SocialPost |
       <div className="min-w-0 space-y-4">
         <Button variant="ghost" size="sm" onClick={onClose} className="-ml-2"><ArrowLeft className="mr-2 h-4 w-4" />Voltar para a grade</Button>
 
-        {post && post.status !== "pending" && (
-          <div className={cn("space-y-1 rounded-lg border p-3 text-sm", post.status === "approved" ? "border-emerald-300 bg-emerald-50 dark:border-emerald-800 dark:bg-emerald-950/30" : "border-orange-300 bg-orange-50 dark:border-orange-800 dark:bg-orange-950/30")}>
+        {post && post.status === "approved" && <ReadyPanel board={board} post={post} />}
+
+        {post && post.status !== "pending" && post.status !== "approved" && (
+          <div className="space-y-1 rounded-lg border border-orange-300 bg-orange-50 p-3 text-sm dark:border-orange-800 dark:bg-orange-950/30">
             <div className="flex flex-wrap items-center gap-2"><StatusPill status={post.status} /><span className="text-xs text-muted-foreground">{post.answered_by_name} · {when(post.answered_at)}</span></div>
             {post.client_note && <p className="whitespace-pre-wrap">"{post.client_note}"</p>}
-            {post.status !== "approved" && <p className="text-xs text-muted-foreground">Ao salvar, vai como versão {post.version + 1} para o cliente aprovar de novo.</p>}
+            <p className="text-xs text-muted-foreground">Ao salvar, vai como versão {post.version + 1} para o cliente aprovar de novo.</p>
           </div>
         )}
 
@@ -203,7 +278,7 @@ export function SocialMediaManager({ board, open, onOpenChange }: { board: TaskB
   const [filter, setFilter] = useState<Filter>("all");
   const [editing, setEditing] = useState<string | "new" | null>(null);
   useEffect(() => { if (!open) setEditing(null); }, [open]);
-  const posts = useMemo(() => (data?.posts || []).filter((p) => filter === "all" || p.status === filter), [data, filter]);
+  const posts = useMemo(() => (data?.posts || []).filter((p) => matches(p, filter)), [data, filter]);
   const current = editing && editing !== "new" ? data?.posts.find((p) => p.id === editing) || null : null;
 
   return (
@@ -241,7 +316,15 @@ export function SocialMediaManager({ board, open, onOpenChange }: { board: TaskB
               <div className="grid grid-cols-2 gap-1 sm:grid-cols-3 lg:grid-cols-4">
                 {posts.map((p) => (
                   <button key={p.id} type="button" onClick={() => setEditing(p.id)} className="text-left transition hover:opacity-90">
-                    <PostThumb post={p} />
+                    <div className="relative">
+                      <PostThumb post={p} />
+                      {p.status === "approved" && (
+                        <span className={cn("absolute bottom-1.5 right-1.5 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold shadow",
+                          p.scheduled_done_at ? "bg-blue-600 text-white" : "bg-white text-emerald-700")}>
+                          <CalendarCheck className="h-3 w-3" />{p.scheduled_done_at ? "Agendado" : "Para agendar"}
+                        </span>
+                      )}
+                    </div>
                     <p className="truncate px-1 py-1 text-[11px] text-muted-foreground">
                       {p.scheduled_for ? `Publicar ${new Date(p.scheduled_for).toLocaleDateString("pt-BR")}` : `Criado ${new Date(p.created_at).toLocaleDateString("pt-BR")}`}
                       {p.version > 1 ? ` · v${p.version}` : ""}
