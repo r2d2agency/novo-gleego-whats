@@ -53,8 +53,9 @@ async function loadBoard(token) {
   await ensureSocialSchema();
   const r = await query(
     `SELECT b.id, b.organization_id, b.name, b.client_name, b.created_by, b.client_logo_url, b.client_welcome,
-            b.social_enabled, b.social_handle, u.name AS team_name
+            (b.social_enabled AND COALESCE(o.social_module_enabled, false)) AS social_enabled, b.social_handle, u.name AS team_name
        FROM task_boards b
+       JOIN organizations o ON o.id = b.organization_id
        LEFT JOIN users u ON u.id = b.created_by
       WHERE b.client_portal_token = $1 AND b.client_portal_enabled = true`,
     [token]

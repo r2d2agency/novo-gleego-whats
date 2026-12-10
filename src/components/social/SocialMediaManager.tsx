@@ -506,7 +506,7 @@ function Editor({ board, post, members, onClose }: { board: Board; post: SocialP
 
 // ---------------- Kanban ----------------
 
-function KanbanCard({ post, onOpen, onDragStart }: { post: SocialPost; onOpen: () => void; onDragStart: (e: React.DragEvent) => void }) {
+function KanbanCard({ post, client, onOpen, onDragStart }: { post: SocialPost; client?: string; onOpen: () => void; onDragStart: (e: React.DragEvent) => void }) {
   const first = post.media[0];
   const late = post.scheduled_for && new Date(post.scheduled_for).getTime() < Date.now() && !["scheduled", "published"].includes(post.stage || "");
   return (
@@ -522,6 +522,7 @@ function KanbanCard({ post, onOpen, onDragStart }: { post: SocialPost; onOpen: (
         </div>
       )}
       <div className="space-y-1 p-2">
+        {client && <p className="truncate text-[10px] font-semibold uppercase tracking-wide text-primary">{client}</p>}
         <p className="line-clamp-2 text-xs font-medium">{postLabel(post)}</p>
         {post.stage === "adjust" && post.client_note && <p className="line-clamp-2 text-[11px] text-orange-700 dark:text-orange-400">Cliente: "{post.client_note}"</p>}
         {post.internal_note && post.stage === "creating" && <p className="line-clamp-2 text-[11px] text-orange-700 dark:text-orange-400">Voltou: "{post.internal_note}"</p>}
@@ -536,8 +537,9 @@ function KanbanCard({ post, onOpen, onDragStart }: { post: SocialPost; onOpen: (
   );
 }
 
-function Kanban({ posts, onOpen, onDrop, readyCount, onSend }: {
+function Kanban({ posts, onOpen, onDrop, readyCount, onSend, clientOf }: {
   posts: SocialPost[]; onOpen: (id: string) => void; onDrop: (post: SocialPost, to: SocialStage) => void; readyCount: number; onSend: () => void;
+  clientOf?: (p: SocialPost) => string | undefined;
 }) {
   const [over, setOver] = useState<SocialStage | null>(null);
   const [drag, setDrag] = useState<SocialPost | null>(null);
@@ -559,10 +561,10 @@ function Kanban({ posts, onOpen, onDrop, readyCount, onSend }: {
             {s === "ready_for_client" && readyCount > 0 && (
               <Button size="sm" className="m-2 h-7 text-xs" onClick={onSend}><Send className="mr-1.5 h-3.5 w-3.5" />Enviar ao cliente</Button>
             )}
-            <div className="max-h-[60vh] space-y-2 overflow-y-auto p-2">
+            <div className="max-h-[calc(100vh-280px)] min-h-[120px] space-y-2 overflow-y-auto p-2">
               {list.length === 0 && <p className="py-4 text-center text-[11px] text-muted-foreground">Vazio</p>}
               {list.map((p) => (
-                <KanbanCard key={p.id} post={p} onOpen={() => onOpen(p.id)}
+                <KanbanCard key={p.id} post={p} client={clientOf?.(p)} onOpen={() => onOpen(p.id)}
                   onDragStart={(e) => { setDrag(p); e.dataTransfer.effectAllowed = "move"; }} />
               ))}
             </div>
@@ -793,7 +795,7 @@ function StorageDialog({ open, onOpenChange, storage, canManage, boardId }: {
   );
 }
 
-// ---------------- Tela principal ----------------
+// ---------------- Área de trabalho (modal do quadro e página do módulo) ----------------
 
 type Filter = "all" | "to_schedule" | "pending" | "adjust" | "approved";
 const FILTERS: { value: Filter; label: string }[] = [
@@ -806,25 +808,55 @@ const FILTERS: { value: Filter; label: string }[] = [
 const matches = (p: SocialPost, f: Filter) =>
   f === "all" || (f === "to_schedule" ? p.stage === "to_schedule" : f === "pending" ? p.stage === "client_review" : f === "adjust" ? p.stage === "adjust" : p.status === "approved");
 
-export function SocialMediaManager({ board, open, onOpenChange, members = [], initialPostId }: {
-  board: Board; open: boolean; onOpenChange: (v: boolean) => void; members?: Member[]; initialPostId?: string | null;
+type Action = "new" | "plan" | "send";
+const ACTION_TITLE: Record<Action, string> = { new: "Novo post para qual cliente?", plan: "Calendário de qual cliente?", send: "Enviar para qual cliente?" };
+
+/**
+ * Kanban de produção. Com um cliente só (modal do quadro) ou vários (página do módulo,
+ * onde cada card mostra o cliente e as ações perguntam para qual cliente é).
+ */
+export function SocialWorkspace({ boards, posts, storage, isLoading, members, canManage, initialPostId, onEditingChange }: {
+  boards: Board[]; posts: SocialPost[]; storage?: SocialStorage; isLoading?: boolean; members: Member[]; canManage: boolean;
+  initialPostId?: string | null; onEditingChange?: (editing: boolean) => void;
 }) {
-  const { user } = useAuth();
-  const canManage = user?.is_superadmin === true || ["owner", "admin", "manager"].includes(user?.role || "");
-  const { data, isLoading } = useSocialPosts(open ? board.id : null);
-  const { move } = useSocialPostMutations(board.id);
+  const single = boards.length === 1 ? boards[0] : null;
+  const byId = useMemo(() => new Map(boards.map((b) => [b.id, b])), [boards]);
+  const { move } = useSocialPostMutations(single?.id || null);
   const [view, setView] = useState<"kanban" | "grid">("kanban");
   const [filter, setFilter] = useState<Filter>("all");
-  const [editing, setEditing] = useState<string | "new" | null>(null);
-  const [sendOpen, setSendOpen] = useState(false);
-  const [planOpen, setPlanOpen] = useState<{ request?: SocialPost | null } | null>(null);
+  const [editing, setEditing] = useState<{ id: string | "new"; boardId: string } | null>(null);
+  const [send, setSend] = useState<string | null>(null);
+  const [plan, setPlan] = useState<{ boardId: string; request?: SocialPost | null } | null>(null);
+  const [pick, setPick] = useState<Action | null>(null);
   const [storageOpen, setStorageOpen] = useState(false);
   const [pending, setPending] = useState<{ post: SocialPost; to: SocialStage } | null>(null);
-  useEffect(() => { if (open) setEditing(initialPostId || null); else setEditing(null); }, [open, initialPostId]);
-  const all = data?.posts || [];
-  const posts = useMemo(() => all.filter((p) => matches(p, filter)), [all, filter]);
-  const current = editing && editing !== "new" ? all.find((p) => p.id === editing) || null : null;
-  const readyCount = all.filter((p) => p.stage === "ready_for_client").length;
+
+  useEffect(() => {
+    if (!initialPostId) return;
+    const p = posts.find((x) => x.id === initialPostId);
+    if (p?.board_id) setEditing({ id: p.id, boardId: p.board_id });
+  }, [initialPostId, posts]);
+  useEffect(() => { onEditingChange?.(!!editing); }, [editing, onEditingChange]);
+
+  const shown = useMemo(() => posts.filter((p) => matches(p, filter)), [posts, filter]);
+  const ready = posts.filter((p) => p.stage === "ready_for_client");
+  const current = editing && editing.id !== "new" ? posts.find((p) => p.id === editing.id) || null : null;
+  const editBoard = editing ? byId.get(editing.boardId) : undefined;
+  const clientOf = (p: SocialPost) => (single ? undefined : byId.get(p.board_id || "")?.client_name || byId.get(p.board_id || "")?.name);
+  const open = (id: string) => {
+    const p = posts.find((x) => x.id === id);
+    if (p?.board_id) setEditing({ id, boardId: p.board_id });
+  };
+  const start = (a: Action, boardId?: string) => {
+    const id = boardId || single?.id;
+    if (!id) return setPick(a);
+    if (a === "new") setEditing({ id: "new", boardId: id });
+    if (a === "plan") setPlan({ boardId: id });
+    if (a === "send") setSend(id);
+  };
+  const pickable = (a: Action) => (a === "send"
+    ? boards.filter((b) => ready.some((p) => p.board_id === b.id))
+    : boards.filter((b) => b.social_enabled !== false));
 
   const doMove = (post: SocialPost, to: SocialStage, extra: { note?: string; published_url?: string } = {}) =>
     move.mutate({ id: post.id, stage: to, ...extra }, {
@@ -834,15 +866,130 @@ export function SocialMediaManager({ board, open, onOpenChange, members = [], in
   const onDrop = (post: SocialPost, to: SocialStage) => {
     const from = post.stage || "creating";
     if (from === "requested" && to === "creating") {
-      if (/calend/i.test(`${post.title} ${post.brief}`)) setPlanOpen({ request: post });
-      else setEditing(post.id);
+      if (/calend/i.test(`${post.title} ${post.brief}`)) setPlan({ boardId: post.board_id!, request: post });
+      else open(post.id);
       return;
     }
     if (needsNote(from, to) || to === "published") setPending({ post, to });
     else doMove(post, to);
   };
-  const requestOpenCalendar = current?.stage === "requested";
 
+  if (editing && editBoard) {
+    return (
+      <div className="min-w-0 space-y-3">
+        {!single && <p className="text-sm text-muted-foreground">Cliente: <b className="text-foreground">{editBoard.client_name || editBoard.name}</b></p>}
+        {current?.stage === "requested" && (
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-dashed p-2 text-sm">
+            <CalendarPlus className="h-4 w-4" />Pedido de vários posts?
+            <Button size="sm" variant="outline" onClick={() => setPlan({ boardId: editBoard.id, request: current })}>Transformar em calendário</Button>
+          </div>
+        )}
+        <Editor key={editing.id} board={editBoard} post={current} members={members} onClose={() => setEditing(null)} />
+        <PlanDialog open={!!plan} onOpenChange={(v) => { if (!v) { if (plan?.request) setEditing(null); setPlan(null); } }}
+          board={byId.get(plan?.boardId || "") || editBoard} members={members} request={plan?.request} />
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-w-0 space-y-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="flex rounded-md border p-0.5">
+          <Button size="sm" variant={view === "kanban" ? "secondary" : "ghost"} className="h-7" onClick={() => setView("kanban")}><KanbanSquare className="mr-1.5 h-4 w-4" />Fluxo</Button>
+          <Button size="sm" variant={view === "grid" ? "secondary" : "ghost"} className="h-7" onClick={() => setView("grid")}><LayoutGrid className="mr-1.5 h-4 w-4" />Grade</Button>
+        </div>
+        <button type="button" onClick={() => setStorageOpen(true)} className="flex items-center gap-2 rounded-md px-2 py-1 hover:bg-muted" title="Espaço usado">
+          <HardDrive className="h-4 w-4 text-muted-foreground" /><StorageBar s={storage} compact />
+        </button>
+        <div className="ml-auto flex flex-wrap gap-2">
+          <Button size="sm" variant="outline" onClick={() => start("plan")} disabled={!boards.length}><CalendarPlus className="mr-2 h-4 w-4" />Planejar calendário</Button>
+          {ready.length > 0 && <Button size="sm" variant="outline" onClick={() => start("send")}><Send className="mr-2 h-4 w-4" />Enviar ao cliente ({ready.length})</Button>}
+          <Button size="sm" onClick={() => start("new")} disabled={storage?.over || !boards.length}><Plus className="mr-2 h-4 w-4" />Novo post</Button>
+        </div>
+      </div>
+      {storage?.over && (
+        <p className="rounded-md border border-red-300 bg-red-50 p-2 text-sm text-red-800 dark:border-red-800 dark:bg-red-950/30 dark:text-red-200">
+          O espaço acabou. <button type="button" className="underline" onClick={() => setStorageOpen(true)}>Libere espaço</button> para subir novas artes.
+        </p>
+      )}
+
+      {isLoading ? (
+        <div className="flex justify-center py-16"><Loader2 className="h-6 w-6 animate-spin" /></div>
+      ) : view === "kanban" ? (
+        <Kanban posts={posts} onOpen={open} onDrop={onDrop} readyCount={ready.length} onSend={() => start("send")} clientOf={clientOf} />
+      ) : (
+        <>
+          <div className="flex flex-wrap gap-1">
+            {FILTERS.map((f) => (
+              <Button key={f.value} size="sm" variant={filter === f.value ? "default" : "outline"} onClick={() => setFilter(f.value)} className="h-8">{f.label}</Button>
+            ))}
+          </div>
+          {shown.length === 0 ? (
+            <div className="py-16 text-center text-sm text-muted-foreground">Nada aqui.</div>
+          ) : (
+            <div className="grid grid-cols-2 gap-1 sm:grid-cols-3 lg:grid-cols-5">
+              {shown.map((p) => (
+                <button key={p.id} type="button" onClick={() => open(p.id)} className="text-left transition hover:opacity-90">
+                  <div className="relative">
+                    <PostThumb post={p} showStatus={false} />
+                    <span className="absolute bottom-1.5 left-1.5 rounded-full px-2 py-0.5 text-[10px] font-semibold text-white shadow" style={{ backgroundColor: STAGE_COLOR[p.stage || "creating"] }}>
+                      {STAGE_LABEL[p.stage || "creating"]}
+                    </span>
+                  </div>
+                  <p className="truncate px-1 py-1 text-[11px] text-muted-foreground">{clientOf(p) ? `${clientOf(p)} · ` : ""}{postLabel(p)}{p.scheduled_for ? ` · ${day(p.scheduled_for)}` : ""}</p>
+                </button>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+
+      <Dialog open={!!pick} onOpenChange={(v) => !v && setPick(null)}>
+        <DialogContent className="max-w-sm">
+          <DialogHeader><DialogTitle>{pick ? ACTION_TITLE[pick] : ""}</DialogTitle><DialogDescription className="sr-only">Escolha o cliente</DialogDescription></DialogHeader>
+          <div className="min-w-0 space-y-1">
+            {pick && pickable(pick).map((b) => (
+              <button key={b.id} type="button" onClick={() => { const a = pick; setPick(null); start(a, b.id); }}
+                className="flex w-full items-center justify-between gap-2 rounded-md border p-2 text-left text-sm hover:bg-muted/50">
+                <span className="truncate">{b.client_name || b.name}</span>
+                {pick === "send" && <span className="text-xs text-muted-foreground">{ready.filter((p) => p.board_id === b.id).length} prontos</span>}
+              </button>
+            ))}
+            {pick && pickable(pick).length === 0 && <p className="py-4 text-center text-sm text-muted-foreground">Nenhum cliente com o Social Mídia ligado.</p>}
+          </div>
+        </DialogContent>
+      </Dialog>
+      {send && byId.get(send) && (
+        <SendDialog open onOpenChange={(v) => !v && setSend(null)} board={byId.get(send)!} posts={posts.filter((p) => p.board_id === send)} />
+      )}
+      {plan && byId.get(plan.boardId) && (
+        <PlanDialog open onOpenChange={(v) => !v && setPlan(null)} board={byId.get(plan.boardId)!} members={members} request={plan.request} />
+      )}
+      <StorageDialog open={storageOpen} onOpenChange={setStorageOpen} storage={storage} canManage={canManage} boardId={single?.id || ""} />
+      <NoteDialog
+        open={!!pending}
+        title={pending?.to === "published" ? "Confirmar que foi postado" : `Por que volta para "${pending ? STAGE_LABEL[pending.to] : ""}"?`}
+        placeholder={pending?.to === "published" ? "Link do post (opcional)" : "Escreva o motivo"}
+        required={pending?.to !== "published"}
+        onCancel={() => setPending(null)}
+        onConfirm={(v) => {
+          if (!pending) return;
+          doMove(pending.post, pending.to, pending.to === "published" ? { published_url: v || undefined } : { note: v });
+          setPending(null);
+        }}
+      />
+    </div>
+  );
+}
+
+/** Modal do Social Mídia dentro do quadro de tarefas */
+export function SocialMediaManager({ board, open, onOpenChange, members = [], initialPostId }: {
+  board: Board; open: boolean; onOpenChange: (v: boolean) => void; members?: Member[]; initialPostId?: string | null;
+}) {
+  const { user } = useAuth();
+  const canManage = user?.is_superadmin === true || ["owner", "admin", "manager"].includes(user?.role || "");
+  const { data, isLoading } = useSocialPosts(open ? board.id : null);
+  const boards = useMemo(() => [board], [board]);
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-h-[94vh] max-w-[min(96vw,1400px)] overflow-y-auto">
@@ -850,87 +997,10 @@ export function SocialMediaManager({ board, open, onOpenChange, members = [], in
           <DialogTitle>Social Mídia · {board.client_name || board.name}</DialogTitle>
           <DialogDescription>Do pedido à publicação: criação, revisão interna, aprovação do cliente e agendamento.</DialogDescription>
         </DialogHeader>
-
-        {editing ? (
-          <>
-            {requestOpenCalendar && current && (
-              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-dashed p-2 text-sm">
-                <CalendarPlus className="h-4 w-4" />Pedido de vários posts?
-                <Button size="sm" variant="outline" onClick={() => setPlanOpen({ request: current })}>Transformar em calendário</Button>
-              </div>
-            )}
-            <Editor key={editing} board={board} post={current} members={members} onClose={() => setEditing(null)} />
-          </>
-        ) : (
-          <div className="min-w-0 space-y-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="flex rounded-md border p-0.5">
-                <Button size="sm" variant={view === "kanban" ? "secondary" : "ghost"} className="h-7" onClick={() => setView("kanban")}><KanbanSquare className="mr-1.5 h-4 w-4" />Fluxo</Button>
-                <Button size="sm" variant={view === "grid" ? "secondary" : "ghost"} className="h-7" onClick={() => setView("grid")}><LayoutGrid className="mr-1.5 h-4 w-4" />Grade</Button>
-              </div>
-              <button type="button" onClick={() => setStorageOpen(true)} className="flex items-center gap-2 rounded-md px-2 py-1 hover:bg-muted" title="Espaço usado">
-                <HardDrive className="h-4 w-4 text-muted-foreground" /><StorageBar s={data?.storage} compact />
-              </button>
-              <div className="ml-auto flex flex-wrap gap-2">
-                <Button size="sm" variant="outline" onClick={() => setPlanOpen({})}><CalendarPlus className="mr-2 h-4 w-4" />Planejar calendário</Button>
-                {readyCount > 0 && <Button size="sm" variant="outline" onClick={() => setSendOpen(true)}><Send className="mr-2 h-4 w-4" />Enviar ao cliente ({readyCount})</Button>}
-                <Button size="sm" onClick={() => setEditing("new")} disabled={data?.storage?.over}><Plus className="mr-2 h-4 w-4" />Novo post</Button>
-              </div>
-            </div>
-            {data?.storage?.over && (
-              <p className="rounded-md border border-red-300 bg-red-50 p-2 text-sm text-red-800 dark:border-red-800 dark:bg-red-950/30 dark:text-red-200">
-                O espaço acabou. <button type="button" className="underline" onClick={() => setStorageOpen(true)}>Libere espaço</button> para subir novas artes.
-              </p>
-            )}
-
-            {isLoading ? (
-              <div className="flex justify-center py-16"><Loader2 className="h-6 w-6 animate-spin" /></div>
-            ) : view === "kanban" ? (
-              <Kanban posts={all} onOpen={setEditing} onDrop={onDrop} readyCount={readyCount} onSend={() => setSendOpen(true)} />
-            ) : (
-              <>
-                <div className="flex flex-wrap gap-1">
-                  {FILTERS.map((f) => (
-                    <Button key={f.value} size="sm" variant={filter === f.value ? "default" : "outline"} onClick={() => setFilter(f.value)} className="h-8">{f.label}</Button>
-                  ))}
-                </div>
-                {posts.length === 0 ? (
-                  <div className="py-16 text-center text-sm text-muted-foreground">Nada aqui.</div>
-                ) : (
-                  <div className="grid grid-cols-2 gap-1 sm:grid-cols-3 lg:grid-cols-5">
-                    {posts.map((p) => (
-                      <button key={p.id} type="button" onClick={() => setEditing(p.id)} className="text-left transition hover:opacity-90">
-                        <div className="relative">
-                          <PostThumb post={p} showStatus={false} />
-                          <span className="absolute bottom-1.5 left-1.5 rounded-full px-2 py-0.5 text-[10px] font-semibold text-white shadow" style={{ backgroundColor: STAGE_COLOR[p.stage || "creating"] }}>
-                            {STAGE_LABEL[p.stage || "creating"]}
-                          </span>
-                        </div>
-                        <p className="truncate px-1 py-1 text-[11px] text-muted-foreground">{postLabel(p)}{p.scheduled_for ? ` · ${day(p.scheduled_for)}` : ""}</p>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </>
-            )}
-          </div>
+        {open && (
+          <SocialWorkspace boards={boards} posts={data?.posts || []} storage={data?.storage} isLoading={isLoading}
+            members={members} canManage={canManage} initialPostId={initialPostId} />
         )}
-
-        <SendDialog open={sendOpen} onOpenChange={setSendOpen} board={board} posts={all} />
-        <PlanDialog open={!!planOpen} onOpenChange={(v) => { if (!v) { setPlanOpen(null); if (planOpen?.request) setEditing(null); } }} board={board} members={members} request={planOpen?.request} />
-        <StorageDialog open={storageOpen} onOpenChange={setStorageOpen} storage={data?.storage} canManage={canManage} boardId={board.id} />
-        <NoteDialog
-          open={!!pending}
-          title={pending?.to === "published" ? "Confirmar que foi postado" : `Por que volta para "${pending ? STAGE_LABEL[pending.to] : ""}"?`}
-          placeholder={pending?.to === "published" ? "Link do post (opcional)" : "Escreva o motivo"}
-          required={pending?.to !== "published"}
-          onCancel={() => setPending(null)}
-          onConfirm={(v) => {
-            if (!pending) return;
-            doMove(pending.post, pending.to, pending.to === "published" ? { published_url: v || undefined } : { note: v });
-            setPending(null);
-          }}
-        />
       </DialogContent>
     </Dialog>
   );

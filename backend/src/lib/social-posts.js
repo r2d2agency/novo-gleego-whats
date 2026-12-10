@@ -153,6 +153,11 @@ export function ensureSocialSchema() {
         `ALTER TABLE organizations ADD COLUMN IF NOT EXISTS social_storage_limit_mb INT`,
         `ALTER TABLE organizations ADD COLUMN IF NOT EXISTS social_auto_cleanup_days INT`,
         `ALTER TABLE organizations ADD COLUMN IF NOT EXISTS social_cleanup_ran_at TIMESTAMPTZ`,
+        // Módulo pago: o superadmin liga por empresa. Quem já usava continua com ele ligado.
+        `ALTER TABLE organizations ADD COLUMN IF NOT EXISTS social_module_enabled BOOLEAN`,
+        `UPDATE organizations o SET social_module_enabled = EXISTS (
+           SELECT 1 FROM task_boards b WHERE b.organization_id = o.id AND b.social_enabled = true
+         ) WHERE o.social_module_enabled IS NULL`,
       ]) {
         await query(sql);
       }
@@ -418,4 +423,12 @@ export async function autoCleanup(orgId) {
     logError('[social] limpeza automática', e);
     return 0;
   }
+}
+
+/** O módulo Social Mídia está ligado para a empresa? */
+export async function socialModuleEnabled(orgId) {
+  if (!orgId) return false;
+  await ensureSocialSchema();
+  const r = await query(`SELECT social_module_enabled FROM organizations WHERE id = $1`, [orgId]);
+  return r.rows[0]?.social_module_enabled === true;
 }

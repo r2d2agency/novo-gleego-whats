@@ -43,7 +43,7 @@ interface OrgMember {
 }
 
 export default function TarefasKanban() {
-  const { user } = useAuth();
+  const { user, modulesEnabled } = useAuth();
   const { getMembers } = useOrganizations();
   const { data: boards, isLoading: boardsLoading } = useTaskBoards();
   const boardMut = useTaskBoardMutations();
@@ -54,7 +54,8 @@ export default function TarefasKanban() {
   const [showSocial, setShowSocial] = useState(false);
   const [showMyPosts, setShowMyPosts] = useState(false);
   const [socialTarget, setSocialTarget] = useState<{ board: { id: string; name: string; client_name?: string | null; social_handle?: string | null; client_logo_url?: string | null; social_enabled?: boolean }; postId: string } | null>(null);
-  const { data: myPosts = [] } = useMyPosts();
+  const socialModule = modulesEnabled?.social_media === true || user?.is_superadmin === true;
+  const { data: myPosts = [] } = useMyPosts(socialModule);
   const [filterType, setFilterType] = useState<string>("all");
   const [newCardType, setNewCardType] = useState<string>("none");
 
@@ -359,7 +360,7 @@ export default function TarefasKanban() {
                 <Share2 className="h-3.5 w-3.5" />
                 <span className="hidden sm:inline">{selectedBoard.client_portal_enabled ? "Link do cliente ativo" : "Link do cliente"}</span>
               </Button>
-              {selectedBoard.social_enabled && (
+              {socialModule && selectedBoard.social_enabled && (
                 <Button variant="ghost" size="sm" className="h-7 gap-1.5 text-xs" onClick={() => setShowSocial(true)} title="Artes para o cliente aprovar">
                   <Instagram className="h-3.5 w-3.5" />
                   <span className="hidden sm:inline">Social Mídia</span>

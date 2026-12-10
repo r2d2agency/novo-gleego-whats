@@ -17,6 +17,7 @@ interface ModulesEnabled {
   lead_gleego: boolean;
   doc_signatures: boolean;
   supervisor: boolean;
+  social_media?: boolean;
 }
 
 // Page-level permissions from permission templates
@@ -68,6 +69,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     lead_gleego: false,
     doc_signatures: false,
     supervisor: false,
+    social_media: false,
   };
 
   const refreshUser = async () => {

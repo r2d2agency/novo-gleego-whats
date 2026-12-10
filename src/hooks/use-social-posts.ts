@@ -24,9 +24,10 @@ export function useSocialStorage(enabled = true) {
   });
 }
 
-export function useMyPosts() {
+export function useMyPosts(enabled = true) {
   return useQuery({
     queryKey: ["social-mine"],
+    enabled,
     queryFn: () => api<MyPost[]>("/api/social-posts/mine", { auth: true }),
     refetchInterval: 60000,
   });
@@ -84,6 +85,7 @@ export function useSocialPostMutations(boardId: string | null) {
   const done = () => {
     qc.invalidateQueries({ queryKey: ["social-posts", boardId] });
     qc.invalidateQueries({ queryKey: ["social-mine"] });
+    qc.invalidateQueries({ queryKey: ["social-overview"] });
     qc.invalidateQueries({ queryKey: ["social-storage"] });
   };
   return {
@@ -155,13 +157,46 @@ export function useOrgStorage(orgId: string | null) {
   const qc = useQueryClient();
   const q = useQuery({
     queryKey: ["social-storage-org", orgId],
-    queryFn: () => api<SocialStorage>(`/api/social-posts/storage/organizations/${orgId}`, { auth: true }),
+    queryFn: () => api<SocialStorage & { enabled: boolean }>(`/api/social-posts/storage/organizations/${orgId}`, { auth: true }),
     enabled: !!orgId,
   });
   const set = useMutation({
-    mutationFn: (limit_mb: number | null) =>
-      api<SocialStorage>(`/api/social-posts/storage/organizations/${orgId}`, { method: "PUT", body: { limit_mb }, auth: true }),
+    mutationFn: (body: { limit_mb?: number | null; enabled?: boolean }) =>
+      api<SocialStorage & { enabled: boolean }>(`/api/social-posts/storage/organizations/${orgId}`, { method: "PUT", body, auth: true }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["social-storage-org", orgId] }),
   });
   return { ...q, set };
+}
+
+export type SocialClient = {
+  id: string; name: string; client_name: string | null; social_enabled: boolean; social_handle: string | null;
+  client_logo_url: string | null; client_portal_enabled: boolean; post_count: number;
+};
+export type SocialOverview = {
+  clients: SocialClient[]; others: { id: string; name: string; client_name: string | null }[];
+  posts: SocialPost[]; storage: SocialStorage; can_manage: boolean;
+};
+
+/** Página do módulo: todos os clientes ou um, e "só os meus" */
+export function useSocialOverview(boardId: string | null, mine: boolean) {
+  const params = new URLSearchParams();
+  if (boardId) params.set("board_id", boardId);
+  if (mine) params.set("mine", "1");
+  return useQuery({
+    queryKey: ["social-overview", boardId, mine],
+    queryFn: () => api<SocialOverview>(`/api/social-posts/overview?${params}`, { auth: true }),
+    refetchInterval: 30000,
+  });
+}
+
+export function useSocialClientToggle() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ boardId, ...body }: { boardId: string; enabled?: boolean; handle?: string; client_name?: string }) =>
+      api(`/api/social-posts/boards/${boardId}/social`, { method: "PUT", body, auth: true }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["social-overview"] });
+      qc.invalidateQueries({ queryKey: ["task-boards"] });
+    },
+  });
 }

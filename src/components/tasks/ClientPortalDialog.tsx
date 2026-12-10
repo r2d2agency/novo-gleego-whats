@@ -8,6 +8,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Bell, Check, Instagram, Copy, ExternalLink, Eye, EyeOff, ImagePlus, Loader2, MessageCircle, RefreshCw, Trash2 } from "lucide-react";
 import { useUpload } from "@/hooks/use-upload";
+import { useAuth } from "@/contexts/AuthContext";
 import { useConnections } from "@/hooks/use-connections";
 import { toast } from "sonner";
 import { TaskBoard, TaskBoardColumn, useClientPortal, useTaskColumnMutations } from "@/hooks/use-task-boards";
@@ -23,6 +24,8 @@ interface Props {
 /** Compartilhar o quadro com o cliente: link, nome do cliente e o que ele enxerga */
 export function ClientPortalDialog({ open, onOpenChange, board, columns, columnMut }: Props) {
   const portal = useClientPortal();
+  const { user, modulesEnabled } = useAuth();
+  const socialModule = modulesEnabled?.social_media === true || user?.is_superadmin === true;
   const [clientName, setClientName] = useState(board.client_name || "");
   const [copied, setCopied] = useState(false);
   const [welcome, setWelcome] = useState(board.client_welcome || "");
@@ -156,7 +159,7 @@ export function ClientPortalDialog({ open, onOpenChange, board, columns, columnM
             </div>
           )}
 
-          <div className="space-y-3 rounded-lg border p-3">
+          {socialModule && <div className="space-y-3 rounded-lg border p-3">
             <div className="flex items-center justify-between gap-3">
               <div className="min-w-0">
                 <p className="text-sm font-medium flex items-center gap-2"><Instagram className="h-4 w-4" />Social Mídia</p>
@@ -175,7 +178,7 @@ export function ClientPortalDialog({ open, onOpenChange, board, columns, columnM
                 <p className="text-[10px] text-muted-foreground">Aparece na prévia. A foto do perfil é a logo do cliente.</p>
               </div>
             )}
-          </div>
+          </div>}
 
           <div className="space-y-3 rounded-lg border p-3">
             <div className="flex items-center justify-between gap-3">

@@ -7,13 +7,28 @@ import { logError } from '../logger.js';
 import { getUserOrg, canManage } from './task-boards.js';
 import {
   ensureSocialSchema, loadPosts, socialCounts, saveMedia, validateMedia, stageNeedsMedia, logEvent, contentHash,
-  storageUsage, purgePostMedia, autoCleanup, fileSize, postFields, MOVES, STAGES, STAGE_LABEL,
+  storageUsage, purgePostMedia, autoCleanup, fileSize, postFields, MOVES, STAGES, STAGE_LABEL, socialModuleEnabled,
 } from '../lib/social-posts.js';
 import { notifyBoardClient } from '../lib/task-client-events.js';
 
 /** Social Mídia (lado da equipe): produção, revisão, envio ao cliente e agendamento */
 const router = express.Router();
 router.use(authenticate);
+
+// Só o superadmin passa sem o módulo (para configurar o limite de qualquer empresa)
+router.use(async (req, res, next) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (org?.is_superadmin) return next();
+    if (!org || !(await socialModuleEnabled(org.organization_id))) {
+      return res.status(403).json({ error: 'O módulo Social Mídia não está ativo para a sua empresa', code: 'social_module_off' });
+    }
+    next();
+  } catch (error) {
+    logError('[social] module', error);
+    res.status(500).json({ error: error.message });
+  }
+});
 
 const uploadsDir = path.join(process.cwd(), 'uploads');
 const UUID = /^[0-9a-f-]{36}$/i;
@@ -136,6 +151,76 @@ router.get('/boards/:boardId/posts', async (req, res) => {
     res.json({ posts, counts, storage });
   } catch (error) {
     logError('[social] list', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/**
+ * Tela do módulo: posts de todos os clientes (ou de um), com a lista de clientes para o filtro.
+ * Gestor vê tudo; os demais veem quadros gerais, os que criaram e os posts que estão com eles.
+ */
+router.get('/overview', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'Sem organização' });
+    await ensureSocialSchema();
+    await autoCleanup(org.organization_id);
+    const manager = canManage(org.role);
+    const boards = await query(
+      `SELECT b.id, b.name, b.client_name, b.social_enabled, b.social_handle, b.client_logo_url, b.is_global, b.created_by,
+              b.client_portal_enabled,
+              (SELECT COUNT(*)::int FROM social_posts p WHERE p.board_id = b.id AND p.archived_at IS NULL) AS post_count
+         FROM task_boards b
+        WHERE b.organization_id = $1
+          AND ($2::boolean OR b.is_global OR b.created_by = $3
+               OR EXISTS (SELECT 1 FROM social_posts p WHERE p.board_id = b.id AND p.assigned_to = $3 AND p.archived_at IS NULL))
+        ORDER BY COALESCE(b.client_name, b.name)`,
+      [org.organization_id, manager, req.userId]
+    );
+    const visible = boards.rows;
+    // Só aparecem no filtro os clientes com Social Mídia ligado ou com posts
+    const clients = visible.filter((b) => b.social_enabled || b.post_count > 0);
+    const others = manager ? visible.filter((b) => !b.social_enabled && !b.post_count).map(({ id, name, client_name }) => ({ id, name, client_name })) : [];
+    const boardId = UUID.test(String(req.query.board_id || '')) ? req.query.board_id : null;
+    const mine = req.query.mine === '1';
+    const ids = boardId ? clients.filter((b) => b.id === boardId).map((b) => b.id) : clients.map((b) => b.id);
+    const params = [ids];
+    let where = 'p.board_id = ANY($1::uuid[]) AND p.archived_at IS NULL';
+    if (mine) { params.push(req.userId); where += ` AND p.assigned_to = $${params.length}`; }
+    // Não-gestor só vê, dos quadros privados de outros, os posts que estão com ele
+    if (!manager) {
+      params.push(req.userId);
+      where += ` AND (p.assigned_to = $${params.length} OR EXISTS (SELECT 1 FROM task_boards b WHERE b.id = p.board_id AND (b.is_global OR b.created_by = $${params.length})))`;
+    }
+    const posts = ids.length ? (await query(
+      `SELECT ${postFields(true)} FROM social_posts p WHERE ${where}
+        ORDER BY COALESCE(p.scheduled_for, p.created_at) DESC, p.created_at DESC LIMIT 800`,
+      params
+    )).rows : [];
+    res.json({ clients, others, posts, storage: await storageUsage(org.organization_id), can_manage: manager });
+  } catch (error) {
+    logError('[social] overview', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/** Ligar/desligar o Social Mídia de um cliente (quadro) */
+router.put('/boards/:boardId/social', async (req, res) => {
+  try {
+    const ctx = await boardFor(req, res, req.params.boardId);
+    if (!ctx) return;
+    if (!canManage(ctx.org.role)) return res.status(403).json({ error: 'Só administradores e gestores fazem isso' });
+    const b = req.body || {};
+    const sets = [];
+    const params = [ctx.board.id];
+    if (typeof b.enabled === 'boolean') { params.push(b.enabled); sets.push(`social_enabled = $${params.length}`); }
+    if (b.handle !== undefined) { params.push(String(b.handle || '').replace(/[@\s]/g, '').slice(0, 60) || null); sets.push(`social_handle = $${params.length}`); }
+    if (b.client_name !== undefined) { params.push(text(b.client_name, 255)); sets.push(`client_name = $${params.length}`); }
+    if (!sets.length) return res.status(400).json({ error: 'Nada para mudar' });
+    const r = await query(`UPDATE task_boards SET ${sets.join(', ')} WHERE id = $1 RETURNING id, name, client_name, social_enabled, social_handle`, params);
+    res.json(r.rows[0]);
+  } catch (error) {
+    logError('[social] board toggle', error);
     res.status(500).json({ error: error.message });
   }
 });
@@ -495,10 +580,18 @@ router.put('/storage/organizations/:orgId', async (req, res) => {
     if (!org?.is_superadmin) return res.status(403).json({ error: 'Só o superadmin muda o limite' });
     await ensureSocialSchema();
     if (!UUID.test(req.params.orgId)) return res.status(404).json({ error: 'Empresa não encontrada' });
-    const mb = req.body?.limit_mb === null || req.body?.limit_mb === '' ? null : Math.max(100, Math.min(1024 * 1024, parseInt(req.body?.limit_mb, 10) || 0));
-    const r = await query(`UPDATE organizations SET social_storage_limit_mb = $2 WHERE id = $1 RETURNING id`, [req.params.orgId, mb]);
+    const b = req.body || {};
+    const sets = [];
+    const params = [req.params.orgId];
+    if (b.limit_mb !== undefined) {
+      params.push(b.limit_mb === null || b.limit_mb === '' ? null : Math.max(100, Math.min(1024 * 1024, parseInt(b.limit_mb, 10) || 0)));
+      sets.push(`social_storage_limit_mb = $${params.length}`);
+    }
+    if (typeof b.enabled === 'boolean') { params.push(b.enabled); sets.push(`social_module_enabled = $${params.length}`); }
+    if (!sets.length) return res.status(400).json({ error: 'Nada para mudar' });
+    const r = await query(`UPDATE organizations SET ${sets.join(', ')} WHERE id = $1 RETURNING id`, params);
     if (!r.rows[0]) return res.status(404).json({ error: 'Empresa não encontrada' });
-    res.json(await storageUsage(req.params.orgId));
+    res.json({ ...(await storageUsage(req.params.orgId)), enabled: await socialModuleEnabled(req.params.orgId) });
   } catch (error) {
     logError('[social] storage limit', error);
     res.status(500).json({ error: error.message });
@@ -510,7 +603,7 @@ router.get('/storage/organizations/:orgId', async (req, res) => {
     const org = await getUserOrg(req.userId);
     if (!org?.is_superadmin) return res.status(403).json({ error: 'Só o superadmin vê isso' });
     if (!UUID.test(req.params.orgId)) return res.status(404).json({ error: 'Empresa não encontrada' });
-    res.json(await storageUsage(req.params.orgId));
+    res.json({ ...(await storageUsage(req.params.orgId)), enabled: await socialModuleEnabled(req.params.orgId) });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }

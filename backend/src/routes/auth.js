@@ -142,7 +142,7 @@ router.post('/register', async (req, res) => {
 
     // Fetch role and modules like login does, so the frontend has full context
     const orgRoleResult = await query(
-      `SELECT om.role, o.id as organization_id, o.modules_enabled, om.permission_template_id
+      `SELECT om.role, o.id as organization_id, CASE WHEN o.modules_enabled IS NULL THEN NULL ELSE o.modules_enabled || jsonb_build_object('social_media', COALESCE((to_jsonb(o)->>'social_module_enabled')::boolean, false)) END AS modules_enabled, om.permission_template_id
        FROM organization_members om
        JOIN organizations o ON o.id = om.organization_id
        WHERE om.user_id = $1
@@ -233,7 +233,7 @@ router.post('/login', async (req, res) => {
 
     // Get role and organization info
     const orgResult = await query(
-      `SELECT om.role, o.id as organization_id, o.modules_enabled, om.permission_template_id
+      `SELECT om.role, o.id as organization_id, CASE WHEN o.modules_enabled IS NULL THEN NULL ELSE o.modules_enabled || jsonb_build_object('social_media', COALESCE((to_jsonb(o)->>'social_module_enabled')::boolean, false)) END AS modules_enabled, om.permission_template_id
        FROM organization_members om
        JOIN organizations o ON o.id = om.organization_id
        WHERE om.user_id = $1
@@ -381,7 +381,7 @@ router.get('/me', async (req, res) => {
 
     // Role and organization info (multi-tenant)
     const orgResult = await query(
-      `SELECT om.role, o.id as organization_id, o.modules_enabled, om.permission_template_id
+      `SELECT om.role, o.id as organization_id, CASE WHEN o.modules_enabled IS NULL THEN NULL ELSE o.modules_enabled || jsonb_build_object('social_media', COALESCE((to_jsonb(o)->>'social_module_enabled')::boolean, false)) END AS modules_enabled, om.permission_template_id
        FROM organization_members om
        JOIN organizations o ON o.id = om.organization_id
        WHERE om.user_id = $1
