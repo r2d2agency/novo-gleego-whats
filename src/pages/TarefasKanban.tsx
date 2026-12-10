@@ -13,19 +13,20 @@ import { Calendar } from "@/components/ui/calendar";
 import {
   useTaskBoards, useTaskBoardColumns, useTaskBoardCards,
   useTaskBoardMutations, useTaskColumnMutations, useTaskCardMutations,
-  useEnsureDefaultBoard, useMigrateCRMTasks,
+  useEnsureDefaultBoard, useMigrateCRMTasks, useTaskTypes,
   TaskBoard, TaskBoardColumn,
 } from "@/hooks/use-task-boards";
 import { TaskKanbanBoard } from "@/components/tasks/TaskKanbanBoard";
 import { TaskCardDetailDialog } from "@/components/tasks/TaskCardDetailDialog";
 import { ChecklistTemplateManager } from "@/components/tasks/ChecklistTemplateManager";
 import { ClientPortalDialog } from "@/components/tasks/ClientPortalDialog";
+import { TaskTypeManager } from "@/components/tasks/TaskTypeManager";
 import { useAuth } from "@/contexts/AuthContext";
 import { useOrganizations } from "@/hooks/use-organizations";
 import { cn } from "@/lib/utils";
 import {
   Plus, Kanban, LayoutGrid, Settings, Trash2, ListChecks, Download, GanttChart,
-  Loader2, ChevronDown, Pencil, Filter, CalendarIcon, Users, X, Share2
+  Loader2, ChevronDown, Pencil, Filter, CalendarIcon, Users, X, Share2, Tags
 } from "lucide-react";
 import { format, parseISO, differenceInDays } from "date-fns";
 import { ptBR } from "date-fns/locale";
@@ -45,6 +46,10 @@ export default function TarefasKanban() {
   const boardMut = useTaskBoardMutations();
   const ensureDefault = useEnsureDefaultBoard();
   const migrateTasks = useMigrateCRMTasks();
+  const { data: taskTypes = [] } = useTaskTypes();
+  const [showTypes, setShowTypes] = useState(false);
+  const [filterType, setFilterType] = useState<string>("all");
+  const [newCardType, setNewCardType] = useState<string>("none");
 
   const [selectedBoardId, setSelectedBoardId] = useState<string | null>(null);
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
@@ -98,15 +103,17 @@ export default function TarefasKanban() {
     filter_user: filterUser,
     due_from: filterDueFrom ? format(filterDueFrom, 'yyyy-MM-dd') : undefined,
     due_to: filterDueTo ? format(filterDueTo, 'yyyy-MM-dd') : undefined,
-  }), [filterUser, filterDueFrom, filterDueTo]);
+    filter_type: filterType,
+  }), [filterUser, filterDueFrom, filterDueTo, filterType]);
 
   const { data: cards, isLoading: cardsLoading } = useTaskBoardCards(selectedBoardId, cardFilters);
   const columnMut = useTaskColumnMutations(selectedBoardId);
   const cardMut = useTaskCardMutations(selectedBoardId);
 
-  const hasActiveFilters = filterUser !== 'all' || !!filterDueFrom || !!filterDueTo;
+  const hasActiveFilters = filterUser !== 'all' || !!filterDueFrom || !!filterDueTo || filterType !== 'all';
 
   const clearFilters = () => {
+    setFilterType("all");
     setFilterUser("all");
     setFilterDueFrom(undefined);
     setFilterDueTo(undefined);
@@ -141,9 +148,11 @@ export default function TarefasKanban() {
       column_id: firstCol.id,
       title: newCardTitle,
       assigned_to: newCardAssignee || undefined,
+      type_id: newCardType !== "none" ? newCardType : undefined,
     } as any);
     setNewCardTitle("");
     setNewCardAssignee("");
+    setNewCardType("none");
     setShowNewCard(false);
   };
 
@@ -173,6 +182,11 @@ export default function TarefasKanban() {
             <p className="text-sm text-muted-foreground">Gerencie suas tarefas em quadros Kanban</p>
           </div>
           <div className="flex items-center gap-2 flex-wrap">
+            {isAdmin && (
+              <Button variant="outline" size="sm" onClick={() => setShowTypes(true)}>
+                <Tags className="h-4 w-4 mr-2" />Tipos de tarefa
+              </Button>
+            )}
             <Button variant="outline" size="sm" onClick={() => setShowTemplates(true)}>
               <ListChecks className="h-4 w-4 mr-2" />Templates
             </Button>
@@ -203,7 +217,7 @@ export default function TarefasKanban() {
             Filtros
             {hasActiveFilters && (
               <Badge variant="secondary" className="h-4 px-1 text-[10px] ml-1">
-                {[filterUser !== 'all', !!filterDueFrom, !!filterDueTo].filter(Boolean).length}
+                {[filterUser !== 'all', !!filterDueFrom, !!filterDueTo, filterType !== 'all'].filter(Boolean).length}
               </Badge>
             )}
           </Button>
@@ -216,6 +230,22 @@ export default function TarefasKanban() {
 
           {showFilters && (
             <>
+              <Select value={filterType} onValueChange={setFilterType}>
+                <SelectTrigger className="w-[160px] h-8 text-xs">
+                  <Tags className="h-3.5 w-3.5 mr-1.5" />
+                  <SelectValue placeholder="Todos os tipos" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">Todos os tipos</SelectItem>
+                  {taskTypes.map(t => (
+                    <SelectItem key={t.id} value={t.id}>
+                      <span className="inline-flex items-center gap-2"><span className="h-2 w-2 rounded-full" style={{ backgroundColor: t.color }} />{t.name}</span>
+                    </SelectItem>
+                  ))}
+                  <SelectItem value="none">Sem tipo</SelectItem>
+                </SelectContent>
+              </Select>
+
               {/* User filter - for admin/manager on any board */}
               {isAdmin && (
                 <Select value={filterUser} onValueChange={setFilterUser}>
@@ -438,6 +468,22 @@ export default function TarefasKanban() {
                 placeholder="Título do card"
                 autoFocus
               />
+              {taskTypes.length > 0 && (
+                <div>
+                  <label className="text-xs text-muted-foreground mb-1 block">Tipo</label>
+                  <Select value={newCardType} onValueChange={setNewCardType}>
+                    <SelectTrigger className="h-8 text-xs"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="none">Sem tipo</SelectItem>
+                      {taskTypes.map(t => (
+                        <SelectItem key={t.id} value={t.id}>
+                          <span className="inline-flex items-center gap-2"><span className="h-2 w-2 rounded-full" style={{ backgroundColor: t.color }} />{t.name}</span>
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
               {/* Assignee - on global boards, allow assigning to other users */}
               {selectedBoard?.is_global && orgMembers.length > 0 && (
                 <div>
@@ -490,6 +536,7 @@ export default function TarefasKanban() {
 
         {/* Checklist Templates */}
         <ChecklistTemplateManager open={showTemplates} onOpenChange={setShowTemplates} />
+        <TaskTypeManager open={showTypes} onOpenChange={setShowTypes} />
       </div>
     </MainLayout>
   );

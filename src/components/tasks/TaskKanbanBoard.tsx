@@ -1,3 +1,4 @@
+import { TaskTypeBadge } from "./TaskTypeManager";
 import { useState, useMemo } from "react";
 import {
   DndContext, DragOverlay, closestCenter, DragStartEvent, DragEndEvent, DragOverEvent,
@@ -72,6 +73,7 @@ function MiniTaskCard({ card, isDragging, onClick }: { card: TaskCard; isDraggin
         );
       })()}
 
+      {card.type_name && <TaskTypeBadge name={card.type_name} color={card.type_color} className="mb-1.5 mr-1" />}
       {card.approval_status && (
         <span className={cn("inline-flex items-center gap-1 text-[10px] font-medium px-1.5 py-0.5 rounded-full mb-1.5 w-fit",
           card.approval_status === "pending" && "bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400",

@@ -9,6 +9,7 @@ import { MessageNotifications } from "./MessageNotifications";
 import { CRMAlerts } from "./CRMAlerts";
 import { ConnectionStatusIndicator } from "./ConnectionStatusIndicator";
 import { SoundToggle } from "./SoundToggle";
+import { ThemeToggle } from "./ThemeToggle";
 
 function getGreeting(hour: number): { text: string; icon: typeof Sun } {
   if (hour >= 5 && hour < 12) {
@@ -75,6 +76,9 @@ export function TopBar() {
 
         {/* Sound mute toggle */}
         <SoundToggle />
+
+        {/* Claro / escuro */}
+        <ThemeToggle />
 
         {/* Divider */}
         <div className="h-6 w-px bg-border" />

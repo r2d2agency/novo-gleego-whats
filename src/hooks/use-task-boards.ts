@@ -36,8 +36,19 @@ export interface TaskBoardColumn {
   created_at: string;
 }
 
+export interface TaskType {
+  id: string;
+  name: string;
+  color: string;
+  position: number;
+  client_visible: boolean;
+}
+
 export interface TaskCard {
   id: string;
+  type_id?: string | null;
+  type_name?: string | null;
+  type_color?: string | null;
   organization_id: string;
   board_id: string;
   column_id: string;
@@ -162,15 +173,16 @@ export function useTaskBoardColumns(boardId: string | null) {
   });
 }
 
-export function useTaskBoardCards(boardId: string | null, filters?: { filter_user?: string; due_from?: string; due_to?: string }) {
+export function useTaskBoardCards(boardId: string | null, filters?: { filter_user?: string; due_from?: string; due_to?: string; filter_type?: string }) {
   const filterParams = new URLSearchParams();
   if (filters?.filter_user && filters.filter_user !== 'all') filterParams.set('filter_user', filters.filter_user);
   if (filters?.due_from) filterParams.set('due_from', filters.due_from);
   if (filters?.due_to) filterParams.set('due_to', filters.due_to);
+  if (filters?.filter_type && filters.filter_type !== 'all') filterParams.set('filter_type', filters.filter_type);
   const qs = filterParams.toString();
 
   return useQuery<TaskCard[]>({
-    queryKey: ["task-board-cards", boardId, filters?.filter_user || 'all', filters?.due_from || '', filters?.due_to || ''],
+    queryKey: ["task-board-cards", boardId, filters?.filter_user || 'all', filters?.due_from || '', filters?.due_to || '', filters?.filter_type || 'all'],
     queryFn: () => api(`/api/task-boards/boards/${boardId}/cards${qs ? `?${qs}` : ''}`, { auth: true }),
     enabled: !!boardId,
   });
@@ -459,6 +471,44 @@ export function useClientPortal() {
       qc.invalidateQueries({ queryKey: ["task-card-detail"] });
     },
   });
+}
+
+/** Tipos de tarefa da empresa (Solicitação, Correção, Bug...) */
+export function useTaskTypes() {
+  return useQuery({
+    queryKey: ["task-types"],
+    queryFn: () => api<TaskType[]>("/api/task-boards/task-types", { auth: true }),
+    staleTime: 60000,
+  });
+}
+
+export function useTaskTypeMutations() {
+  const qc = useQueryClient();
+  const done = () => {
+    qc.invalidateQueries({ queryKey: ["task-types"] });
+    qc.invalidateQueries({ queryKey: ["task-board-cards"] });
+    qc.invalidateQueries({ queryKey: ["task-card-detail"] });
+  };
+  return {
+    create: useMutation({
+      mutationFn: (body: { name: string; color: string; client_visible?: boolean }) =>
+        api<TaskType>("/api/task-boards/task-types", { method: "POST", body, auth: true }),
+      onSuccess: done,
+    }),
+    update: useMutation({
+      mutationFn: ({ id, ...body }: { id: string; name?: string; color?: string; client_visible?: boolean }) =>
+        api<TaskType>(`/api/task-boards/task-types/${id}`, { method: "PUT", body, auth: true }),
+      onSuccess: done,
+    }),
+    remove: useMutation({
+      mutationFn: (id: string) => api(`/api/task-boards/task-types/${id}`, { method: "DELETE", auth: true }),
+      onSuccess: done,
+    }),
+    reorder: useMutation({
+      mutationFn: (ids: string[]) => api("/api/task-boards/task-types/reorder", { method: "PUT", body: { ids }, auth: true }),
+      onSuccess: done,
+    }),
+  };
 }
 
 /** Pedir (ou cancelar) a aprovação do cliente num card */

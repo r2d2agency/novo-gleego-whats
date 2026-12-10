@@ -6,6 +6,7 @@ import { CRMAlerts } from "./CRMAlerts";
 import { ConnectionStatusIndicator } from "./ConnectionStatusIndicator";
 import { GroupSecretaryPopup } from "./GroupSecretaryPopup";
 import { SoundToggle } from "./SoundToggle";
+import { ThemeToggle } from "./ThemeToggle";
 
 interface MainLayoutProps {
   children: ReactNode;
@@ -33,6 +34,7 @@ export function MainLayout({ children }: MainLayoutProps) {
         <MessageNotifications />
         <CRMAlerts />
         <SoundToggle />
+        <ThemeToggle />
       </div>}
       
       {/* Desktop: margin-left for collapsed sidebar + top bar, Mobile/Tablet: no margin */}

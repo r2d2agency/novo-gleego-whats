@@ -5,6 +5,7 @@ import path from 'path';
 import multer from 'multer';
 import { query } from '../db.js';
 import { logError } from '../logger.js';
+import { ensureTaskTypesSchema, listTaskTypes, validTaskTypeId } from '../lib/task-types.js';
 
 /**
  * Portal do cliente do Gestor de Tarefas (público, pelo link do quadro).
@@ -47,6 +48,7 @@ const clean = (v, max) => (v === undefined || v === null ? '' : String(v)).trim(
 
 async function loadBoard(token) {
   if (!token || token.length < 20) return null;
+  await ensureTaskTypesSchema();
   const r = await query(
     `SELECT b.id, b.organization_id, b.name, b.client_name, b.created_by, b.client_logo_url, b.client_welcome,
             u.name AS team_name
@@ -72,6 +74,9 @@ async function visibleColumns(boardId) {
 const CARD_FIELDS = `
   tc.id, tc.column_id, tc.title, tc.description, tc.priority, tc.due_date, tc.status, tc.completed_at,
   tc.client_requested, tc.requester_name, tc.requester_department, tc.created_at, tc.updated_at, tc.position,
+  tc.type_id,
+  (SELECT t.name FROM task_types t WHERE t.id = tc.type_id) AS type_name,
+  (SELECT t.color FROM task_types t WHERE t.id = tc.type_id) AS type_color,
   tc.client_event_at, tc.client_event, tc.approval_status, tc.approval_note, tc.approval_requested_at, tc.approval_answered_at,
   (SELECT split_part(u.name, ' ', 1) FROM users u WHERE u.id = tc.assigned_to) AS responsible,
   (SELECT COUNT(*) FROM task_card_checklist_items i JOIN task_card_checklists cl ON cl.id = i.checklist_id WHERE cl.card_id = tc.id)::int AS checklist_total,
@@ -126,6 +131,7 @@ router.get('/:token', async (req, res) => {
         welcome: board.client_welcome,
         team_name: board.team_name,
       },
+      types: await listTaskTypes(board.organization_id, { clientOnly: true }).then((l) => l.map(({ id, name, color }) => ({ id, name, color }))),
       columns,
       cards: cards.rows,
     });
@@ -231,6 +237,8 @@ router.post('/:token/requests', async (req, res) => {
        board.created_by, ['low', 'medium', 'high', 'urgent'].includes(b.priority) ? b.priority : 'medium',
        name, clean(b.department, 120) || null]
     );
+    const typeId = await validTaskTypeId(board.organization_id, b.type_id, { clientOnly: true });
+    if (typeId) await query(`UPDATE task_cards SET type_id = $1 WHERE id = $2`, [typeId, ins.rows[0].id]);
     await saveAttachments(ins.rows[0].id, b.attachments);
     notifyTeam(board, ins.rows[0], `Novo pedido de ${board.client_name || name}`, title);
     res.status(201).json({ ok: true, id: ins.rows[0].id });

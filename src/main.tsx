@@ -6,7 +6,7 @@ import "./index.css";
 import "./lib/pwa";
 
 // Initialize theme before render to prevent flash
-const savedTheme = localStorage.getItem('app-theme') || 'dark';
+const savedTheme = localStorage.getItem('app-theme') || 'light';
 const effectiveTheme = savedTheme === 'system' 
   ? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
   : savedTheme;

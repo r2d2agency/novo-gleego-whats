@@ -5,6 +5,7 @@ import { authenticate } from '../middleware/auth.js';
 import { logInfo, logError } from '../logger.js';
 import { normalizeBrazilDateTime } from '../lib/timezone.js';
 import { recordClientEvent } from '../lib/task-client-events.js';
+import { ensureTaskTypesSchema, listTaskTypes, validTaskTypeId } from '../lib/task-types.js';
 
 const router = express.Router();
 router.use(authenticate);
@@ -174,6 +175,7 @@ router.use(authenticate);
     ]) {
       try { await query(sql); } catch (e) { logError('[TaskBoards] portal column', e); }
     }
+    try { await ensureTaskTypesSchema(); } catch {}
     logInfo('[TaskBoards] Self-healing tables check complete');
   } catch (e) {
     logError('[TaskBoards] Self-healing error', e);
@@ -535,7 +537,7 @@ router.get('/boards/:boardId/cards', async (req, res) => {
     }
 
     const isManagerOrAdmin = canManage(org.role);
-    const { filter_user, due_from, due_to } = req.query;
+    const { filter_user, due_from, due_to, filter_type } = req.query;
 
     let extraFilters = '';
     const params = [req.params.boardId];
@@ -565,6 +567,13 @@ router.get('/boards/:boardId/cards', async (req, res) => {
       params.push(due_to);
       paramIdx++;
     }
+    if (filter_type === 'none') {
+      extraFilters += ` AND tc.type_id IS NULL`;
+    } else if (filter_type && filter_type !== 'all') {
+      extraFilters += ` AND tc.type_id = $${paramIdx}`;
+      params.push(filter_type);
+      paramIdx++;
+    }
 
     const result = await query(
       `SELECT tc.*, u.name as assigned_name, cu.name as creator_name,
@@ -577,8 +586,10 @@ router.get('/boards/:boardId/cards', async (req, res) => {
                JOIN task_card_checklists tcl3 ON tcl3.id = tci2.checklist_id 
                WHERE tcl3.card_id = tc.id AND tci2.is_completed = true) as checklist_done,
               (SELECT COUNT(*) FROM task_card_attachments tca WHERE tca.card_id = tc.id) as attachment_count,
-              (SELECT COUNT(*) FROM task_card_comments tcc WHERE tcc.card_id = tc.id) as comment_count
+              (SELECT COUNT(*) FROM task_card_comments tcc WHERE tcc.card_id = tc.id) as comment_count,
+              tt.name as type_name, tt.color as type_color
        FROM task_cards tc
+       LEFT JOIN task_types tt ON tt.id = tc.type_id
        LEFT JOIN users u ON u.id = tc.assigned_to
        LEFT JOIN users cu ON cu.id = tc.created_by
        LEFT JOIN crm_deals d ON d.id = tc.deal_id
@@ -601,9 +612,11 @@ router.get('/cards/:id', async (req, res) => {
       `SELECT tc.*, u.name as assigned_name, cu.name as creator_name,
               d.title as deal_title, comp.name as company_name,
               p.title as project_title, ps.name as project_stage,
-              COALESCE(b.client_portal_enabled, false) AS board_client_portal
+              COALESCE(b.client_portal_enabled, false) AS board_client_portal,
+              tt.name as type_name, tt.color as type_color
        FROM task_cards tc
        LEFT JOIN task_boards b ON b.id = tc.board_id
+       LEFT JOIN task_types tt ON tt.id = tc.type_id
        LEFT JOIN users u ON u.id = tc.assigned_to
        LEFT JOIN users cu ON cu.id = tc.created_by
        LEFT JOIN crm_deals d ON d.id = tc.deal_id
@@ -663,7 +676,7 @@ router.post('/cards', async (req, res) => {
     const org = await getUserOrg(req.userId);
     if (!org) return res.status(403).json({ error: 'Sem organização' });
 
-    const { board_id, column_id, title, description, assigned_to, due_date, start_date, priority, deal_id, company_id, contact_phone, contact_name, cover_image_url, source_module } = req.body;
+    const { board_id, column_id, title, description, assigned_to, due_date, start_date, priority, deal_id, company_id, contact_phone, contact_name, cover_image_url, source_module, type_id } = req.body;
 
     // Check board access
     const board = await query(`SELECT * FROM task_boards WHERE id = $1 AND organization_id = $2`, [board_id, org.organization_id]);
@@ -685,6 +698,11 @@ router.post('/cards', async (req, res) => {
        RETURNING *`,
       [org.organization_id, board_id, column_id, title, description, maxPos.rows[0].next_pos, finalAssignee, req.userId, normalizedDueDate, normalizedStartDate, priority || 'medium', deal_id, company_id, contact_phone, contact_name, cover_image_url, source_module || 'manual']
     );
+    const typeId = await validTaskTypeId(org.organization_id, type_id);
+    if (typeId) {
+      await query(`UPDATE task_cards SET type_id = $1 WHERE id = $2`, [typeId, result.rows[0].id]);
+      result.rows[0].type_id = typeId;
+    }
     res.json(result.rows[0]);
   } catch (error) {
     logError('[TaskBoards] Create card error', error);
@@ -696,6 +714,15 @@ router.post('/cards', async (req, res) => {
 router.put('/cards/:id', async (req, res) => {
   try {
     const { title, description, assigned_to, due_date, start_date, priority, cover_image_url, deal_id, company_id, contact_phone, contact_name, status, project_id, client_visible } = req.body;
+    // Tipo: precisa ser um tipo ativo da empresa do card (null limpa)
+    let typeValue;
+    if (req.body.type_id === null || req.body.type_id === '') {
+      typeValue = null;
+    } else if (req.body.type_id !== undefined) {
+      const owner = await query(`SELECT organization_id FROM task_cards WHERE id = $1`, [req.params.id]);
+      typeValue = owner.rows[0] ? await validTaskTypeId(owner.rows[0].organization_id, req.body.type_id) : null;
+      if (!typeValue) return res.status(400).json({ error: 'Tipo de tarefa inválido' });
+    }
 
     const updates = [];
     const params = [];
@@ -707,6 +734,7 @@ router.put('/cards/:id', async (req, res) => {
       start_date: start_date === undefined ? undefined : normalizeBrazilDateTime(start_date),
       priority, cover_image_url, deal_id, company_id, contact_phone, contact_name, status, project_id,
       client_visible: typeof client_visible === 'boolean' ? client_visible : undefined,
+      type_id: typeValue,
     };
     for (const [key, val] of Object.entries(fields)) {
       if (val !== undefined) {
@@ -827,6 +855,113 @@ router.post('/cards/:id/move', async (req, res) => {
   }
 });
 
+// ========== TIPOS DE TAREFA ==========
+const TYPE_COLOR = /^#[0-9a-fA-F]{6}$/;
+
+router.get('/task-types', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'Sem organização' });
+    res.json(await listTaskTypes(org.organization_id));
+  } catch (error) {
+    logError('[TaskBoards] list types', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+async function typeNameTaken(orgId, name, exceptId = null) {
+  const r = await query(
+    `SELECT 1 FROM task_types WHERE organization_id = $1 AND LOWER(name) = LOWER($2) AND archived_at IS NULL AND id IS DISTINCT FROM $3`,
+    [orgId, name, exceptId]
+  );
+  return !!r.rows[0];
+}
+
+function typeError(res, error) {
+  if (error.code === '23505') return res.status(409).json({ error: 'Já existe um tipo com esse nome' });
+  logError('[TaskBoards] task type', error);
+  return res.status(500).json({ error: error.message });
+}
+
+router.post('/task-types', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'Sem organização' });
+    if (!canManage(org.role)) return res.status(403).json({ error: 'Só administradores e gestores mudam os tipos' });
+    const name = String(req.body?.name || '').trim().slice(0, 60);
+    if (!name) return res.status(400).json({ error: 'Dê um nome ao tipo' });
+    const color = TYPE_COLOR.test(req.body?.color || '') ? req.body.color : '#6366f1';
+    await listTaskTypes(org.organization_id); // garante tabela e padrões
+    if (await typeNameTaken(org.organization_id, name)) return res.status(409).json({ error: 'Já existe um tipo com esse nome' });
+    const r = await query(
+      `INSERT INTO task_types (organization_id, name, color, client_visible, position)
+       VALUES ($1, $2, $3, $4, (SELECT COALESCE(MAX(position), -1) + 1 FROM task_types WHERE organization_id = $1))
+       RETURNING id, name, color, position, client_visible`,
+      [org.organization_id, name, color, req.body?.client_visible !== false]
+    );
+    res.status(201).json(r.rows[0]);
+  } catch (error) {
+    typeError(res, error);
+  }
+});
+
+router.put('/task-types/reorder', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'Sem organização' });
+    if (!canManage(org.role)) return res.status(403).json({ error: 'Só administradores e gestores mudam os tipos' });
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids.slice(0, 200) : [];
+    for (const [i, id] of ids.entries()) {
+      await query(`UPDATE task_types SET position = $1 WHERE id = $2 AND organization_id = $3`, [i, id, org.organization_id]);
+    }
+    res.json({ ok: true });
+  } catch (error) {
+    typeError(res, error);
+  }
+});
+
+router.put('/task-types/:id', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'Sem organização' });
+    if (!canManage(org.role)) return res.status(403).json({ error: 'Só administradores e gestores mudam os tipos' });
+    const b = req.body || {};
+    const name = b.name === undefined ? null : String(b.name).trim().slice(0, 60);
+    if (name === '') return res.status(400).json({ error: 'Dê um nome ao tipo' });
+    const color = b.color === undefined ? null : TYPE_COLOR.test(b.color) ? b.color : null;
+    if (b.color !== undefined && !color) return res.status(400).json({ error: 'Cor inválida' });
+    if (name && await typeNameTaken(org.organization_id, name, req.params.id)) return res.status(409).json({ error: 'Já existe um tipo com esse nome' });
+    const r = await query(
+      `UPDATE task_types SET name = COALESCE($1, name), color = COALESCE($2, color),
+              client_visible = COALESCE($3, client_visible)
+        WHERE id = $4 AND organization_id = $5 AND archived_at IS NULL
+        RETURNING id, name, color, position, client_visible`,
+      [name, color, typeof b.client_visible === 'boolean' ? b.client_visible : null, req.params.id, org.organization_id]
+    );
+    if (!r.rows[0]) return res.status(404).json({ error: 'Tipo não encontrado' });
+    res.json(r.rows[0]);
+  } catch (error) {
+    typeError(res, error);
+  }
+});
+
+// Excluir arquiva: os cards que já usam o tipo continuam mostrando
+router.delete('/task-types/:id', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'Sem organização' });
+    if (!canManage(org.role)) return res.status(403).json({ error: 'Só administradores e gestores mudam os tipos' });
+    const r = await query(
+      `UPDATE task_types SET archived_at = NOW() WHERE id = $1 AND organization_id = $2 AND archived_at IS NULL RETURNING id`,
+      [req.params.id, org.organization_id]
+    );
+    if (!r.rows[0]) return res.status(404).json({ error: 'Tipo não encontrado' });
+    res.json({ ok: true });
+  } catch (error) {
+    typeError(res, error);
+  }
+});
+
 // Pedir aprovação do cliente (aparece em destaque no portal e avisa no WhatsApp)
 router.post('/cards/:id/request-approval', async (req, res) => {
   try {
@@ -903,6 +1038,7 @@ router.post('/cards/:id/duplicate', async (req, res) => {
        card.assigned_to, req.userId, card.due_date, card.start_date, card.priority, card.deal_id, card.company_id,
        card.contact_phone, card.contact_name, card.cover_image_url, card.project_id]
     );
+    if (card.type_id) await query(`UPDATE task_cards SET type_id = $1 WHERE id = $2`, [card.type_id, result.rows[0].id]);
 
     // Duplicate checklists and items
     const checklists = await query(`SELECT * FROM task_card_checklists WHERE card_id = $1 ORDER BY position`, [card.id]);

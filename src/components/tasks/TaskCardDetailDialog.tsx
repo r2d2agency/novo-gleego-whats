@@ -13,7 +13,7 @@ import { Calendar as CalendarComponent } from "@/components/ui/calendar";
 import {
   TaskCardDetail, TaskChecklist, ChecklistTemplate,
   useTaskCardDetail, useTaskCardMutations, useChecklistMutations,
-  useTaskAttachmentMutations, useTaskCommentMutations, useChecklistTemplates, useCardApproval,
+  useTaskAttachmentMutations, useTaskCommentMutations, useChecklistTemplates, useCardApproval, useTaskTypes,
 } from "@/hooks/use-task-boards";
 import { useUpload } from "@/hooks/use-upload";
 import { useAuth } from "@/contexts/AuthContext";
@@ -59,6 +59,7 @@ export function TaskCardDetailDialog({ cardId, boardId, isGlobal, open, onOpenCh
   const attachMut = useTaskAttachmentMutations(cardId);
   const commentMut = useTaskCommentMutations(cardId);
   const approval = useCardApproval(cardId, boardId);
+  const { data: taskTypes = [] } = useTaskTypes();
   const [approvalNote, setApprovalNote] = useState("");
   const [askingApproval, setAskingApproval] = useState(false);
   const { data: templates } = useChecklistTemplates();
@@ -718,6 +719,25 @@ export function TaskCardDetailDialog({ cardId, boardId, isGlobal, open, onOpenCh
                             <span className={cn("flex items-center gap-1.5", s.color)}>
                               <s.icon className="h-3.5 w-3.5" />{s.label}
                             </span>
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  {/* Tipo */}
+                  <div>
+                    <label className="text-xs text-muted-foreground">Tipo</label>
+                    <Select value={card.type_id || "none"} onValueChange={v => handleUpdateField('type_id', v === "none" ? null : v)}>
+                      <SelectTrigger className="h-8 mt-1"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="none">Sem tipo</SelectItem>
+                        {card.type_id && !taskTypes.some(t => t.id === card.type_id) && (
+                          <SelectItem value={card.type_id}>{card.type_name} (excluído)</SelectItem>
+                        )}
+                        {taskTypes.map(t => (
+                          <SelectItem key={t.id} value={t.id}>
+                            <span className="inline-flex items-center gap-2"><span className="h-2 w-2 rounded-full" style={{ backgroundColor: t.color }} />{t.name}</span>
                           </SelectItem>
                         ))}
                       </SelectContent>

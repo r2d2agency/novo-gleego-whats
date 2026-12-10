@@ -11,6 +11,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { cn } from "@/lib/utils";
 import { api, API_URL } from "@/lib/api";
 import { toast } from "sonner";
+import { ThemeToggle } from "@/components/layout/ThemeToggle";
+import { TaskTypeBadge } from "@/components/tasks/TaskTypeManager";
 import {
   AlertTriangle, Bell, CalendarDays, CheckCircle2, Clock, FileText, Loader2, MessageSquare, Paperclip,
   Plus, Search, Send, ThumbsUp, User, X,
@@ -19,7 +21,7 @@ import {
 type Column = { id: string; name: string; color: string; position: number; is_done_column: boolean };
 type Approval = "pending" | "approved" | "changes_requested" | null;
 type PortalCard = {
-  id: string; column_id: string; title: string; description: string | null; priority: string;
+  id: string; column_id: string; title: string; type_id: string | null; type_name: string | null; type_color: string | null; description: string | null; priority: string;
   due_date: string | null; status: string; completed_at: string | null; client_requested: boolean;
   requester_name: string | null; requester_department: string | null; created_at: string; updated_at: string;
   checklist_total: number; checklist_done: number; attachment_count: number; comment_count: number;
@@ -30,7 +32,9 @@ type PortalData = {
   board: { name: string; client_name: string | null; logo_url: string | null; welcome: string | null; team_name: string | null };
   columns: Column[];
   cards: PortalCard[];
+  types: TaskTypeOption[];
 };
+type TaskTypeOption = { id: string; name: string; color: string };
 type Attachment = { id: string; file_url: string; file_name: string | null; file_type: string | null; from_client: boolean; created_at: string };
 type Comment = { id: string; content: string; created_at: string; from_client: boolean; author: string };
 type CardDetail = PortalCard & { comments: Comment[]; attachments: Attachment[] };
@@ -160,6 +164,7 @@ export default function PortalTarefas() {
   const [to, setTo] = useState("");
   const [situation, setSituation] = useState<Situation>("todos");
   const [search, setSearch] = useState("");
+  const [typeFilter, setTypeFilter] = useState("todos");
 
   const doneCols = useMemo(() => new Set((data?.columns || []).filter((c) => c.is_done_column).map((c) => c.id)), [data]);
   const isDone = useCallback((c: PortalCard) => doneCols.has(c.column_id), [doneCols]);
@@ -186,6 +191,7 @@ export default function PortalTarefas() {
     const term = search.trim().toLowerCase();
     return inPeriod.filter((c) => {
       if (term && !`${c.title} ${c.description || ""} ${c.requester_name || ""}`.toLowerCase().includes(term)) return false;
+      if (typeFilter !== "todos" && c.type_id !== typeFilter) return false;
       switch (situation) {
         case "abertos": return !isDone(c);
         case "concluidos": return isDone(c);
@@ -195,7 +201,7 @@ export default function PortalTarefas() {
         default: return true;
       }
     });
-  }, [inPeriod, search, situation, isDone, isNew, isLate]);
+  }, [inPeriod, search, situation, typeFilter, isDone, isNew, isLate]);
 
   const stats = useMemo(() => {
     const done = inPeriod.filter(isDone);
@@ -255,7 +261,10 @@ export default function PortalTarefas() {
               )}
             </div>
           </div>
-          <Button onClick={() => setNewOpen(true)}><Plus className="h-4 w-4 mr-2" />Nova solicitação</Button>
+          <div className="flex items-center gap-1">
+            <ThemeToggle />
+            <Button onClick={() => setNewOpen(true)}><Plus className="h-4 w-4 mr-2" />Nova solicitação</Button>
+          </div>
         </div>
       </header>
 
@@ -307,6 +316,19 @@ export default function PortalTarefas() {
               </div>
             </>
           )}
+          {data.types?.length > 0 && (
+            <Select value={typeFilter} onValueChange={setTypeFilter}>
+              <SelectTrigger className="w-[160px]" aria-label="Tipo"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="todos">Todos os tipos</SelectItem>
+                {data.types.map((t) => (
+                  <SelectItem key={t.id} value={t.id}>
+                    <span className="inline-flex items-center gap-2"><span className="h-2 w-2 rounded-full" style={{ backgroundColor: t.color }} />{t.name}</span>
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
           <Select value={situation} onValueChange={(v) => setSituation(v as Situation)}>
             <SelectTrigger className="w-[190px]" aria-label="Situação"><SelectValue /></SelectTrigger>
             <SelectContent>
@@ -353,8 +375,9 @@ export default function PortalTarefas() {
                           className={cn("w-full rounded-md border bg-background p-3 text-left shadow-sm transition hover:border-primary/50",
                             c.approval_status === "pending" && "border-amber-400", fresh && "ring-1 ring-blue-400")}
                         >
-                          {(fresh || c.approval_status) && (
+                          {(fresh || c.approval_status || c.type_name) && (
                             <div className="mb-1.5 flex flex-wrap items-center gap-1">
+                              <TaskTypeBadge name={c.type_name} color={c.type_color} />
                               {fresh && <span className="inline-flex items-center gap-1 rounded-full bg-blue-100 px-2 py-0.5 text-[10px] font-semibold text-blue-800 dark:bg-blue-900/40 dark:text-blue-300"><span className="h-1.5 w-1.5 rounded-full bg-blue-600" />Novidade</span>}
                               <ApprovalBadge status={c.approval_status} />
                             </div>
@@ -395,14 +418,17 @@ export default function PortalTarefas() {
         )}
       </main>
 
-      <NewRequestDialog token={token} open={newOpen} onOpenChange={setNewOpen} onDone={() => qc.invalidateQueries({ queryKey: ["portal-tarefas", token] })} />
+      <NewRequestDialog token={token} types={data.types || []} open={newOpen} onOpenChange={setNewOpen} onDone={() => qc.invalidateQueries({ queryKey: ["portal-tarefas", token] })} />
       <CardDialog token={token} cardId={openCard} columns={data.columns} onClose={() => setOpenCard(null)}
         onChanged={() => qc.invalidateQueries({ queryKey: ["portal-tarefas", token] })} />
     </div>
   );
 }
 
-function NewRequestDialog({ token, open, onOpenChange, onDone }: { token: string; open: boolean; onOpenChange: (v: boolean) => void; onDone: () => void }) {
+function NewRequestDialog({ token, types, open, onOpenChange, onDone }: {
+  token: string; types: TaskTypeOption[]; open: boolean; onOpenChange: (v: boolean) => void; onDone: () => void;
+}) {
+  const [typeId, setTypeId] = useState("");
   const [name, setName] = useState(() => localStorage.getItem(NAME_KEY) || "");
   const [department, setDepartment] = useState("");
   const [title, setTitle] = useState("");
@@ -416,11 +442,11 @@ function NewRequestDialog({ token, open, onOpenChange, onDone }: { token: string
       const attachments = await uploadFiles(token, files);
       await api(`/api/task-portal/${token}/requests`, {
         method: "POST", auth: false,
-        body: { requester_name: name, department, title, description, attachments },
+        body: { requester_name: name, department, title, description, attachments, type_id: typeId || undefined },
       });
       localStorage.setItem(NAME_KEY, name.trim());
       toast.success("Pedido enviado! Você acompanha o andamento por aqui.");
-      setTitle(""); setDescription(""); setFiles([]);
+      setTitle(""); setDescription(""); setFiles([]); setTypeId("");
       onOpenChange(false);
       onDone();
     } catch (e) {
@@ -448,6 +474,24 @@ function NewRequestDialog({ token, open, onOpenChange, onDone }: { token: string
               <Input id="pt-dept" value={department} onChange={(e) => setDepartment(e.target.value)} maxLength={120} placeholder="Opcional" />
             </div>
           </div>
+          {types.length > 0 && (
+            <div className="space-y-2">
+              <Label>Tipo do pedido</Label>
+              <div className="flex flex-wrap gap-2">
+                {types.map((t) => (
+                  <button
+                    key={t.id} type="button" onClick={() => setTypeId(typeId === t.id ? "" : t.id)}
+                    aria-pressed={typeId === t.id}
+                    className={cn("inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition",
+                      typeId === t.id ? "text-white" : "hover:bg-muted")}
+                    style={typeId === t.id ? { backgroundColor: t.color, borderColor: t.color } : undefined}
+                  >
+                    <span className="h-2 w-2 rounded-full" style={{ backgroundColor: typeId === t.id ? "white" : t.color }} />{t.name}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
           <div className="space-y-2">
             <Label htmlFor="pt-title">O que você precisa? *</Label>
             <Input id="pt-title" value={title} onChange={(e) => setTitle(e.target.value)} maxLength={500} placeholder="Ex: Trocar o banner da página inicial" />
@@ -542,6 +586,7 @@ function CardDialog({ token, cardId, columns, onClose, onChanged }: {
                       <span className="h-2 w-2 rounded-full" style={{ backgroundColor: column.color }} />{column.name}
                     </span>
                   )}
+                  <TaskTypeBadge name={card.type_name} color={card.type_color} />
                   <ApprovalBadge status={card.approval_status} />
                   <span>Pedido em {day(card.created_at)}{card.requester_name ? ` por ${card.requester_name}` : ""}</span>
                   {card.due_date && <span>· Prazo: {day(card.due_date)}</span>}
