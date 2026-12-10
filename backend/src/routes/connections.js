@@ -74,6 +74,8 @@ router.get('/', async (req, res) => {
         END as provider
        FROM connections c
        LEFT JOIN users u ON c.user_id = u.id`;
+    // Direct do Instagram / Messenger fica fora das telas de WhatsApp (só o chat usa)
+    const includeSocial = String(req.query.include_social || '') === '1';
 
     let result;
 
@@ -103,8 +105,8 @@ router.get('/', async (req, res) => {
       }
     }
 
-    
-    res.json(result.rows);
+    const rows = includeSocial ? result.rows : result.rows.filter((c) => !['messenger', 'instagram'].includes(String(c.provider || '').toLowerCase()));
+    res.json(rows);
   } catch (error) {
     console.error('List connections error:', error);
     res.status(500).json({ error: 'Erro ao listar conexões' });

@@ -1,4 +1,5 @@
 import { query } from '../db.js';
+import { syncInboxConnections } from './meta-inbox.js';
 import { logError, logInfo } from '../logger.js';
 
 /**
@@ -160,7 +161,10 @@ export async function syncConnectionAssets(organizationId, connection) {
       [organizationId, connection.id, kind, ids]
     );
   }
-  return { status: 200, body: { success: true, synced, subscribed } };
+  // Liga o direct / Messenger no chat para o que recebe mensagens
+  let inbox = [];
+  try { inbox = await syncInboxConnections(organizationId, connection.user_id || null); } catch (e) { console.error('[Meta] inbox sync failed:', e.message); }
+  return { status: 200, body: { success: true, synced, subscribed, inbox: inbox.length } };
 }
 
 let sendPush = async (userId, title, body) => {

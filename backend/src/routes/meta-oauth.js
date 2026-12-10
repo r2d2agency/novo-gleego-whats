@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
 import { exchangeLongLived, syncConnectionAssets } from '../lib/meta-connect.js';
+import { listInboxMembers, setInboxMembers } from '../lib/meta-inbox.js';
 
 const router = Router();
 const GRAPH_VERSION = process.env.META_GRAPH_VERSION || 'v21.0';
@@ -146,7 +147,7 @@ router.get('/callback', async (req, res) => {
     if (oauthState.provider !== 'whatsapp') {
       try {
         const conn = await query(
-          `SELECT id, provider, access_token, metadata FROM meta_oauth_connections WHERE organization_id = $1 AND provider = $2 AND fb_user_id = $3`,
+          `SELECT id, user_id, provider, access_token, metadata FROM meta_oauth_connections WHERE organization_id = $1 AND provider = $2 AND fb_user_id = $3`,
           [oauthState.organization_id, oauthState.provider, meBody.id]
         );
         if (conn.rows[0]) synced = (await syncConnectionAssets(oauthState.organization_id, conn.rows[0])).body?.synced || 0;
@@ -167,14 +168,48 @@ router.get('/assets', authenticate, async (req, res) => {
     if (!organizationId) return res.status(400).json({ error: 'organization_id é obrigatório' });
     if (!await getMembership(req.userId, organizationId)) return res.status(403).json({ error: 'Organização não autorizada' });
     const result = await query(
-      `SELECT id, oauth_connection_id, kind, external_id, external_name, waba_id, phone_number, status, metadata, created_at, updated_at
-         FROM meta_pages WHERE organization_id = $1 ORDER BY kind, external_name NULLS LAST`,
+      `SELECT mp.id, mp.oauth_connection_id, mp.kind, mp.external_id, mp.external_name, mp.waba_id, mp.phone_number, mp.status, mp.metadata, mp.created_at, mp.updated_at,
+              c.id AS inbox_connection_id, c.status AS inbox_status,
+              (SELECT COUNT(*)::int FROM connection_members cm WHERE cm.connection_id = c.id) AS inbox_members
+         FROM meta_pages mp
+         LEFT JOIN connections c ON c.meta_page_pk = mp.id AND c.organization_id = mp.organization_id
+        WHERE mp.organization_id = $1 ORDER BY mp.kind, mp.external_name NULLS LAST`,
       [organizationId]
     );
     res.json({ assets: result.rows });
   } catch (error) {
     console.error('[Meta OAuth] assets list failed:', error.message);
     res.status(500).json({ error: 'Não foi possível listar ativos Meta' });
+  }
+});
+
+// Quem atende o direct / Messenger de cada Página
+router.get('/inbox/:connectionId/members', authenticate, async (req, res) => {
+  try {
+    const organizationId = String(req.query.organization_id || '').trim();
+    const membership = await getMembership(req.userId, organizationId);
+    if (!membership || (!membership.is_superadmin && !CONNECT_ROLES.has(membership.role))) return res.status(403).json({ error: 'Apenas administradores escolhem quem atende' });
+    const members = await listInboxMembers(organizationId, req.params.connectionId);
+    if (!members) return res.status(404).json({ error: 'Conexão não encontrada' });
+    res.json({ members });
+  } catch (error) {
+    console.error('[Meta OAuth] inbox members failed:', error.message);
+    res.status(500).json({ error: 'Não foi possível listar a equipe' });
+  }
+});
+
+router.put('/inbox/:connectionId/members', authenticate, async (req, res) => {
+  try {
+    const organizationId = String(req.body?.organization_id || '').trim();
+    const membership = await getMembership(req.userId, organizationId);
+    if (!membership || (!membership.is_superadmin && !CONNECT_ROLES.has(membership.role))) return res.status(403).json({ error: 'Apenas administradores escolhem quem atende' });
+    const userIds = Array.isArray(req.body?.user_ids) ? req.body.user_ids.map(String) : [];
+    const members = await setInboxMembers(organizationId, req.params.connectionId, userIds);
+    if (!members) return res.status(404).json({ error: 'Conexão não encontrada' });
+    res.json({ members });
+  } catch (error) {
+    console.error('[Meta OAuth] inbox members save failed:', error.message);
+    res.status(500).json({ error: 'Não foi possível salvar a equipe' });
   }
 });
 
@@ -186,7 +221,7 @@ router.post('/assets/sync', authenticate, async (req, res) => {
     const membership = await getMembership(req.userId, organizationId);
     if (!membership || (!membership.is_superadmin && !CONNECT_ROLES.has(membership.role))) return res.status(403).json({ error: 'Sem permissão para sincronizar ativos' });
     const connectionResult = await query(
-      `SELECT id, provider, access_token, metadata FROM meta_oauth_connections WHERE id = $1 AND organization_id = $2`,
+      `SELECT id, user_id, provider, access_token, metadata FROM meta_oauth_connections WHERE id = $1 AND organization_id = $2`,
       [connectionId, organizationId]
     );
     const connection = connectionResult.rows[0];

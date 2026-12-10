@@ -2113,6 +2113,7 @@ router.post('/conversations/:id/messages', authenticate, async (req, res) => {
     // For W-API/UAZAPI, tolerate stale DB status and fall back to live status check.
     const provider = whatsappProvider.detectProvider(conversation);
     const isConnected = conversation.connection_status === 'connected' || 
+      (provider === 'meta_inbox' && conversation.connection_status === 'inbox') ||
       (provider === 'wapi' && conversation.instance_id && conversation.wapi_token) ||
       (provider === 'uazapi' && (conversation.instance_id || (conversation.uazapi_url && conversation.uazapi_token)));
 

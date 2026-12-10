@@ -4,7 +4,9 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Facebook, Instagram, Phone, Wrench, CheckCircle2, AlertTriangle, Loader2, ArrowRight } from "lucide-react";
+import { Facebook, Instagram, Phone, Wrench, CheckCircle2, AlertTriangle, Loader2, ArrowRight, MessageCircle, Users } from "lucide-react";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Checkbox } from "@/components/ui/checkbox";
 import { useAuth } from "@/contexts/AuthContext";
 import { toast } from "sonner";
 import { api, API_URL } from "@/lib/api";
@@ -12,7 +14,56 @@ import { api, API_URL } from "@/lib/api";
 const META_SAAS_ENABLED = import.meta.env.VITE_META_SAAS_ENABLED === "true";
 
 type MetaConnection = { id: string; provider: "facebook" | "instagram" | "whatsapp"; fb_user_id?: string; token_expires_at?: string | null; metadata?: { fb_user_name?: string; long_lived?: boolean; expired?: boolean } | null };
-type MetaAsset = { id: string; kind: string; external_id: string; external_name?: string | null; status: string; metadata?: { subscribed_fields?: string[]; subscribe_error?: string | null } | null };
+type MetaAsset = { id: string; kind: string; external_id: string; external_name?: string | null; status: string; metadata?: { subscribed_fields?: string[]; subscribe_error?: string | null } | null; inbox_connection_id?: string | null; inbox_status?: string | null; inbox_members?: number };
+type InboxMember = { id: string; name: string; email: string; role: string; member: boolean };
+
+/** Escolhe quem da equipe atende o direct / Messenger de uma Página */
+function InboxMembersDialog({ asset, orgId, onClose }: { asset: MetaAsset | null; orgId: string | null; onClose: (changed: boolean) => void }) {
+  const [members, setMembers] = useState<InboxMember[] | null>(null);
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    if (!asset?.inbox_connection_id || !orgId) return;
+    setMembers(null);
+    api<{ members: InboxMember[] }>(`/api/meta/oauth/inbox/${asset.inbox_connection_id}/members?organization_id=${encodeURIComponent(orgId)}`)
+      .then((r) => { setMembers(r.members); setPicked(new Set(r.members.filter((m) => m.member).map((m) => m.id))); })
+      .catch((e) => { toast.error(e.message || "Não foi possível carregar a equipe"); onClose(false); });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [asset?.inbox_connection_id, orgId]);
+  const save = async () => {
+    if (!asset?.inbox_connection_id || !orgId) return;
+    setSaving(true);
+    try {
+      await api(`/api/meta/oauth/inbox/${asset.inbox_connection_id}/members`, { method: "PUT", body: { organization_id: orgId, user_ids: [...picked] } });
+      toast.success("Equipe salva");
+      onClose(true);
+    } catch (e: any) { toast.error(e.message || "Não foi possível salvar"); } finally { setSaving(false); }
+  };
+  return (
+    <Dialog open={!!asset} onOpenChange={(o) => !o && onClose(false)}>
+      <DialogContent className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>Quem atende {asset?.kind === "instagram_account" ? "o direct" : "o Messenger"}</DialogTitle>
+          <DialogDescription>{asset?.external_name}: as conversas aparecem no chat de quem estiver marcado.</DialogDescription>
+        </DialogHeader>
+        {!members ? <div className="flex justify-center py-6"><Loader2 className="h-5 w-5 animate-spin" /></div> : (
+          <div className="max-h-[50vh] space-y-1 overflow-y-auto">
+            {members.map((m) => (
+              <label key={m.id} className="flex cursor-pointer items-center gap-3 rounded-md p-2 hover:bg-muted/60">
+                <Checkbox checked={picked.has(m.id)} onCheckedChange={(v) => setPicked((s) => { const n = new Set(s); if (v) n.add(m.id); else n.delete(m.id); return n; })} />
+                <div className="min-w-0"><p className="truncate text-sm font-medium">{m.name}</p><p className="truncate text-xs text-muted-foreground">{m.email}</p></div>
+              </label>
+            ))}
+          </div>
+        )}
+        <DialogFooter>
+          <Button variant="outline" onClick={() => onClose(false)}>Cancelar</Button>
+          <Button onClick={save} disabled={saving || !members}>{saving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}Salvar</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
 const PROVIDER_LABEL = { facebook: "Facebook", instagram: "Instagram", whatsapp: "WhatsApp" } as const;
 
 /** Situação do acesso: válido, perto de vencer ou vencido */
@@ -61,6 +112,7 @@ export default function MetaConnect() {
   const [connections, setConnections] = useState<MetaConnection[]>([]);
   const [assets, setAssets] = useState<MetaAsset[]>([]);
   const [syncing, setSyncing] = useState<string | null>(null);
+  const [teamFor, setTeamFor] = useState<MetaAsset | null>(null);
 
   useEffect(() => {
     const orgId = user?.organization_id || sessionStorage.getItem("user_org_id") || "";
@@ -220,15 +272,24 @@ export default function MetaConnect() {
                       return (
                         <div key={asset.id} className="flex gap-3 rounded-lg bg-muted/50 p-3 text-sm">
                           {asset.kind === "instagram_account" ? <Instagram className="h-4 w-4 shrink-0 text-pink-600" /> : <Facebook className="h-4 w-4 shrink-0 text-blue-600" />}
-                          <div className="min-w-0">
+                          <div className="min-w-0 flex-1">
                             <p className="truncate font-medium">{asset.external_name || asset.external_id}</p>
                             <p className={`text-xs ${TONE[st.tone]}`}>{asset.kind === "instagram_account" ? "Instagram" : "Página do Facebook"} · {st.text}</p>
+                            {asset.inbox_connection_id && asset.inbox_status === "inbox" && (
+                              <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                                <span className="inline-flex items-center gap-1 text-xs text-emerald-600"><MessageCircle className="h-3 w-3" />{asset.kind === "instagram_account" ? "Direct" : "Messenger"} no chat</span>
+                                <Button size="sm" variant="outline" className="h-6 px-2 text-xs" onClick={() => setTeamFor(asset)}>
+                                  <Users className="mr-1 h-3 w-3" />Quem atende ({asset.inbox_members ?? 0})
+                                </Button>
+                              </div>
+                            )}
                           </div>
                         </div>
                       );
                     })}
                   </div>
                 )}
+                <InboxMembersDialog asset={teamFor} orgId={currentOrgId} onClose={(changed) => { setTeamFor(null); if (changed) load(); }} />
               </CardContent>
             </Card>
             <Tabs defaultValue="whatsapp" className="space-y-4">

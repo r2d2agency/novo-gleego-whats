@@ -207,6 +207,7 @@ import { query } from '../db.js';
 import * as wapiProvider from './wapi-provider.js';
 import * as uazapiProvider from './uazapi-provider.js';
 import { logError, logInfo, logWarn } from '../logger.js';
+import { sendInboxMessage, isInboxProvider } from './meta-inbox.js';
 
 
 const globalWapiTokenCache = {
@@ -326,6 +327,11 @@ export function detectProvider(connection) {
     return 'meta';
   }
 
+  // Direct do Instagram / Messenger da Página
+  if (isInboxProvider(provider)) {
+    return 'meta_inbox';
+  }
+
   // UAZAPI
   if (provider === 'uazapi' || (connection?.uazapi_url && connection?.uazapi_token)) {
     return 'uazapi';
@@ -349,6 +355,10 @@ export function detectProvider(connection) {
  */
 export async function checkStatus(connection) {
   const provider = detectProvider(connection);
+
+  if (provider === 'meta_inbox') {
+    return { status: 'inbox', phoneNumber: null };
+  }
 
   if (provider === 'meta') {
     return checkMetaStatus(connection);
@@ -569,6 +579,10 @@ export async function sendMessage(connection, phone, content, messageType, media
 
   if (provider === 'meta') {
     return sendMetaMessage(connection, phone, content, messageType, mediaUrl);
+  }
+
+  if (provider === 'meta_inbox') {
+    return sendInboxMessage(connection, phone, content, messageType, mediaUrl);
   }
 
   if (provider === 'wapi') {

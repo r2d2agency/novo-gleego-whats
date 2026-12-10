@@ -54,6 +54,8 @@ import {
   Users,
   Building2,
   Smartphone,
+  Instagram,
+  Facebook,
   BellOff,
   Bell,
   Pin,
@@ -1140,7 +1142,13 @@ export function ConversationList({
                     {/* Connection name, Assigned user, and Unread count */}
                     <div className="flex items-center gap-1.5 mt-1 flex-wrap">
                       {/* Connection name - prominent when multiple connections */}
-                      {conv.connection_name && connections && connections.length > 1 && (
+                      {(conv.connection_provider === 'instagram' || conv.connection_provider === 'messenger') && (
+                        <Badge variant="outline" className={`text-[10px] px-1.5 py-0 gap-0.5 ${conv.connection_provider === 'instagram' ? 'border-pink-400 text-pink-600 bg-pink-50 dark:bg-pink-950/30' : 'border-blue-400 text-blue-600 bg-blue-50 dark:bg-blue-950/30'}`}>
+                          {conv.connection_provider === 'instagram' ? <Instagram className="h-2.5 w-2.5" /> : <Facebook className="h-2.5 w-2.5" />}
+                          {conv.connection_provider === 'instagram' ? 'Direct' : 'Messenger'}
+                        </Badge>
+                      )}
+                      {conv.connection_name && connections && connections.length > 1 && conv.connection_provider !== 'instagram' && conv.connection_provider !== 'messenger' && (
                         <Badge 
                           variant="outline" 
                           className="text-[10px] px-1.5 py-0 gap-0.5"

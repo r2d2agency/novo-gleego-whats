@@ -27,6 +27,8 @@ import {
   UserPlus,
   Archive,
   Phone,
+  Instagram,
+  Facebook,
   Loader2,
   Check,
   X,
@@ -273,6 +275,7 @@ export function ChatArea({
   const matchedConnection = connections.find((c) => c.id === conversation?.connection_id);
   const conversationProvider = conversation?.connection_provider || matchedConnection?.provider;
   const isMetaConnection = conversationProvider === 'meta';
+  const socialChannel = conversationProvider === 'instagram' ? 'Instagram' : conversationProvider === 'messenger' ? 'Messenger' : null;
   const isUazapiConnection = conversationProvider === 'uazapi'
     || (!isMetaConnection && conversationProvider === undefined && !!(matchedConnection as any)?.uazapi_url);
 
@@ -1018,7 +1021,13 @@ export function ChatArea({
                )}
             </div>
             {isMobile ? (
-              <p className="text-[11px] text-muted-foreground truncate">{conversation.is_group ? 'Grupo' : conversation.contact_phone}</p>
+              <p className="text-[11px] text-muted-foreground truncate">{conversation.is_group ? 'Grupo' : socialChannel || conversation.contact_phone}</p>
+            ) : socialChannel ? (
+              <div className="flex items-center gap-2 text-xs text-muted-foreground min-w-0 flex-wrap" title="O cliente escreveu pelo direct ou Messenger. A Meta deixa responder até 24 h depois da última mensagem dele (até 7 dias como atendimento humano).">
+                {socialChannel === 'Instagram' ? <Instagram className="h-3 w-3 text-pink-600" /> : <Facebook className="h-3 w-3 text-blue-600" />}
+                <span>{socialChannel}</span><span className="opacity-50">•</span>
+                <span className="truncate max-w-[160px]">{conversation.connection_name}</span>
+              </div>
             ) : conversation.is_group ? (
               <div className="flex items-center gap-2 text-xs text-muted-foreground min-w-0 flex-wrap">
                 <Users className="h-3 w-3" /><span>Grupo</span><span className="opacity-50">•</span>

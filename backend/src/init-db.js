@@ -287,7 +287,7 @@ BEGIN
     -- Provider value constraint (now includes meta)
     ALTER TABLE connections
     ADD CONSTRAINT connections_provider_chk
-    CHECK (provider IN ('evolution', 'wapi', 'meta', 'uazapi'));
+    CHECK (provider IN ('evolution', 'wapi', 'meta', 'uazapi', 'messenger', 'instagram'));
 
     -- Required fields per provider constraint (now includes meta + uazapi)
     ALTER TABLE connections
@@ -300,6 +300,9 @@ BEGIN
         (provider = 'meta' AND meta_token IS NOT NULL AND meta_phone_number_id IS NOT NULL AND meta_waba_id IS NOT NULL)
         OR
         (provider = 'uazapi' AND uazapi_url IS NOT NULL AND uazapi_token IS NOT NULL)
+        OR
+        -- Direct do Instagram / Messenger: o acesso fica na Página (meta_pages)
+        (provider IN ('messenger', 'instagram'))
     );
 END $$;
 
@@ -4300,6 +4303,9 @@ const migrationSteps = [
     -- A mesma Página pode estar em mais de uma empresa: o lead é único por empresa
     ALTER TABLE meta_lead_events DROP CONSTRAINT IF EXISTS meta_lead_events_leadgen_id_key;
     CREATE UNIQUE INDEX IF NOT EXISTS idx_meta_lead_events_org_leadgen ON meta_lead_events (organization_id, leadgen_id);
+    -- Direct do Instagram / Messenger no chat: a conexão aponta para a Página ou o Instagram
+    ALTER TABLE connections ADD COLUMN IF NOT EXISTS meta_page_pk UUID REFERENCES meta_pages(id) ON DELETE SET NULL;
+    CREATE INDEX IF NOT EXISTS idx_connections_meta_page ON connections (meta_page_pk) WHERE meta_page_pk IS NOT NULL;
   `, critical: false },
   { name: 'Wait Reply Flow Sessions', sql: `
     ALTER TABLE flow_sessions ADD COLUMN IF NOT EXISTS wait_reply_expires_at TIMESTAMPTZ DEFAULT NULL;
