@@ -89,6 +89,14 @@ router.post('/start', authenticate, async (req, res) => {
       response_type: 'code',
       scope: scopesFor(provider).join(','),
     });
+    // Apps do tipo Empresa usam "Login do Facebook para Empresas": as permissões vêm da configuração criada no app
+    const configId = String(process.env.META_LOGIN_CONFIG_ID || '').trim();
+    if (configId && provider !== 'whatsapp') {
+      params.set('config_id', configId);
+      params.delete('scope');
+    }
+    // Pede de novo o que a pessoa tinha recusado antes
+    params.set('auth_type', 'rerequest');
     res.json({ url: `https://www.facebook.com/${GRAPH_VERSION}/dialog/oauth?${params}` });
   } catch (error) {
     console.error('[Meta OAuth] start failed:', error.message);

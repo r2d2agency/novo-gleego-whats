@@ -13,7 +13,37 @@ import { api, API_URL } from "@/lib/api";
 
 const META_SAAS_ENABLED = import.meta.env.VITE_META_SAAS_ENABLED === "true";
 
-type MetaConnection = { id: string; provider: "facebook" | "instagram" | "whatsapp"; fb_user_id?: string; token_expires_at?: string | null; metadata?: { fb_user_name?: string; long_lived?: boolean; expired?: boolean } | null };
+type MetaConnection = { id: string; provider: "facebook" | "instagram" | "whatsapp"; fb_user_id?: string; token_expires_at?: string | null; metadata?: { fb_user_name?: string; long_lived?: boolean; expired?: boolean; permissions?: { granted: string[]; missing: Record<string, string[]>; checked_at: string } } | null };
+
+/** O que deixa de funcionar quando falta permissão */
+const FEATURE_LABEL: Record<string, string> = {
+  pages: "ver as Páginas",
+  leads: "receber leads",
+  instagram: "encontrar o Instagram",
+  messenger: "Messenger no chat",
+  direct: "direct do Instagram no chat",
+  publish: "publicar posts",
+  comments: "comentários",
+};
+
+function MissingPermissions({ connection, onReconnect, busy }: { connection: MetaConnection; onReconnect: () => void; busy: boolean }) {
+  const perms = connection.metadata?.permissions;
+  if (!perms) return null;
+  const missing = Object.entries(perms.missing || {});
+  if (!missing.length) return <p className="order-last w-full text-xs text-emerald-600">Todas as permissões autorizadas.</p>;
+  const scopes = [...new Set(missing.flatMap(([, s]) => s))];
+  return (
+    <div className="order-last w-full space-y-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+      <p className="flex items-center gap-1.5 font-medium"><AlertTriangle className="h-3.5 w-3.5" />A Meta não liberou: {missing.map(([f]) => FEATURE_LABEL[f] || f).join(", ")}.</p>
+      <p>Permissões que faltaram: <code className="break-all">{scopes.join(", ")}</code></p>
+      <ul className="list-disc space-y-0.5 pl-4">
+        <li>Clique em <b>Conectar de novo</b> e, na tela da Meta, em <b>Editar acesso</b>: marque a Página <b>e o Instagram</b> e deixe todas as opções ligadas.</li>
+        <li>Se continuar faltando, quem cuida do app na Meta precisa adicionar essas permissões ao app (casos de uso / configuração do login). Enquanto o app não for aprovado, só funciona para quem tem papel no app.</li>
+      </ul>
+      <Button size="sm" className="h-7" onClick={onReconnect} disabled={busy}>{busy && <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />}Conectar de novo</Button>
+    </div>
+  );
+}
 type MetaAsset = { id: string; kind: string; external_id: string; external_name?: string | null; status: string; metadata?: { subscribed_fields?: string[]; subscribe_error?: string | null } | null; inbox_connection_id?: string | null; inbox_status?: string | null; inbox_members?: number };
 type InboxMember = { id: string; name: string; email: string; role: string; member: boolean };
 
@@ -145,9 +175,11 @@ export default function MetaConnect() {
   const syncAssets = async (connectionId: string) => {
     setSyncing(connectionId);
     try {
-      const r = await api<{ synced: number; diagnostic?: { message?: string | null } }>('/api/meta/oauth/assets/sync', { method: 'POST', body: { organization_id: currentOrgId, connection_id: connectionId } });
+      const r = await api<{ synced: number; diagnostic?: { message?: string | null }; pages_without_instagram?: string[]; permissions?: { missing: Record<string, string[]> } | null }>('/api/meta/oauth/assets/sync', { method: 'POST', body: { organization_id: currentOrgId, connection_id: connectionId } });
       if (r.diagnostic?.message) toast.warning(r.diagnostic.message);
       else toast.success(`${r.synced} Página(s)/Instagram sincronizados`);
+      if (r.permissions && Object.keys(r.permissions.missing || {}).length) toast.warning("Faltam permissões da Meta. Veja o aviso na conexão.");
+      else if (r.pages_without_instagram?.length) toast.warning(`Sem Instagram ligado: ${r.pages_without_instagram.join(", ")}. No Instagram, vá em Configurações → Conta profissional e ligue à Página.`, { duration: 12000 });
     } catch (e: any) {
       toast.error(e.message || 'Não foi possível sincronizar');
     } finally {
@@ -249,6 +281,9 @@ export default function MetaConnect() {
                         <p className="font-medium">{PROVIDER_LABEL[connection.provider] || connection.provider} · {connection.metadata?.fb_user_name || connection.fb_user_id || "Conta Meta"}</p>
                         <p className={`text-xs ${TONE[st.tone]}`}>{st.text}</p>
                       </div>
+                      {connection.provider !== "whatsapp" && st.tone !== "bad" && (
+                        <MissingPermissions connection={connection} onReconnect={() => startOAuth(connection.provider)} busy={starting === connection.provider} />
+                      )}
                       <div className="flex gap-2">
                         {st.tone !== "ok" && (
                           <Button size="sm" onClick={() => startOAuth(connection.provider)} disabled={!!starting}>

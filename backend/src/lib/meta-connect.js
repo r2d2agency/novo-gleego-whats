@@ -65,6 +65,31 @@ export async function subscribePage(pageId, pageToken) {
   return { fields: [], error: lastError };
 }
 
+/** O que cada função precisa. Usado para dizer na tela o que falta autorizar. */
+export const FEATURE_SCOPES = {
+  pages: ['pages_show_list'],
+  leads: ['leads_retrieval', 'pages_manage_ads'],
+  instagram: ['instagram_basic'],
+  messenger: ['pages_messaging'],
+  direct: ['instagram_basic', 'instagram_manage_messages'],
+  publish: ['instagram_content_publish', 'pages_manage_posts'],
+  comments: ['instagram_manage_comments', 'pages_manage_engagement', 'pages_read_user_content'],
+};
+
+/** Pergunta à Meta quais permissões o login realmente entregou */
+export async function checkPermissions(token) {
+  const r = await graph('/me/permissions', { params: { access_token: token, limit: 200 } });
+  if (!r.ok || !Array.isArray(r.body?.data)) return null;
+  const granted = r.body.data.filter((p) => p.status === 'granted').map((p) => p.permission);
+  const declined = r.body.data.filter((p) => p.status !== 'granted').map((p) => p.permission);
+  const missing = {};
+  for (const [feature, scopes] of Object.entries(FEATURE_SCOPES)) {
+    const lack = scopes.filter((s) => !granted.includes(s));
+    if (lack.length) missing[feature] = lack;
+  }
+  return { granted, declined, missing, checked_at: new Date().toISOString() };
+}
+
 async function markExpired(connectionId) {
   await query(
     `UPDATE meta_oauth_connections SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"expired": true}'::jsonb, updated_at = NOW() WHERE id = $1`,
@@ -92,6 +117,14 @@ export async function syncConnectionAssets(organizationId, connection) {
     }
   }
 
+  // Guarda o que a Meta de fato autorizou (o que foi pedido nem sempre vem)
+  const perms = await checkPermissions(token).catch(() => null);
+  if (perms) {
+    await query(
+      `UPDATE meta_oauth_connections SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('permissions', $2::jsonb), updated_at = NOW() WHERE id = $1`,
+      [connection.id, JSON.stringify(perms)]
+    );
+  }
   const r = await graph('/me/accounts', {
     params: { fields: 'id,name,access_token,instagram_business_account{id,username,name}', limit: 100, access_token: token },
   });
@@ -165,7 +198,8 @@ export async function syncConnectionAssets(organizationId, connection) {
   // Liga o direct / Messenger no chat para o que recebe mensagens
   let inbox = [];
   try { inbox = await syncInboxConnections(organizationId, connection.user_id || null); } catch (e) { console.error('[Meta] inbox sync failed:', e.message); }
-  return { status: 200, body: { success: true, synced, subscribed, inbox: inbox.length } };
+  const noInstagram = pages.filter((p) => !p.instagram_business_account?.id).map((p) => p.name || String(p.id));
+  return { status: 200, body: { success: true, synced, subscribed, inbox: inbox.length, permissions: perms, pages_without_instagram: noInstagram } };
 }
 
 let sendPush = async (userId, title, body) => {
