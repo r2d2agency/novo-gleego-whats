@@ -38,6 +38,14 @@ export function formatAgo(iso?: string | null) {
   return formatDistanceToNowStrict(parseISO(iso), { locale: ptBR, addSuffix: true });
 }
 
+/** 12345678000190 → 12.345.678/0001-90 */
+export function formatCnpj(v?: string | null) {
+  const d = String(v || "").replace(/\D/g, "");
+  return d.length === 14 ? `${d.slice(0, 2)}.${d.slice(2, 5)}.${d.slice(5, 8)}/${d.slice(8, 12)}-${d.slice(12)}` : d;
+}
+
+export const UFS = ["AC", "AL", "AP", "AM", "BA", "CE", "DF", "ES", "GO", "MA", "MT", "MS", "MG", "PA", "PB", "PR", "PE", "PI", "RJ", "RN", "RS", "RO", "RR", "SC", "SP", "SE", "TO"];
+
 export function formatPhone(phone: string) {
   const d = phone.replace(/\D/g, "");
   if (d.startsWith("55") && (d.length === 12 || d.length === 13)) {

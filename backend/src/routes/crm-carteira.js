@@ -29,6 +29,31 @@ const BUCKETS = {
   novos: `p.status = 'novo' AND p.next_action_at IS NULL AND NOT ${IN_CADENCE_SQL}`,
 };
 
+/**
+ * CNPJ e empresa dos contatos da carteira:
+ * - contatos antigos com CNPJ só nos campos extras ganham a coluna cnpj;
+ * - quem tem CNPJ é ligado à empresa cadastrada com o mesmo CNPJ (segmento, histórico).
+ * Roda uma vez por organização a cada início do servidor, e de novo depois de importar.
+ */
+const linkedOrgs = new Set();
+export async function linkProspectCompanies(orgId, { force = false } = {}) {
+  if (!force && linkedOrgs.has(orgId)) return;
+  linkedOrgs.add(orgId);
+  await query(
+    `UPDATE crm_prospects p SET cnpj = left(regexp_replace((SELECT value FROM jsonb_each_text(p.custom_fields) WHERE key ILIKE '%cnpj%' AND value ~ '[0-9]' LIMIT 1), '[^0-9]', '', 'g'), 14)
+      WHERE p.organization_id = $1 AND p.cnpj IS NULL AND jsonb_typeof(p.custom_fields) = 'object'
+        AND EXISTS (SELECT 1 FROM jsonb_each_text(p.custom_fields) WHERE key ILIKE '%cnpj%' AND value ~ '[0-9]')`,
+    [orgId]
+  );
+  await query(
+    `UPDATE crm_prospects p SET company_id = c.id
+       FROM crm_companies c
+      WHERE p.organization_id = $1 AND p.company_id IS NULL AND COALESCE(p.cnpj, '') <> ''
+        AND c.organization_id = $1 AND regexp_replace(COALESCE(c.cnpj, ''), '[^0-9]', '', 'g') = p.cnpj`,
+    [orgId]
+  );
+}
+
 async function loadOrg(req, res) {
   const org = await getUserOrg(req.userId);
   if (!org) {
@@ -85,6 +110,34 @@ function buildFilter(org, userId, q) {
     params.push(q.source);
     where.push(`p.source = $${params.length}`);
   }
+  const like = (v) => `%${String(v).trim()}%`;
+  if (q.name && String(q.name).trim()) {
+    params.push(like(q.name));
+    where.push(`p.name ILIKE $${params.length}`);
+  }
+  if (q.company && String(q.company).trim()) {
+    params.push(like(q.company));
+    const i = params.length;
+    where.push(`(p.company_name ILIKE $${i} OR EXISTS (SELECT 1 FROM crm_companies fc WHERE fc.id = p.company_id AND (fc.name ILIKE $${i} OR fc.razao_social ILIKE $${i} OR fc.nome_fantasia ILIKE $${i})))`);
+  }
+  if (q.cnpj && String(q.cnpj).replace(/\D/g, '')) {
+    params.push(`%${String(q.cnpj).replace(/\D/g, '')}%`);
+    where.push(`p.cnpj LIKE $${params.length}`);
+  }
+  if (q.segment === 'none') {
+    where.push(`NOT EXISTS (SELECT 1 FROM crm_companies sc WHERE sc.id = p.company_id AND sc.segment_id IS NOT NULL)`);
+  } else if (UUID_RE.test(q.segment || '')) {
+    params.push(q.segment);
+    where.push(`EXISTS (SELECT 1 FROM crm_companies sc WHERE sc.id = p.company_id AND sc.segment_id = $${params.length})`);
+  }
+  if (q.state && /^[A-Za-z]{2}$/.test(String(q.state))) {
+    params.push(String(q.state).toUpperCase());
+    where.push(`upper(btrim(p.state)) = $${params.length}`);
+  }
+  if (q.city && String(q.city).trim()) {
+    params.push(like(q.city));
+    where.push(`p.city ILIKE $${params.length}`);
+  }
   if (q.search && String(q.search).trim()) {
     const term = String(q.search).trim();
     params.push(`%${term}%`);
@@ -93,7 +146,7 @@ function buildFilter(org, userId, q) {
     let phoneCond = '';
     if (digits.length >= 4) {
       params.push(`%${digits}%`);
-      phoneCond = ` OR p.phone LIKE $${params.length}`;
+      phoneCond = ` OR p.phone LIKE $${params.length} OR p.cnpj LIKE $${params.length}`;
     }
     where.push(`(p.name ILIKE $${i} OR p.company_name ILIKE $${i} OR p.source ILIKE $${i} OR p.email ILIKE $${i}${phoneCond})`);
   }
@@ -102,6 +155,7 @@ function buildFilter(org, userId, q) {
 
 const SELECT_FIELDS = `
   p.id, p.name, p.phone, p.email, p.company_name, p.source, p.city, p.state, p.is_company,
+  p.cnpj, p.company_id, comp.name AS linked_company_name, seg.id AS segment_id, seg.name AS segment_name, seg.color AS segment_color,
   p.status, p.temperature, p.next_action_at, p.next_action_note, p.attempts,
   p.last_contact_at, p.last_reply_at, p.lost_reason, p.status_changed_at,
   p.converted_at, p.converted_deal_id, p.created_at, p.custom_fields,
@@ -122,6 +176,8 @@ const SELECT_FIELDS = `
 const JOINS = `
   LEFT JOIN users u ON u.id = p.responsible_user_id
   LEFT JOIN crm_carteiras car ON car.id = p.carteira_id
+  LEFT JOIN crm_companies comp ON comp.id = p.company_id
+  LEFT JOIN crm_segments seg ON seg.id = comp.segment_id
   LEFT JOIN LATERAL (
     SELECT e.id AS enrollment_id, s.name AS cadence_name, e.current_step AS cadence_step, e.next_step_at AS cadence_next_at,
            (SELECT COUNT(*)::int FROM nurturing_sequence_steps st WHERE st.sequence_id = e.sequence_id) AS cadence_total
@@ -138,6 +194,7 @@ router.get('/', async (req, res) => {
     const org = await loadOrg(req, res);
     if (!org) return;
     await syncProspectConversations(org.organization_id).catch((e) => console.error('[carteira] sync:', e.message));
+    await linkProspectCompanies(org.organization_id).catch((e) => console.error('[carteira] link companies:', e.message));
 
     const { params, where } = buildFilter(org, req.userId, req.query);
     const baseWhere = where.join(' AND ');
@@ -745,6 +802,14 @@ router.patch('/:id', async (req, res) => {
         if (field === 'name' && !b.name?.toString().trim()) return res.status(400).json({ error: 'Nome é obrigatório' });
         add(`${field} = ?`, b[field]?.toString().trim() || null);
       }
+    }
+    if (b.cnpj !== undefined) {
+      const cnpj = String(b.cnpj || '').replace(/\D/g, '');
+      if (cnpj && cnpj.length !== 14) return res.status(400).json({ error: 'CNPJ precisa ter 14 números' });
+      add('cnpj = ?', cnpj || null);
+      // Liga de novo à empresa com esse CNPJ
+      params.push(org.organization_id, cnpj || '-');
+      sets.push(`company_id = (SELECT c.id FROM crm_companies c WHERE c.organization_id = $${params.length - 1} AND regexp_replace(COALESCE(c.cnpj, ''), '[^0-9]', '', 'g') = $${params.length} LIMIT 1)`);
     }
 
     let newOwnerName = null;

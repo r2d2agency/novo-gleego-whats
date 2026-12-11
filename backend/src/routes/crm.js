@@ -822,6 +822,90 @@ router.get('/companies/:id', async (req, res) => {
   }
 });
 
+// Histórico da empresa: negociações, ligações, nutrição, tarefas e mudanças nas negociações
+router.get('/companies/:id/history', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+    if (!/^[0-9a-f-]{36}$/i.test(req.params.id)) return res.status(404).json({ error: 'Company not found' });
+    const c = (await query(`SELECT id, phone FROM crm_companies WHERE id = $1 AND organization_id = $2`, [req.params.id, org.organization_id])).rows[0];
+    if (!c) return res.status(404).json({ error: 'Company not found' });
+    const orgId = org.organization_id;
+    // Telefone da empresa (últimos 8 dígitos) para achar ligações feitas fora de uma negociação
+    const tail = String(c.phone || '').replace(/\D/g, '').slice(-8);
+    const [deals, calls, nurturing, tasks, changes] = await Promise.all([
+      query(
+        `SELECT d.id, d.title, d.value, d.status, d.created_at, d.won_at, d.lost_at, d.lost_reason,
+                f.name AS funnel_name, s.name AS stage_name, s.color AS stage_color, u.name AS owner_name
+           FROM crm_deals d
+           LEFT JOIN crm_funnels f ON f.id = d.funnel_id
+           LEFT JOIN crm_stages s ON s.id = d.stage_id
+           LEFT JOIN users u ON u.id = d.owner_id
+          WHERE d.company_id = $1 AND d.organization_id = $2
+          ORDER BY (d.status = 'open') DESC, COALESCE(d.won_at, d.lost_at, d.created_at) DESC
+          LIMIT 200`,
+        [c.id, orgId]
+      ),
+      query(
+        `SELECT cl.id, cl.call_type, cl.outcome, cl.duration_seconds, cl.notes, cl.created_at, cl.contact_name,
+                u.name AS user_name, d.title AS deal_title
+           FROM call_logs cl
+           LEFT JOIN users u ON u.id = cl.user_id
+           LEFT JOIN crm_deals d ON d.id = cl.deal_id
+          WHERE cl.organization_id = $2 AND (
+                cl.deal_id IN (SELECT id FROM crm_deals WHERE company_id = $1)
+             OR cl.prospect_id IN (SELECT id FROM crm_prospects WHERE company_id = $1)
+             OR ($3 <> '' AND length($3) = 8 AND right(regexp_replace(COALESCE(cl.contact_phone, ''), '[^0-9]', '', 'g'), 8) = $3))
+          ORDER BY cl.created_at DESC LIMIT 100`,
+        [c.id, orgId, tail]
+      ),
+      query(
+        `SELECT e.id, e.status, e.current_step, e.next_step_at, e.enrolled_at, e.completed_at, e.paused_at, e.pause_reason,
+                s.name AS sequence_name, e.contact_name,
+                (SELECT COUNT(*)::int FROM nurturing_sequence_steps st WHERE st.sequence_id = e.sequence_id) AS total_steps
+           FROM nurturing_enrollments e
+           JOIN nurturing_sequences s ON s.id = e.sequence_id
+          WHERE e.organization_id = $2 AND (
+                e.deal_id IN (SELECT id FROM crm_deals WHERE company_id = $1)
+             OR e.prospect_id IN (SELECT id FROM crm_prospects WHERE company_id = $1))
+          ORDER BY (e.status = 'active') DESC, e.enrolled_at DESC LIMIT 50`,
+        [c.id, orgId]
+      ),
+      query(
+        `SELECT t.id, t.title, t.type, t.status, t.due_date, t.completed_at, t.created_at, u.name AS assigned_name
+           FROM crm_tasks t
+           LEFT JOIN users u ON u.id = t.assigned_to
+          WHERE t.organization_id = $2 AND (t.company_id = $1 OR t.deal_id IN (SELECT id FROM crm_deals WHERE company_id = $1))
+          ORDER BY COALESCE(t.completed_at, t.due_date, t.created_at) DESC LIMIT 100`,
+        [c.id, orgId]
+      ),
+      query(
+        `SELECT h.id, h.action, h.from_value, h.to_value, h.notes, h.created_at, u.name AS user_name, d.title AS deal_title
+           FROM crm_deal_history h
+           JOIN crm_deals d ON d.id = h.deal_id
+           LEFT JOIN users u ON u.id = h.user_id
+          WHERE d.company_id = $1 AND d.organization_id = $2
+          ORDER BY h.created_at DESC LIMIT 100`,
+        [c.id, orgId]
+      ),
+    ]);
+    const sum = (st) => deals.rows.filter((d) => d.status === st);
+    const total = (list) => list.reduce((a, d) => a + Number(d.value || 0), 0);
+    res.json({
+      summary: {
+        open: sum('open').length, won: sum('won').length, lost: sum('lost').length,
+        open_value: total(sum('open')), won_value: total(sum('won')),
+        calls: calls.rows.length, active_nurturing: nurturing.rows.filter((e) => e.status === 'active').length,
+        pending_tasks: tasks.rows.filter((t) => t.status !== 'completed').length,
+      },
+      deals: deals.rows, calls: calls.rows, nurturing: nurturing.rows, tasks: tasks.rows, changes: changes.rows,
+    });
+  } catch (error) {
+    console.error('Error fetching company history:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
 // Create company
 router.post('/companies', async (req, res) => {
   try {
@@ -3467,7 +3551,7 @@ router.post('/prospects/bulk', async (req, res) => {
 
       // Extract custom fields (everything except reserved keys)
       const customFields = {};
-      const reservedKeys = ['name', 'phone', 'source', 'city', 'state', 'address', 'zip_code', 'is_company'];
+      const reservedKeys = ['name', 'phone', 'source', 'city', 'state', 'address', 'zip_code', 'is_company', 'cnpj', 'company_name'];
       Object.keys(p).forEach(key => {
         if (!reservedKeys.includes(key) && p[key]) {
           customFields[key] = p[key];
@@ -3476,8 +3560,8 @@ router.post('/prospects/bulk', async (req, res) => {
 
       try {
         await query(
-          `INSERT INTO crm_prospects (organization_id, name, phone, source, city, state, address, zip_code, is_company, custom_fields, created_by, carteira_id)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+          `INSERT INTO crm_prospects (organization_id, name, phone, source, city, state, address, zip_code, is_company, custom_fields, created_by, carteira_id, cnpj, company_name)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
           [
             org.organization_id, 
             p.name.trim(), 
@@ -3490,7 +3574,9 @@ router.post('/prospects/bulk', async (req, res) => {
             p.is_company === true || p.is_company === 'true' || p.is_company === '1',
             JSON.stringify(customFields),
             req.userId,
-            carteiraId
+            carteiraId,
+            String(p.cnpj || '').replace(/\D/g, '').slice(0, 14) || null,
+            String(p.company_name || '').trim().slice(0, 255) || null
           ]
         );
         existingPhones.add(normalizedPhone);
@@ -3506,6 +3592,8 @@ router.post('/prospects/bulk', async (req, res) => {
       }
     }
 
+    // Liga os contatos novos às empresas com o mesmo CNPJ
+    try { const { linkProspectCompanies } = await import('./crm-carteira.js'); await linkProspectCompanies(org.organization_id, { force: true }); } catch (e) { console.error('[prospects] link companies:', e.message); }
     res.json({ created, duplicates, in_other_carteiras: inOtherCarteiras });
   } catch (error) {
     console.error('Error bulk creating prospects:', error);

@@ -4398,6 +4398,11 @@ const migrationSteps = [
     );
     ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS carteira_id UUID REFERENCES crm_carteiras(id) ON DELETE CASCADE;
     ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS phone_key VARCHAR(30);
+    -- CNPJ do contato e a empresa cadastrada com o mesmo CNPJ (para segmento e histórico)
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS cnpj VARCHAR(20);
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS company_id UUID REFERENCES crm_companies(id) ON DELETE SET NULL;
+    CREATE INDEX IF NOT EXISTS idx_crm_prospects_company ON crm_prospects(company_id);
+    CREATE INDEX IF NOT EXISTS idx_crm_prospects_cnpj ON crm_prospects(organization_id, cnpj);
 
     -- Contato sem carteira entra na "Geral" da organização; a chave do telefone acha o mesmo contato em outras carteiras
     CREATE OR REPLACE FUNCTION crm_prospect_before_write() RETURNS trigger AS $fn$

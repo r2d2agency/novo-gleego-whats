@@ -17,7 +17,7 @@ import {
   CHANNELS, OUTCOMES, STATUS_INFO, STATUS_ORDER, CarteiraProspect, ProspectActivity, ProspectStatus,
   useCarteiraMutations, useOrgUsers, useProspectDetail,
 } from "@/hooks/use-carteira";
-import { formatNextAction, formatPhone, fromLocalInput, toLocalInput, TEMPERATURES } from "./carteira-utils";
+import { formatCnpj, formatNextAction, formatPhone, fromLocalInput, toLocalInput, TEMPERATURES } from "./carteira-utils";
 import { CarteiraChip } from "./CarteiraBadges";
 
 interface Props {
@@ -81,6 +81,7 @@ export function ProspectDetailSheet({ prospectId, onOpenChange, onRegisterContac
 
   const canEdit = !!data?.can_edit && p?.status !== "convertido";
   const save = (body: Record<string, unknown>) => p && update.mutateAsync({ id: p.id, ...body });
+  const [cnpjInput, setCnpjInput] = useState<string | null>(null);
 
   const changeStatus = async (s: ProspectStatus) => {
     if (s === "sem_interesse" && !p?.lost_reason) {
@@ -116,6 +117,42 @@ export function ProspectDetailSheet({ prospectId, onOpenChange, onRegisterContac
                 <span>{p.attempts} {p.attempts === 1 ? "tentativa" : "tentativas"}</span>
               </SheetDescription>
             </SheetHeader>
+
+            <div className="space-y-1 rounded-lg border p-3 text-sm">
+              <div className="flex items-center gap-2">
+                <span className="w-16 shrink-0 text-xs text-muted-foreground">CNPJ</span>
+                {cnpjInput === null ? (
+                  <>
+                    <span className="flex-1">{p.cnpj ? formatCnpj(p.cnpj) : <span className="text-muted-foreground">Não informado</span>}</span>
+                    <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => setCnpjInput(p.cnpj || "")}>{p.cnpj ? "Alterar" : "Informar"}</Button>
+                  </>
+                ) : (
+                  <>
+                    <Input className="h-8 flex-1" inputMode="numeric" autoFocus value={cnpjInput} onChange={(e) => setCnpjInput(e.target.value)} placeholder="00.000.000/0000-00" />
+                    <Button size="sm" className="h-8" disabled={update.isPending} onClick={async () => { try { await save({ cnpj: cnpjInput }); setCnpjInput(null); } catch { /* erro já avisado */ } }}>Salvar</Button>
+                    <Button size="sm" variant="ghost" className="h-8" onClick={() => setCnpjInput(null)}>Cancelar</Button>
+                  </>
+                )}
+              </div>
+              {p.linked_company_name && (
+                <div className="flex items-center gap-2">
+                  <span className="w-16 shrink-0 text-xs text-muted-foreground">Empresa</span>
+                  <span className="inline-flex items-center gap-1"><Building2 className="h-3.5 w-3.5" />{p.linked_company_name}</span>
+                </div>
+              )}
+              {p.segment_name && (
+                <div className="flex items-center gap-2">
+                  <span className="w-16 shrink-0 text-xs text-muted-foreground">Segmento</span>
+                  <span className="rounded px-1.5 py-0.5 text-[11px] font-medium text-white" style={{ background: p.segment_color || "#6366f1" }}>{p.segment_name}</span>
+                </div>
+              )}
+              {(p.city || p.state) && (
+                <div className="flex items-center gap-2">
+                  <span className="w-16 shrink-0 text-xs text-muted-foreground">Região</span>
+                  <span>{[p.city, p.state].filter(Boolean).join(" / ")}</span>
+                </div>
+              )}
+            </div>
 
             <div className="flex flex-wrap gap-2">
               <Button size="sm" variant="outline" onClick={openChat}>

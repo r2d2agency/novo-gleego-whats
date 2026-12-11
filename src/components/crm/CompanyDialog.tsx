@@ -19,6 +19,7 @@ import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { toast } from "sonner";
 import { CompanyExtraFields, ExtraField, customFromExtras, extrasFromCustom } from "./CompanyExtraFields";
+import { CompanyHistory } from "./CompanyHistory";
 
 interface CompanyContact {
   id?: string;
@@ -37,6 +38,9 @@ interface CompanyDialogProps {
 }
 
 export function CompanyDialog({ company, open, onOpenChange, onCreated }: CompanyDialogProps) {
+  // Empresa já cadastrada: abas Dados e Histórico
+  const [view, setView] = useState<"dados" | "historico">("dados");
+  useEffect(() => { if (open) setView("dados"); }, [open, company?.id]);
   const [formData, setFormData] = useState({
     name: "",
     razao_social: "",
@@ -336,9 +340,22 @@ export function CompanyDialog({ company, open, onOpenChange, onCreated }: Compan
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-2xl max-h-[90vh] flex flex-col overflow-hidden" aria-describedby={undefined}>
         <DialogHeader className="flex-shrink-0">
-          <DialogTitle>{company ? "Editar Empresa" : "Nova Empresa"}</DialogTitle>
+          <DialogTitle>{company ? company.name || "Editar Empresa" : "Nova Empresa"}</DialogTitle>
+          {company?.id && (
+            <Tabs value={view} onValueChange={(v) => setView(v as "dados" | "historico")} className="pt-1">
+              <TabsList>
+                <TabsTrigger value="dados">Dados</TabsTrigger>
+                <TabsTrigger value="historico">Histórico</TabsTrigger>
+              </TabsList>
+            </Tabs>
+          )}
         </DialogHeader>
 
+        {company?.id && view === "historico" ? (
+          <div className="flex-1 min-h-0 overflow-y-auto -mr-4 pr-4">
+            <CompanyHistory companyId={company.id} />
+          </div>
+        ) : (
         <div className="flex-1 min-h-0 overflow-y-auto -mr-4 pr-4">
           <div className="space-y-4 p-1">
             <div className="grid grid-cols-2 gap-4">
@@ -805,14 +822,17 @@ export function CompanyDialog({ company, open, onOpenChange, onCreated }: Compan
             </div>
           </div>
         </div>
+        )}
 
         <DialogFooter className="flex-shrink-0 border-t pt-4">
           <Button variant="outline" onClick={() => onOpenChange(false)}>
-            Cancelar
+            {view === "historico" ? "Fechar" : "Cancelar"}
           </Button>
-          <Button onClick={handleSave} disabled={!formData.name.trim()}>
-            {company ? "Salvar" : "Criar"}
-          </Button>
+          {view === "dados" && (
+            <Button onClick={handleSave} disabled={!formData.name.trim()}>
+              {company ? "Salvar" : "Criar"}
+            </Button>
+          )}
         </DialogFooter>
       </DialogContent>
     </Dialog>

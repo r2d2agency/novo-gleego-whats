@@ -36,7 +36,9 @@ import { DistributeDialog } from "@/components/crm/carteira/DistributeDialog";
 import { CadenceDialog } from "@/components/crm/carteira/CadenceDialog";
 import { CarteiraPainel } from "@/components/crm/carteira/CarteiraPainel";
 import { HelpInfo } from "@/components/HelpInfo";
-import { formatAgo, formatNextAction, formatPhone, TEMPERATURES } from "@/components/crm/carteira/carteira-utils";
+import { formatAgo, formatCnpj, formatNextAction, formatPhone, TEMPERATURES, UFS } from "@/components/crm/carteira/carteira-utils";
+import { useCRMSegments } from "@/hooks/use-crm-config";
+import { SlidersHorizontal } from "lucide-react";
 
 type ConvertTarget = Pick<CarteiraProspect, "id" | "name" | "phone" | "is_company" | "carteira_funnel_id">;
 const CARTEIRA_KEY = "carteira:selected";
@@ -159,6 +161,19 @@ export default function CRMProspects() {
   const [status, setStatus] = useState("ativos");
   const [owner, setOwner] = useState("all");
   const [cadenceFilter, setCadenceFilter] = useState<"" | "ativa" | "fora">("");
+  // Filtros detalhados: nome, empresa, CNPJ, segmento e região
+  const [showMore, setShowMore] = useState(false);
+  const [fInput, setFInput] = useState({ name: "", company: "", cnpj: "", city: "" });
+  const [f, setF] = useState({ name: "", company: "", cnpj: "", city: "" });
+  const [segment, setSegment] = useState("");
+  const [uf, setUf] = useState("");
+  const { data: segments = [] } = useCRMSegments();
+  useEffect(() => {
+    const t = setTimeout(() => setF(fInput), 400);
+    return () => clearTimeout(t);
+  }, [fInput]);
+  const extraCount = [f.name, f.company, f.cnpj, f.city, segment, uf].filter(Boolean).length;
+  const clearExtra = () => { setFInput({ name: "", company: "", cnpj: "", city: "" }); setSegment(""); setUf(""); };
   const [limit, setLimit] = useState(100);
   const source = params.get("source") || "";
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -170,10 +185,10 @@ export default function CRMProspects() {
   useEffect(() => {
     setLimit(100);
     setSelectedIds([]);
-  }, [search, status, owner, source, cadenceFilter, carteira]);
+  }, [search, status, owner, source, cadenceFilter, carteira, f, segment, uf]);
 
   const day = useCarteira({ carteira, owner: dayOwner, bucket, limit: 200 });
-  const list = useCarteira({ carteira, owner, status, search, source, cadence: cadenceFilter, limit });
+  const list = useCarteira({ carteira, owner, status, search, source, cadence: cadenceFilter, ...f, segment, state: uf, limit });
   const { stopCadence } = useCarteiraMutations();
   const unassigned = useCarteira({ carteira, owner: "none", status: "ativos", limit: 1 });
   const { data: users = [] } = useOrgUsers();
@@ -517,7 +532,7 @@ export default function CRMProspects() {
               <div className="relative flex-1 max-w-md">
                 <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
                 <Input
-                  placeholder="Buscar por nome, telefone, empresa ou origem..."
+                  placeholder="Buscar por nome, telefone, empresa, CNPJ ou origem..."
                   value={searchInput}
                   onChange={(e) => setSearchInput(e.target.value)}
                   className="pl-10"
@@ -537,6 +552,9 @@ export default function CRMProspects() {
                   <SelectItem value="fora">Fora de cadência</SelectItem>
                 </SelectContent>
               </Select>
+              <Button variant={extraCount ? "secondary" : "outline"} className="w-full lg:w-auto" onClick={() => setShowMore((v) => !v)}>
+                <SlidersHorizontal className="mr-2 h-4 w-4" />Filtros{extraCount ? ` (${extraCount})` : ""}
+              </Button>
               {source && (
                 <Badge variant="secondary" className="self-center gap-1">
                   Origem: {source}
@@ -544,6 +562,32 @@ export default function CRMProspects() {
                 </Badge>
               )}
             </div>
+
+            {showMore && (
+              <div className="grid gap-2 rounded-lg border p-3 sm:grid-cols-2 lg:grid-cols-4">
+                <Input placeholder="Nome do contato" value={fInput.name} onChange={(e) => setFInput((x) => ({ ...x, name: e.target.value }))} />
+                <Input placeholder="Empresa" value={fInput.company} onChange={(e) => setFInput((x) => ({ ...x, company: e.target.value }))} />
+                <Input placeholder="CNPJ" inputMode="numeric" value={fInput.cnpj} onChange={(e) => setFInput((x) => ({ ...x, cnpj: e.target.value }))} />
+                <Select value={segment || "all"} onValueChange={(v) => setSegment(v === "all" ? "" : v)}>
+                  <SelectTrigger><SelectValue placeholder="Segmento" /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">Todos os segmentos</SelectItem>
+                    <SelectItem value="none">Sem segmento</SelectItem>
+                    {segments.map((s) => <SelectItem key={s.id} value={s.id}>{s.name}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+                <Select value={uf || "all"} onValueChange={(v) => setUf(v === "all" ? "" : v)}>
+                  <SelectTrigger><SelectValue placeholder="Estado" /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">Todos os estados</SelectItem>
+                    {UFS.map((u) => <SelectItem key={u} value={u}>{u}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+                <Input placeholder="Cidade" value={fInput.city} onChange={(e) => setFInput((x) => ({ ...x, city: e.target.value }))} />
+                <p className="self-center text-xs text-muted-foreground lg:col-span-1">O segmento vem da empresa cadastrada com o mesmo CNPJ.</p>
+                {extraCount > 0 && <Button variant="ghost" onClick={clearExtra}><X className="mr-1 h-4 w-4" />Limpar filtros</Button>}
+              </div>
+            )}
 
             <div className="flex flex-wrap gap-2">
               {[{ value: "ativos", label: "Em andamento" }, { value: "", label: "Todos" }, ...STATUS_ORDER.map((s) => ({ value: s, label: STATUS_INFO[s].label }))].map((s) => {
@@ -660,6 +704,12 @@ export default function CRMProspects() {
                             <p className="text-xs text-muted-foreground">
                               {formatPhone(p.phone)}{p.source ? ` · ${p.source}` : ""}
                             </p>
+                            {(p.cnpj || p.company_name || p.linked_company_name || p.segment_name || p.city) && (
+                              <p className="text-xs text-muted-foreground">
+                                {[p.linked_company_name || p.company_name, p.cnpj ? `CNPJ ${formatCnpj(p.cnpj)}` : null, [p.city, p.state].filter(Boolean).join("/") || null].filter(Boolean).join(" · ")}
+                                {p.segment_name && <span className="ml-1.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-white" style={{ background: p.segment_color || "#6366f1" }}>{p.segment_name}</span>}
+                              </p>
+                            )}
                           </TableCell>
                           <TableCell>
                             <div className="flex flex-col items-start gap-1">

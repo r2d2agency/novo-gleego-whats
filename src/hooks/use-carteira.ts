@@ -97,6 +97,12 @@ export interface CarteiraProspect {
   city?: string | null;
   state?: string | null;
   is_company?: boolean;
+  cnpj?: string | null;
+  company_id?: string | null;
+  linked_company_name?: string | null;
+  segment_id?: string | null;
+  segment_name?: string | null;
+  segment_color?: string | null;
   status: ProspectStatus;
   temperature?: Temperature | null;
   next_action_at?: string | null;
@@ -160,6 +166,12 @@ export interface CarteiraFilters {
   search?: string;
   source?: string;
   cadence?: "ativa" | "fora" | "";
+  name?: string;
+  company?: string;
+  cnpj?: string;
+  segment?: string;
+  state?: string;
+  city?: string;
   limit?: number;
 }
 
