@@ -190,7 +190,6 @@ export function ChatArea({
   const [departments, setDepartments] = useState<Department[]>([]);
   const [showDepartmentDialog, setShowDepartmentDialog] = useState(false);
   const [savingDepartment, setSavingDepartment] = useState(false);
-  const [recovered, setRecovered] = useState<Record<string, ChatMessage>>({});
   const [messageText, setMessageText] = useState("");
   const [showTransferDialog, setShowTransferDialog] = useState(false);
   const [showSyncDialog, setShowSyncDialog] = useState(false);
@@ -1441,8 +1440,7 @@ export function ChatArea({
                    </div>
                  )}
                  <ChatMessageBubble
-                   key={recovered[msg.id]?.media_url || msg.id}
-                   msg={recovered[msg.id] ? { ...msg, media_url: recovered[msg.id].media_url, media_status: "ready", media_mimetype: recovered[msg.id].media_mimetype } : msg}
+                   msg={msg}
                    conversation={conversation}
                    isMobile={isMobile}
                    isSearchResult={searchResults.includes(msg.id)}
@@ -1451,9 +1449,21 @@ export function ChatArea({
                     onRetryMediaDownload={async (messageId) => {
                       try {
                         const result = await retryMediaDownload(messageId);
-                        if (result.success && result.media_url) {
-                          const entry = { ...msg, media_url: result.media_url, media_mimetype: result.media_mimetype || msg.media_mimetype };
-                          setRecovered(prev => ({ ...prev, [msg.id]: entry }));
+                        if (result.success) {
+                          // Update local message so the bubble reflects new media without reload
+                          const updatedMessages = messages.map(m =>
+                            (m.message_id === messageId || m.id === messageId)
+                              ? {
+                                  ...m,
+                                  media_url: result.media_url ?? m.media_url,
+                                  media_mimetype: result.media_mimetype ?? m.media_mimetype,
+                                  media_status: result.media_status as ChatMessage['media_status'] ?? m.media_status,
+                                  content: result.content ?? m.content,
+                                }
+                              : m
+                          );
+                          // Refresh in background to stay in sync
+                          onLoadMore();
                           return true;
                         }
                         return false;

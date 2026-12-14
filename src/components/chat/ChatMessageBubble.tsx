@@ -170,7 +170,7 @@ export function ChatMessageBubble({
     if (!onRetryMediaDownload || isRetrying) return;
     setIsRetrying(true);
     try {
-      const ok = await onRetryMediaDownload(msg.id);
+      const ok = await onRetryMediaDownload(msg.message_id || msg.id);
       if (ok) {
         toast.success("Mídia recuperada com sucesso!");
       } else {
@@ -367,13 +367,6 @@ export function ChatMessageBubble({
         )}
 
         {/* Media content */}
-        {onRetryMediaDownload && mediaUrl && /^https:\/\/(?:[\w-]+\.)*uazapi\.com\/files\//i.test(mediaUrl) && (
-          <Button variant="outline" size="sm" className="mb-2" onClick={handleRetry} disabled={isRetrying}>
-            {isRetrying ? <Loader2 className="h-3 w-3 animate-spin mr-1" /> : <RefreshCw className="h-3 w-3 mr-1" />}
-            Recuperar anexo
-          </Button>
-        )}
-
         {(msg.message_type === 'image' || (msg.media_mimetype?.startsWith('image/') ?? false)) && mediaUrl && (
           <a href={mediaUrl} target="_blank" rel="noopener noreferrer">
             <img
