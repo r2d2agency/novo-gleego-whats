@@ -205,6 +205,7 @@ import fs from 'fs';
 import path from 'path';
 import { query } from '../db.js';
 import * as wapiProvider from './wapi-provider.js';
+import { saveUazapiFile } from './uazapi-files.js';
 import * as uazapiProvider from './uazapi-provider.js';
 import { logError, logInfo, logWarn } from '../logger.js';
 import { sendInboxMessage, isInboxProvider } from './meta-inbox.js';
@@ -316,9 +317,27 @@ async function checkMetaStatus(connection) {
   }
 }
 
-/**
- * Detect provider from connection data
- */
+export async function downloadMedia(connection, messageId, mimetype, previousUrl) {
+  const provider = detectProvider(connection);
+  if (provider === 'uazapi') {
+    const { uazapi_url, uazapi_token } = connection;
+    if (previousUrl) {
+      try {
+        return await saveUazapiFile(uazapi_url, { url: previousUrl }, mimetype);
+      } catch {
+        // Link antigo expirado ou indisponível: solicitar nova cópia pelo ID.
+      }
+    }
+    const result = await uazapiProvider.downloadMedia(uazapi_url, uazapi_token, messageId);
+    if (!result.success) return result;
+    return saveUazapiFile(uazapi_url, result, mimetype);
+  }
+  if (provider === 'wapi') {
+    return wapiProvider.downloadMedia(connection.instance_id, await resolveWapiToken(connection), messageId);
+  }
+  return { success: false, error: 'Provedor sem suporte à recuperação de mídia' };
+}
+
 export function detectProvider(connection) {
   const provider = String(connection?.provider || '').toLowerCase();
 
