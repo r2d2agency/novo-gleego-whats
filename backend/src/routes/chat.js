@@ -6,6 +6,7 @@ import * as whatsappProvider from '../lib/whatsapp-provider.js';
 import { buildTemplateComponents, resolveParamValue } from '../lib/meta-template-send.js';
 import { findPhoneDuplicates, mergePhoneDuplicates } from '../lib/merge-phone-duplicates.js';
 import { startAgentSession, stopAgentSession, getActiveAgentSession, pauseSessionForHumanReply, setHumanTakeover, triggerAgentFirstMessage } from '../lib/ai-agent-processor.js';
+import { filenameFromContent } from '../lib/uazapi-media.js';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
@@ -5208,9 +5209,9 @@ router.post('/messages/:messageId/retry-download', authenticate, async (req, res
        FROM chat_messages m
        JOIN conversations conv ON conv.id = m.conversation_id
        JOIN connections c ON c.id = conv.connection_id
-       WHERE m.message_id = $1 OR m.id::text = $1
+       WHERE (m.message_id = $1 OR m.id::text = $1) AND c.id = ANY($2)
        LIMIT 1`,
-      [messageId]
+      [messageId, await getUserConnections(req.userId)]
     );
 
     if (msgResult.rows.length === 0) {
@@ -5232,7 +5233,10 @@ router.post('/messages/:messageId/retry-download', authenticate, async (req, res
 
     console.log(`[Chat] Retrying download for message ${msg.message_id} via provider ${connection.provider}`);
 
-    const dl = await whatsappProvider.downloadMedia(connection, msg.message_id);
+    const dl = await whatsappProvider.downloadMedia(connection, msg.message_id, {
+      mimetype: msg.media_mimetype,
+      filename: filenameFromContent(msg.content),
+    });
 
     if (!dl?.success) {
       return res.status(400).json({ error: dl?.error || 'Falha ao baixar mídia do provedor' });
@@ -5303,8 +5307,7 @@ router.post('/messages/:messageId/retry-download', authenticate, async (req, res
        SET media_url = $1,
            media_mimetype = COALESCE($2, media_mimetype),
            content = $3,
-           media_status = 'ready',
-           updated_at = NOW()
+           media_status = 'ready'
        WHERE id = $4`,
       [publicUrl, mimetype, newContent, msg.id]
     );

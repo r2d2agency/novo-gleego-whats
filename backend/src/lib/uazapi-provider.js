@@ -473,7 +473,7 @@ function normalizePhone(phone) {
  * UAZAPI expõe POST /message/download com { id } retornando { fileURL } ou bytes.
  * Tenta múltiplos endpoints (varia entre versões da UAZAPI).
  */
-export async function downloadMedia(baseUrl, token, messageId) {
+export async function downloadMedia(baseUrl, token, messageId, { asBase64 = false } = {}) {
   const base = normalizeBaseUrl(baseUrl);
   const headers = buildHeaders({ token });
 
@@ -484,7 +484,7 @@ export async function downloadMedia(baseUrl, token, messageId) {
     const r = await fetch(`${base}/message/download`, {
       method: 'POST',
       headers: { ...headers, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: messageId }),
+      body: JSON.stringify(asBase64 ? { id: messageId, return_base64: true, return_link: false } : { id: messageId }),
       signal: ctrl.signal,
     });
     clearTimeout(t);
@@ -494,10 +494,10 @@ export async function downloadMedia(baseUrl, token, messageId) {
         const data = await r.json();
         const url = data?.fileURL || data?.url || data?.URL || data?.mediaUrl || null;
         const mimetype = data?.mimetype || data?.mimeType || null;
+        const base64 = data?.base64Data || data?.base64 || null;
+        if (asBase64 && base64) return { success: true, base64, mimetype };
         if (url) return { success: true, url, mimetype };
-        if (data?.base64) {
-          return { success: true, base64: data.base64, mimetype };
-        }
+        if (base64) return { success: true, base64, mimetype };
       } else {
         const buf = Buffer.from(await r.arrayBuffer());
         return { success: true, buffer: buf, mimetype: ct };
@@ -521,10 +521,10 @@ export async function downloadMedia(baseUrl, token, messageId) {
         const data = await r.json();
         const url = data?.fileURL || data?.url || data?.URL || data?.mediaUrl || null;
         const mimetype = data?.mimetype || data?.mimeType || null;
+        const base64 = data?.base64Data || data?.base64 || null;
+        if (asBase64 && base64) return { success: true, base64, mimetype };
         if (url) return { success: true, url, mimetype };
-        if (data?.base64) {
-          return { success: true, base64: data.base64, mimetype };
-        }
+        if (base64) return { success: true, base64, mimetype };
       } else {
         const buf = Buffer.from(await r.arrayBuffer());
         return { success: true, buffer: buf, mimetype: ct };

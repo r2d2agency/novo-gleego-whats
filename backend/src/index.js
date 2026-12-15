@@ -97,6 +97,7 @@ import { executeSecretaryDigest } from './secretary-digest-scheduler.js';
 import { executeWaitReplyTimeouts } from './wait-reply-scheduler.js';
 import { checkInactivityTimeouts } from './lib/ai-agent-processor.js';
 import { requestContext } from './request-context.js';
+import { rescueUazapiMedia } from './lib/uazapi-media.js';
 import { log, logError } from './logger.js';
 
 // dotenv already loaded via 'dotenv/config' import at top
@@ -1408,6 +1409,17 @@ initDatabase().then((ok) => {
         await runDueRules();
       } catch (error) {
         console.error('📅 [CRON] Error executing social due rules:', error);
+      }
+    }, {
+      timezone: 'America/Sao_Paulo'
+    });
+
+    // Chat: guarda no nosso servidor os anexos que ainda estão em link temporário da UAZAPI
+    cron.schedule('*/5 * * * *', async () => {
+      try {
+        await rescueUazapiMedia();
+      } catch (error) {
+        console.error('📅 [CRON] Error saving UAZAPI media:', error);
       }
     }, {
       timezone: 'America/Sao_Paulo'

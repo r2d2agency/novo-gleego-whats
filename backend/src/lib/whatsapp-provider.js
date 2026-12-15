@@ -206,6 +206,7 @@ import path from 'path';
 import { query } from '../db.js';
 import * as wapiProvider from './wapi-provider.js';
 import * as uazapiProvider from './uazapi-provider.js';
+import { saveUazapiMedia } from './uazapi-media.js';
 import { logError, logInfo, logWarn } from '../logger.js';
 import { sendInboxMessage, isInboxProvider } from './meta-inbox.js';
 
@@ -314,6 +315,20 @@ async function checkMetaStatus(connection) {
     }
     return { status: 'disconnected', error: error.message };
   }
+}
+
+/**
+ * Baixa de novo o anexo de uma mensagem. UAZAPI já devolve a cópia salva em /uploads.
+ */
+export async function downloadMedia(connection, messageId, { mimetype = null, filename = null } = {}) {
+  const provider = detectProvider(connection);
+  if (provider === 'uazapi') {
+    return saveUazapiMedia({ connection, messageId, mimetype, filename });
+  }
+  if (provider === 'wapi') {
+    return wapiProvider.downloadMedia(connection.instance_id, await resolveWapiToken(connection), messageId);
+  }
+  return { success: false, error: 'Esta conexão não permite recuperar anexos' };
 }
 
 /**

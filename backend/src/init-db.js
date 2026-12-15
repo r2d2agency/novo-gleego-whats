@@ -949,6 +949,9 @@ END $$;
 -- Add media_status column to track inbound media processing (pending/ready/converting/failed)
 DO $$ BEGIN
     ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS media_status VARCHAR(20);
+    -- Novas tentativas de salvar o anexo no nosso servidor (lib/uazapi-media.js)
+    ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS media_attempts INTEGER;
+    ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS media_checked_at TIMESTAMP WITH TIME ZONE;
 EXCEPTION
     WHEN duplicate_column THEN null;
 END $$;

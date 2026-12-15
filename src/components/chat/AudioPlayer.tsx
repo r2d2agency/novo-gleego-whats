@@ -12,9 +12,13 @@ interface AudioPlayerProps {
   isFromMe?: boolean;
   messageId?: string;
   savedTranscript?: string | null;
+  /** O arquivo não abriu (link vencido, por exemplo) */
+  onUnavailable?: () => void;
 }
 
-export function AudioPlayer({ src, mimetype, className, isFromMe, messageId, savedTranscript }: AudioPlayerProps) {
+export function AudioPlayer({ src, mimetype, className, isFromMe, messageId, savedTranscript, onUnavailable }: AudioPlayerProps) {
+  const onUnavailableRef = useRef(onUnavailable);
+  onUnavailableRef.current = onUnavailable;
   const audioRef = useRef<HTMLAudioElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const animationRef = useRef<number>();
@@ -142,6 +146,7 @@ export function AudioPlayer({ src, mimetype, className, isFromMe, messageId, sav
     const handleError = () => {
       setIsLoading(false);
       setHasError(true);
+      onUnavailableRef.current?.();
     };
 
     const handleCanPlay = () => {

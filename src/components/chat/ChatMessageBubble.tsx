@@ -65,6 +65,49 @@ const isMediaNeedingRetry = (msg: ChatMessage) => {
   return false;
 };
 
+type RecoveredMedia = { media_url: string; media_mimetype?: string };
+
+// Recuperação automática: uma vez por mensagem, duas por vez, para abrir uma
+// conversa antiga não disparar dezenas de downloads juntos.
+const autoTried = new Set<string>();
+const recoverQueue: Array<() => Promise<void>> = [];
+let recoverRunning = 0;
+function enqueueRecover(job: () => Promise<void>) {
+  recoverQueue.push(job);
+  const next = () => {
+    if (recoverRunning >= 2) return;
+    const run = recoverQueue.shift();
+    if (!run) return;
+    recoverRunning += 1;
+    run().finally(() => { recoverRunning -= 1; next(); });
+  };
+  next();
+}
+
+function MediaUnavailable({ label, busy, onRetry, url }: { label: string; busy: boolean; onRetry?: () => void; url?: string | null }) {
+  return (
+    <div className="flex flex-col gap-2 p-3 rounded-lg bg-background/30 mb-2">
+      <div className="flex items-center gap-2 text-sm opacity-70">
+        {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <AlertCircle className="h-4 w-4" />}
+        <span>{busy ? "Recuperando o arquivo..." : label}</span>
+      </div>
+      {!busy && onRetry && (
+        <Button
+          variant="outline"
+          size="sm"
+          className="h-7 text-[10px] w-full border-primary/20 bg-background/50 hover:bg-background"
+          onClick={onRetry}
+        >
+          <RefreshCw className="h-3 w-3 mr-1" />Tentar recuperar
+        </Button>
+      )}
+      {!busy && url && (
+        <a href={url} target="_blank" rel="noopener noreferrer" className="text-xs underline opacity-70 hover:opacity-100">Abrir em outra aba</a>
+      )}
+    </div>
+  );
+}
+
 function extractUrls(text: string): string[] {
   return text.match(URL_REGEX) || [];
 }
@@ -115,7 +158,7 @@ interface ChatMessageBubbleProps {
   onDeleteMessage?: (messageId: string) => Promise<boolean>;
   onPinMessage?: (messageId: string | null) => Promise<boolean>;
   isPinned?: boolean;
-  onRetryMediaDownload?: (messageId: string) => Promise<boolean>;
+  onRetryMediaDownload?: (messageId: string) => Promise<RecoveredMedia | null>;
   highlightText: (text: string, query: string) => React.ReactNode;
   getDocumentDisplayName: (msg: ChatMessage, resolvedUrl?: string | null) => string;
   looksLikeFilename: (value: string) => boolean;
@@ -142,7 +185,7 @@ const messageStatusIcon = (status: string) => {
 };
 
 export function ChatMessageBubble({
-  msg,
+  msg: originalMsg,
   conversation,
   isMobile,
   isSearchResult,
@@ -162,27 +205,48 @@ export function ChatMessageBubble({
   messageRef,
   onStartConversation,
 }: ChatMessageBubbleProps) {
+  const [recovered, setRecovered] = useState<RecoveredMedia | null>(null);
+  const msg: ChatMessage = recovered
+    ? { ...originalMsg, media_url: recovered.media_url, media_mimetype: recovered.media_mimetype || originalMsg.media_mimetype, media_status: "ready" }
+    : originalMsg;
   const mediaUrl = resolveMediaUrl(msg.media_url);
+  // Endereço que não abriu: some sozinho quando chega um endereço novo
+  const [brokenUrl, setBrokenUrl] = useState<string | null>(null);
+  const mediaBroken = !!mediaUrl && brokenUrl === mediaUrl;
   const [isRetrying, setIsRetrying] = useState(false);
   const [saveContactOpen, setSaveContactOpen] = useState(false);
 
-  const handleRetry = async () => {
-    if (!onRetryMediaDownload || isRetrying) return;
+  /** Pede ao servidor uma cópia nova do arquivo. Devolve o endereço dela ou null. */
+  const recoverMedia = async (): Promise<string | null> => {
+    if (!onRetryMediaDownload) return null;
     setIsRetrying(true);
     try {
-      const ok = await onRetryMediaDownload(msg.message_id || msg.id);
-      if (ok) {
-        toast.success("Mídia recuperada com sucesso!");
-      } else {
-        toast.error("Não foi possível recuperar a mídia.");
-      }
-    } catch (err) {
-      toast.error("Erro ao tentar recuperar mídia.");
+      const media = await onRetryMediaDownload(msg.id);
+      if (!media) return null;
+      setRecovered(media);
+      setBrokenUrl(null);
+      return resolveMediaUrl(media.media_url);
+    } catch {
+      return null;
     } finally {
       setIsRetrying(false);
     }
   };
 
+  const handleRetry = async () => {
+    if (!onRetryMediaDownload || isRetrying) return;
+    if (await recoverMedia()) toast.success("Mídia recuperada com sucesso!");
+    else toast.error("Não foi possível recuperar. O arquivo pode não existir mais no WhatsApp.");
+  };
+
+  const handleMediaError = () => {
+    if (!mediaUrl) return;
+    setBrokenUrl(mediaUrl);
+    if (!onRetryMediaDownload || mediaUrl.startsWith("blob:") || autoTried.has(msg.id)) return;
+    autoTried.add(msg.id);
+    setIsRetrying(true);
+    enqueueRecover(async () => { await recoverMedia(); });
+  };
 
   const handleDownload = async (e: React.MouseEvent, url: string, fileName: string) => {
     // If it's already a blob or data URL, let the default behavior happen
@@ -220,7 +284,17 @@ export function ChatMessageBubble({
         triggerBlobDownload(await resp.blob());
       } catch (proxyErr) {
         console.error('Proxy download failed:', proxyErr);
-        window.open(url, '_blank', 'noopener,noreferrer');
+        // Link vencido: busca o arquivo de novo e baixa a cópia
+        const fresh = onRetryMediaDownload ? await recoverMedia() : null;
+        try {
+          if (!fresh) throw new Error('sem cópia');
+          const again = await fetch(fresh);
+          if (!again.ok) throw new Error(String(again.status));
+          triggerBlobDownload(await again.blob());
+        } catch {
+          setBrokenUrl(mediaUrl);
+          toast.error("Não foi possível abrir o arquivo. Ele pode não existir mais no WhatsApp.");
+        }
       }
     }
   };
@@ -367,7 +441,11 @@ export function ChatMessageBubble({
         )}
 
         {/* Media content */}
-        {(msg.message_type === 'image' || (msg.media_mimetype?.startsWith('image/') ?? false)) && mediaUrl && (
+        {(msg.message_type === 'image' || (msg.media_mimetype?.startsWith('image/') ?? false)) && msg.message_type !== 'sticker' && mediaBroken && (
+          <MediaUnavailable label="Imagem não disponível" busy={isRetrying} onRetry={onRetryMediaDownload ? handleRetry : undefined} url={mediaUrl} />
+        )}
+
+        {(msg.message_type === 'image' || (msg.media_mimetype?.startsWith('image/') ?? false)) && msg.message_type !== 'sticker' && mediaUrl && !mediaBroken && (
           <a href={mediaUrl} target="_blank" rel="noopener noreferrer">
             <img
               src={mediaUrl}
@@ -375,38 +453,29 @@ export function ChatMessageBubble({
               loading="lazy"
               className="rounded max-w-full max-h-[300px] mb-2 cursor-pointer hover:opacity-90"
               crossOrigin="anonymous"
-              onError={(e) => {
-                const target = e.currentTarget;
-                target.style.display = 'none';
-                const fallback = document.createElement('div');
-                fallback.className = 'flex items-center gap-2 text-sm opacity-70 mb-2 p-3 rounded bg-muted';
-                fallback.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg><span>Imagem não disponível</span>';
-                target.parentElement?.appendChild(fallback);
-              }}
+              onError={handleMediaError}
             />
           </a>
         )}
 
-        {(msg.message_type === 'video' || (msg.media_mimetype?.startsWith('video/') ?? false)) && mediaUrl && (
+        {(msg.message_type === 'video' || (msg.media_mimetype?.startsWith('video/') ?? false)) && mediaBroken && (
+          <MediaUnavailable label="Vídeo não disponível" busy={isRetrying} onRetry={onRetryMediaDownload ? handleRetry : undefined} url={mediaUrl} />
+        )}
+
+        {(msg.message_type === 'video' || (msg.media_mimetype?.startsWith('video/') ?? false)) && mediaUrl && !mediaBroken && (
           <div className="mb-2">
             <video
+              key={mediaUrl}
               controls
               playsInline
               preload="none"
               className="rounded max-w-full max-h-[300px]"
               crossOrigin="anonymous"
-              onError={(e) => {
-                const target = e.currentTarget;
-                target.style.display = 'none';
-                const fallback = document.createElement('div');
-                fallback.className = 'flex items-center gap-2 text-sm opacity-70 mb-2 p-3 rounded bg-muted';
-                fallback.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m22 8-6 4 6 4V8Z"/><rect width="14" height="12" x="2" y="6" rx="2" ry="2"/></svg><span>Vídeo não disponível</span>';
-                target.parentElement?.appendChild(fallback);
-              }}
+              onError={handleMediaError}
             >
               {msg.media_mimetype && <source src={mediaUrl} type={msg.media_mimetype} />}
               <source src={mediaUrl} type="video/mp4" />
-              <source src={mediaUrl} type="video/webm" />
+              <source src={mediaUrl} type="video/webm" onError={handleMediaError} />
               Seu navegador não suporta vídeo.
             </video>
             <a href={mediaUrl} target="_blank" rel="noopener noreferrer" className="text-xs underline opacity-70 hover:opacity-100">
@@ -446,9 +515,11 @@ export function ChatMessageBubble({
         )}
 
         {(msg.message_type === 'audio' || msg.message_type === 'ptt' || (msg.media_mimetype?.startsWith('audio/') ?? false)) && (
-          mediaUrl ? (
+          mediaBroken ? (
+            <MediaUnavailable label="Áudio não disponível" busy={isRetrying} onRetry={onRetryMediaDownload ? handleRetry : undefined} url={mediaUrl} />
+          ) : mediaUrl ? (
             <div className="mb-2">
-              <AudioPlayer src={mediaUrl} mimetype={msg.media_mimetype || undefined} isFromMe={msg.from_me} messageId={msg.id} savedTranscript={msg.transcript} />
+              <AudioPlayer key={mediaUrl} onUnavailable={handleMediaError} src={mediaUrl} mimetype={msg.media_mimetype || undefined} isFromMe={msg.from_me} messageId={msg.id} savedTranscript={msg.transcript} />
             </div>
           ) : (
             <div className="flex flex-col gap-2 p-3 rounded-lg bg-background/30">
@@ -473,20 +544,25 @@ export function ChatMessageBubble({
           )
         )}
 
-        {msg.message_type === 'sticker' && mediaUrl && (
+        {msg.message_type === 'sticker' && mediaBroken && (
+          <MediaUnavailable label="Figurinha não disponível" busy={isRetrying} onRetry={onRetryMediaDownload ? handleRetry : undefined} url={mediaUrl} />
+        )}
+
+        {msg.message_type === 'sticker' && mediaUrl && !mediaBroken && (
           <img
             src={mediaUrl}
             alt="Sticker recebido"
             className="max-w-[150px] max-h-[150px] mb-2"
             crossOrigin="anonymous"
-            onError={(e) => {
-              const target = e.currentTarget;
-              target.style.display = 'none';
-              const fallback = document.createElement('div');
-              fallback.className = 'flex items-center gap-2 text-sm opacity-70 mb-2';
-              fallback.innerHTML = '🎭 <span>Sticker não disponível</span>';
-              target.parentElement?.appendChild(fallback);
-            }}
+            onError={handleMediaError}
+          />
+        )}
+
+        {msg.message_type === 'document' && !mediaUrl && looksLikeFilename(msg.content || '') && (
+          <MediaUnavailable
+            label={msg.media_status === 'pending' ? `Baixando ${msg.content}...` : `${msg.content} não disponível`}
+            busy={isRetrying}
+            onRetry={onRetryMediaDownload && msg.media_status !== 'pending' ? handleRetry : undefined}
           />
         )}
 
@@ -497,8 +573,9 @@ export function ChatMessageBubble({
               type="button"
               className="flex items-center gap-2 text-sm underline mb-2 min-w-0 hover:opacity-80"
               onClick={(e) => handleDownload(e, mediaUrl, fileName)}
+              disabled={isRetrying}
             >
-              <FileText className="h-4 w-4" />
+              {isRetrying ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileText className="h-4 w-4" />}
               <span className="truncate">{fileName}</span>
             </button>
           );

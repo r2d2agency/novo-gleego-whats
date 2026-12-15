@@ -7,8 +7,7 @@ import { authenticate } from '../middleware/auth.js';
 import * as uazapiProvider from '../lib/uazapi-provider.js';
 import { executeFlow, continueFlowWithInput } from '../lib/flow-executor.js';
 import crypto from 'crypto';
-import fs from 'fs';
-import path from 'path';
+import { isTemporaryUazapiUrl, saveUazapiMedia } from '../lib/uazapi-media.js';
 import { detectSalesSeoLead, updateSalesSeoEvolution } from '../lib/sales-seo-service.js';
 import { handleAutoReplies } from '../lib/auto-reply-service.js';
 import { analyzeGroupMessage } from '../lib/group-secretary.js';
@@ -595,12 +594,11 @@ function extractMessageData(payload) {
     }
   }
 
-  // mediaUrl final: marcamos com placeholder especial para o persist resolver.
-  // (precisa do connection.uazapi_url para montar o proxy de download). 
-  // Priorizamos o download via endpoint decifrado se o mediaObj existir e não houver uma URL pública clara.
-  // mediaUrl final: marcamos com placeholder especial para o persist resolver.
-  // Priorizamos o download via endpoint decifrado para garantir persistência e evitar erros 404 de URLs temporárias.
-  const needsProxy = !!(mediaObj && (!rawMediaUrl || String(rawMediaUrl).includes('.enc') || String(rawMediaUrl).includes('mmg.whatsapp.net') || String(rawMediaUrl).includes('uazapi.com/files')));
+  // mediaUrl final: marcamos com placeholder especial para o persist baixar e guardar a cópia.
+  // Links da UAZAPI (/files/...) são temporários e os do WhatsApp vêm cifrados: nenhum pode ir para o chat.
+  const temporaryUrl = isTemporaryUazapiUrl(rawMediaUrl) ? rawMediaUrl : null;
+  const needsProxy = !!messageId && (!!temporaryUrl
+    || !!(mediaObj && (!rawMediaUrl || /\.enc|mmg\.whatsapp\.net/.test(String(rawMediaUrl)))));
   const mediaUrl = needsProxy ? `__UAZAPI_DOWNLOAD__:${messageId}` : (rawMediaUrl || null);
   return {
     chatId: normalizedChatId,
@@ -613,60 +611,12 @@ function extractMessageData(payload) {
     content,
     messageType,
     mediaUrl,
+    temporaryUrl,
     mediaMimetype,
     isAlbumContainer,
     originalFilename,
     mediaStatus: null,
   };
-}
-
-async function resolveUazapiMedia({ connection, messageId, mediaUrl, mediaMimetype, originalFilename }) {
-  // Baixa mídia da UAZAPI e salva localmente. Retorna { url, mimetype } ou null.
-  // NUNCA lança — erros são logados e o chamador marca media_status='failed'.
-  try {
-    const dl = await uazapiProvider.downloadMedia(
-      connection.uazapi_url,
-      connection.uazapi_token,
-      messageId
-    );
-    if (!dl?.success) {
-      console.warn('[UAZAPI] downloadMedia falhou para', messageId, dl?.error);
-      return null;
-    }
-    const baseUrl = String(process.env.API_BASE_URL || '').trim().replace(/\/+$/, '');
-    if (dl.url) {
-      const url = dl.url.startsWith('http')
-        ? dl.url
-        : (baseUrl ? `${baseUrl}${dl.url.startsWith('/') ? dl.url : `/uploads/${dl.url}`}` : dl.url);
-      return { url, mimetype: dl.mimetype || mediaMimetype };
-    }
-    if (dl.buffer || dl.base64) {
-      const buf = dl.buffer || Buffer.from(dl.base64, 'base64');
-      const mt = (dl.mimetype || mediaMimetype || 'application/octet-stream').toLowerCase();
-      const extMap = {
-        'image/jpeg': '.jpg', 'image/jpg': '.jpg', 'image/png': '.png',
-        'image/gif': '.gif', 'image/webp': '.webp',
-        'video/mp4': '.mp4', 'video/quicktime': '.mov', 'video/3gpp': '.3gp',
-        'audio/ogg': '.ogg', 'audio/mpeg': '.mp3', 'audio/mp4': '.m4a',
-        'audio/wav': '.wav', 'audio/webm': '.webm',
-        'application/pdf': '.pdf',
-      };
-      const ext = extMap[mt] || path.extname(originalFilename || '') || '.bin';
-      const baseName = originalFilename
-        ? path.parse(originalFilename).name.replace(/[^a-zA-Z0-9.-]/g, '_')
-        : `uazapi_${crypto.randomUUID()}`;
-      const fname = `${Date.now()}_${baseName}${ext}`;
-      const uploadsDir = path.join(process.cwd(), 'uploads');
-      if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true });
-      fs.writeFileSync(path.join(uploadsDir, fname), buf);
-      const localPath = `/uploads/${fname}`;
-      return { url: baseUrl ? `${baseUrl}${localPath}` : localPath, mimetype: mt };
-    }
-    return null;
-  } catch (e) {
-    console.error('[UAZAPI] erro ao baixar mídia', e?.message);
-    return null;
-  }
 }
 
 function extractHistoricalTimestamp(payload) {
@@ -695,6 +645,12 @@ async function persistIncomingMessage(connection, payload, options = {}) {
 
   if (!message.chatId || (!message.content && !message.mediaUrl)) {
     return { skipped: true, reason: 'not_incoming_or_empty' };
+  }
+
+  // Servidor UAZAPI em endereço próprio: o link também é temporário
+  if (message.messageId && isTemporaryUazapiUrl(message.mediaUrl, connection.uazapi_url)) {
+    message.temporaryUrl = message.mediaUrl;
+    message.mediaUrl = `__UAZAPI_DOWNLOAD__:${message.messageId}`;
   }
 
   // Detecta se há mídia a processar (placeholder de download UAZAPI)
@@ -949,23 +905,23 @@ async function persistIncomingMessage(connection, payload, options = {}) {
   // Nunca perde a referência: media_status fica 'pending' até resolver.
   if (hasPendingMedia && msgIdForDownload) {
     void (async () => {
-      const result = await resolveUazapiMedia({
+      const result = await saveUazapiMedia({
         connection,
         messageId: msgIdForDownload,
-        mediaUrl: message.mediaUrl,
-        mediaMimetype: message.mediaMimetype,
-        originalFilename: message.originalFilename,
+        mimetype: message.mediaMimetype,
+        filename: message.originalFilename,
       });
-      if (result?.url) {
+      if (result.success) {
         await query(
           `UPDATE chat_messages SET media_url = $1, media_mimetype = COALESCE($2, media_mimetype), media_status = 'ready' WHERE message_id = $3`,
           [result.url, result.mimetype, message.messageId]
         );
         console.log('[UAZAPI] mídia baixada e salva:', message.messageId, result.url);
       } else {
+        // Sem a cópia, o link temporário ainda serve por enquanto; rescueUazapiMedia tenta de novo depois
         await query(
-          `UPDATE chat_messages SET media_status = 'failed' WHERE message_id = $1`,
-          [message.messageId]
+          `UPDATE chat_messages SET media_url = COALESCE(media_url, $2::text), media_status = CASE WHEN COALESCE(media_url, $2::text) IS NULL THEN 'failed' ELSE 'ready' END WHERE message_id = $1`,
+          [message.messageId, message.temporaryUrl || null]
         );
         console.warn('[UAZAPI] mídia falhou:', message.messageId);
       }
@@ -1227,7 +1183,7 @@ async function handleWebhook(req, res, routeMeta = {}) {
                 contactName: message.senderName || message.phone || 'Contato',
                 messageContent: message.content,
                 messageType: message.messageType,
-                mediaUrl: message.mediaUrl || null,
+                mediaUrl: message.temporaryUrl || message.mediaUrl || null,
                 mediaMimetype: message.mediaMimetype || null,
                 mediaFilename: message.originalFilename || null,
               }).then(result => {
