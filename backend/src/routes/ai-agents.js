@@ -6,6 +6,7 @@ import { callAI, callAIWithTools } from '../lib/ai-caller.js';
 import { processKnowledgeSource, searchKnowledge } from '../lib/knowledge-processor.js';
 import { buildAppBarberGuardrailResponse, detectAppBarberRequiredTool, getAppBarberToolResultStatus, inferAppBarberToolSource, isAppBarberToolResultFailure } from '../lib/appbarber-intent.js';
 import { cleanAIKey, getAgentAIConfig } from '../lib/ai-config.js';
+import { endConnectionAgentSessions } from '../lib/ai-agent-processor.js';
 
 const router = Router();
 
@@ -777,6 +778,9 @@ router.delete('/:id/connections/:connectionId', authenticate, async (req, res) =
     if (result.rows.length === 0) {
       return res.status(404).json({ error: 'Vínculo não encontrado' });
     }
+
+    // A IA para também nas conversas em que já estava respondendo
+    await endConnectionAgentSessions(req.params.id, req.params.connectionId);
 
     res.json({ success: true });
   } catch (error) {

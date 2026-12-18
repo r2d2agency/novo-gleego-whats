@@ -2,6 +2,7 @@ import { Router, response } from 'express';
 import crypto from 'crypto';
 import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
+import { endConnectionAgentSessions } from '../lib/ai-agent-processor.js';
 import { getUserConnections } from '../lib/user-connections.js';
 import * as wapiProvider from '../lib/wapi-provider.js';
 import * as uazapiProvider from '../lib/uazapi-provider.js';
@@ -1270,12 +1271,17 @@ router.post('/:id/ai-agents', async (req, res) => {
 router.delete('/:id/ai-agents/:linkId', async (req, res) => {
   try {
     const { kind } = req.query;
+    let removed;
     if (kind === 'regular') {
-      await query(`DELETE FROM ai_agent_connections WHERE id = $1 AND connection_id = $2`,
+      removed = await query(`DELETE FROM ai_agent_connections WHERE id = $1 AND connection_id = $2 RETURNING agent_id`,
         [req.params.linkId, req.params.id]);
     } else {
-      await query(`DELETE FROM global_agent_activations WHERE id = $1 AND connection_id = $2`,
+      removed = await query(`DELETE FROM global_agent_activations WHERE id = $1 AND connection_id = $2 RETURNING global_agent_id AS agent_id`,
         [req.params.linkId, req.params.id]);
+    }
+    // A IA para também nas conversas em que já estava respondendo
+    for (const row of removed.rows) {
+      await endConnectionAgentSessions(row.agent_id, req.params.id);
     }
     res.json({ success: true });
   } catch (err) {

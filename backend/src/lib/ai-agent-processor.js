@@ -138,6 +138,19 @@ async function processMessageInternal({
     // 1. Check for active session first
     let session = await getActiveSession(conversationId);
 
+    // 1.0 Uma sessão aberta pela conexão só continua enquanto a IA seguir ativada nessa conexão.
+    // Sem isso, desativar a IA na conexão não parava as conversas em que ela já respondia.
+    if (session && session.started_via !== 'manual') {
+      const stillLinked = await isAgentStillActiveOnConnection(session.agent_id, connection.id);
+      if (!stillLinked) {
+        logInfo('ai_agent_processor.session_ended_agent_unlinked', {
+          sessionId: session.id, agentId: session.agent_id, connectionId: connection.id, conversationId,
+        });
+        await endSession(session.id, 'agent_unlinked');
+        session = null;
+      }
+    }
+
     // 1.1 If session exists but is paused or human-taken-over, skip AI processing
     if (session) {
       if (session.human_takeover) {
@@ -544,13 +557,58 @@ async function getActiveSession(conversationId) {
   return result.rows[0] || null;
 }
 
-async function createSession(agentId, conversationId, contactPhone, contactName) {
+async function createSession(agentId, conversationId, contactPhone, contactName, startedVia = 'connection') {
   const result = await query(
-    `INSERT INTO ai_agent_sessions (agent_id, conversation_id, contact_phone, contact_name)
-     VALUES ($1, $2, $3, $4) RETURNING *`,
-    [agentId, conversationId, contactPhone, contactName]
+    `INSERT INTO ai_agent_sessions (agent_id, conversation_id, contact_phone, contact_name, started_via)
+     VALUES ($1, $2, $3, $4, $5) RETURNING *`,
+    [agentId, conversationId, contactPhone, contactName, startedVia]
   );
   return result.rows[0];
+}
+
+/**
+ * A IA (normal ou global) ainda está ativada nesta conexão?
+ */
+async function isAgentStillActiveOnConnection(agentId, connectionId) {
+  const regular = await query(
+    `SELECT 1 FROM ai_agent_connections ac
+       JOIN ai_agents a ON a.id = ac.agent_id
+      WHERE ac.agent_id = $1 AND ac.connection_id = $2
+        AND ac.is_active = true AND a.is_active = true
+      LIMIT 1`,
+    [agentId, connectionId]
+  );
+  if (regular.rows.length > 0) return true;
+  try {
+    const global = await query(
+      `SELECT 1 FROM global_agent_activations act
+         JOIN global_ai_agents ga ON ga.id = act.global_agent_id AND ga.is_active = true
+        WHERE act.global_agent_id = $1 AND act.connection_id = $2 AND act.is_active = true
+        LIMIT 1`,
+      [agentId, connectionId]
+    );
+    return global.rows.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Encerra as sessões abertas pela conexão quando a IA é desativada nela.
+ * Sessões ligadas à mão numa conversa (started_via = 'manual') continuam.
+ */
+export async function endConnectionAgentSessions(agentId, connectionId, reason = 'agent_unlinked') {
+  if (!agentId || !connectionId) return 0;
+  const result = await query(
+    `UPDATE ai_agent_sessions s
+        SET is_active = false, ended_at = NOW(), handoff_reason = COALESCE(s.handoff_reason, $3)
+       FROM conversations c
+      WHERE c.id = s.conversation_id AND c.connection_id = $2
+        AND s.agent_id = $1 AND s.is_active = true
+        AND COALESCE(s.started_via, 'connection') <> 'manual'`,
+    [agentId, connectionId, reason]
+  );
+  return result.rowCount || 0;
 }
 
 async function endSession(sessionId, reason) {
@@ -2323,7 +2381,7 @@ export async function startAgentSession(agentId, conversationId, contactPhone, c
     [conversationId]
   );
 
-  const session = await createSession(agentId, conversationId, contactPhone, contactName);
+  const session = await createSession(agentId, conversationId, contactPhone, contactName, 'manual');
 
   // Seed session with recent chat_messages so the AI can read conversation context
   try {

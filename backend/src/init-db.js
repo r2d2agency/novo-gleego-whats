@@ -2661,6 +2661,9 @@ CREATE INDEX IF NOT EXISTS idx_ai_knowledge_chunks_source ON ai_knowledge_chunks
 CREATE INDEX IF NOT EXISTS idx_ai_agent_sessions_agent ON ai_agent_sessions(agent_id);
 CREATE INDEX IF NOT EXISTS idx_ai_agent_sessions_conversation ON ai_agent_sessions(conversation_id);
 CREATE INDEX IF NOT EXISTS idx_ai_agent_sessions_active ON ai_agent_sessions(is_active);
+-- Como a sessão começou: 'connection' (IA ativada na conexão) ou 'manual' (ligada na conversa).
+-- Sessões da conexão terminam quando a IA é desativada na conexão.
+ALTER TABLE ai_agent_sessions ADD COLUMN IF NOT EXISTS started_via VARCHAR(20);
 CREATE INDEX IF NOT EXISTS idx_ai_agent_messages_session ON ai_agent_messages(session_id);
 CREATE INDEX IF NOT EXISTS idx_ai_prompt_templates_organization ON ai_prompt_templates(organization_id);
 CREATE INDEX IF NOT EXISTS idx_ai_agent_connections_agent ON ai_agent_connections(agent_id);
