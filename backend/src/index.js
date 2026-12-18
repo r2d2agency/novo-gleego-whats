@@ -981,9 +981,33 @@ app.post('/api/meta/webhook', async (req, res) => {
                 }
               })();
             } else if (effectiveType !== 'text') {
-              continueFlowWithAttachment(conversationId, effectiveType, content).catch((err) => {
-                console.error('[Meta][Flow] Error continuing flow with attachment:', err.message);
-              });
+              (async () => {
+                let flowResult = null;
+                try {
+                  flowResult = await continueFlowWithAttachment(conversationId, effectiveType, content);
+                } catch (err) {
+                  console.error('[Meta][Flow] Error continuing flow with attachment:', err.message);
+                }
+                if (flowResult?.success) return;
+                // Áudio, foto, vídeo e documento também vão para a IA (antes só texto chegava a ela)
+                if (['audio', 'image', 'video', 'document', 'sticker'].includes(effectiveType)) {
+                  processIncomingWithAgent({
+                    connection,
+                    conversationId,
+                    contactPhone: normalizedPhone,
+                    contactName,
+                    messageContent: /^\[(Áudio|Imagem|Vídeo|Documento|Sticker)\]$/.test(String(content || '')) ? '' : content,
+                    messageType: effectiveType,
+                    mediaUrl: finalMediaUrl || null,
+                    mediaMimetype: mediaMimetype || null,
+                    mediaFilename: msgType === 'document' ? message.document?.filename || null : null,
+                  }).then((result) => {
+                    if (result.handled) console.log('[Meta] AI Agent handled message, agent:', result.agentId, 'type:', effectiveType);
+                  }).catch((err) => {
+                    console.error('[Meta] AI Agent processing error:', err.message);
+                  });
+                }
+              })();
             }
           } catch (msgErr) {
             logMetaEvent('message_error', {

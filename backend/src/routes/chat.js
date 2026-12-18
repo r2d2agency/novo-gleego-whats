@@ -664,7 +664,11 @@ router.get('/conversations', authenticate, async (req, res) => {
         lm.content as last_message,
         lm.message_type as last_message_type,
         lm.timestamp as last_message_at,
-        lm.from_me as last_message_from_me
+        lm.from_me as last_message_from_me,
+        (SELECT COALESCE(a.name, 'IA') FROM ai_agent_sessions s
+           LEFT JOIN ai_agents a ON a.id = s.agent_id
+          WHERE s.conversation_id = conv.id AND s.is_active = true AND COALESCE(s.human_takeover, false) = false
+          ORDER BY s.started_at DESC LIMIT 1) as ai_agent_name
        FROM conversations conv
        JOIN connections conn ON conn.id = conv.connection_id
        LEFT JOIN users u ON u.id = conv.assigned_to

@@ -33,7 +33,7 @@ import { toast } from "sonner";
 import { Textarea } from "@/components/ui/textarea";
 import { LinkPreview } from "./LinkPreview";
 import { SaveContactDialog } from "./SaveContactDialog";
-import { RefreshCw } from "lucide-react";
+import { RefreshCw, Bot } from "lucide-react";
 
 const URL_REGEX = /https?:\/\/[^\s<>"{}|\\^`[\]]+/gi;
 
@@ -737,6 +737,11 @@ export function ChatMessageBubble({
           "flex items-center gap-1 mt-1",
           msg.from_me ? "justify-end" : "justify-start"
         )}>
+          {msg.from_me && msg.ai_agent_name && (
+            <span className="flex items-center gap-0.5 text-[10px] opacity-80" title={`Enviada pela IA (${msg.ai_agent_name})`}>
+              <Bot className="h-3 w-3" />{msg.ai_agent_name}
+            </span>
+          )}
           {msg.is_deleted && <span className="text-[10px] opacity-50 italic">🚫 apagada</span>}
           {msg.is_edited && !msg.is_deleted && <span className="text-[10px] opacity-50 italic">editada</span>}
            <span className="text-[10px] opacity-70">

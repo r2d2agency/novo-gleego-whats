@@ -14,6 +14,7 @@ import { callAI, callAIWithTools } from './ai-caller.js';
 import { logInfo, logError } from '../logger.js';
 import { searchKnowledge } from './knowledge-processor.js';
 import * as whatsappProvider from './whatsapp-provider.js';
+import * as uazapiProvider from './uazapi-provider.js';
 import { buildAppBarberGuardrailResponse, detectAppBarberRequiredTool, getAppBarberToolResultStatus, inferAppBarberToolSource, isAppBarberToolResultFailure } from './appbarber-intent.js';
 import { normalizeBrazilDateTime } from './timezone.js';
 import { getAgentAIConfig } from './ai-config.js';
@@ -340,7 +341,7 @@ async function processMessageInternal({
       } else if (mediaUrl) {
         // Transcribe audio using the agent's own AI config
         try {
-          const transcript = await transcribeAudio(mediaUrl, mediaMimetype, aiConfig);
+          const transcript = await transcribeAudio(mediaUrl, mediaMimetype, aiConfig, connection);
           if (transcript && transcript !== '[Áudio inaudível]') {
             userMessageForHistory = `[Áudio transcrito]: ${transcript}`;
             userMessageForAI = transcript;
@@ -367,7 +368,7 @@ async function processMessageInternal({
         const caption = messageContent || '';
         userMessageForHistory = caption ? `[Imagem com legenda]: ${caption}` : '[Imagem recebida]';
         // Build multimodal message for AI
-        userMessageForAI = buildImageMessage(mediaUrl, caption);
+        userMessageForAI = await buildImageMessage(mediaUrl, caption, connection);
       }
     } else if (messageType === 'video' && mediaUrl) {
       const caption = messageContent || '';
@@ -378,7 +379,7 @@ async function processMessageInternal({
       userMessageForHistory = messageContent 
         ? `[Documento: ${filename}]: ${messageContent}` 
         : `[Documento recebido: ${filename}]`;
-      userMessageForAI = await buildDocumentMessage(mediaUrl, filename, messageContent, mediaMimetype);
+      userMessageForAI = await buildDocumentMessage(mediaUrl, filename, messageContent, mediaMimetype, connection);
     } else if (messageType === 'sticker') {
       userMessageForHistory = '[Sticker recebido]';
       userMessageForAI = '[O cliente enviou um sticker/figurinha. Responda de forma leve e amigável.]';
@@ -1040,14 +1041,29 @@ async function sendSingleAgentMessage(connection, contactPhone, text, sessionId,
               LIMIT 1`,
             [conversationId, text, sendStartedAt]
           );
+          // Nome do agente: o chat mostra um robozinho nas mensagens da IA
+          const agentRow = await query(
+            `SELECT COALESCE(a.name, 'IA') AS name FROM ai_agent_sessions s
+               LEFT JOIN ai_agents a ON a.id = s.agent_id WHERE s.id = $1`,
+            [sessionId]
+          ).catch(() => ({ rows: [] }));
+          const aiAgentName = agentRow.rows[0]?.name || 'IA';
           if (echoed.rows.length === 0) {
             // sender_name 'Agente IA' marca a linha até o aviso do envio chegar (o webhook
             // reconhece pela marca quando o id do aviso é diferente do id da resposta).
             await query(
-              `INSERT INTO chat_messages (conversation_id, message_id, content, message_type, from_me, sender_name, status, timestamp)
-               VALUES ($1, $2, $3, 'text', true, 'Agente IA', 'sent', NOW())
+              `INSERT INTO chat_messages (conversation_id, message_id, content, message_type, from_me, sender_name, ai_agent_name, status, timestamp)
+               VALUES ($1, $2, $3, 'text', true, 'Agente IA', $4, 'sent', NOW())
                ON CONFLICT (message_id) WHERE message_id IS NOT NULL AND message_id NOT LIKE 'temp_%' DO NOTHING`,
-              [conversationId, result.messageId || `ai-agent-${Date.now()}`, text]
+              [conversationId, result.messageId || `ai-agent-${Date.now()}`, text, aiAgentName]
+            );
+          } else {
+            // O aviso do envio já gravou a mensagem: só marca que foi a IA
+            await query(
+              `UPDATE chat_messages SET ai_agent_name = $4
+                WHERE conversation_id = $1 AND from_me = true AND message_type = 'text'
+                  AND COALESCE(content, '') = $2 AND created_at >= $3 AND ai_agent_name IS NULL`,
+              [conversationId, text, sendStartedAt, aiAgentName]
             );
           }
         }
@@ -3155,6 +3171,49 @@ export async function checkInactivityTimeouts() {
 /**
  * Resolve media URL to an absolute URL fetchable from the backend
  */
+/**
+ * Baixa a mídia recebida para a IA. Os anexos chegam por caminhos que um fetch simples
+ * não abre: o aviso de "baixar depois" da UAZAPI (__UAZAPI_DOWNLOAD__:id, áudio do WhatsApp
+ * vem cifrado) e o endereço interno da Meta (/api/uploads/meta/<id>, que exige o token).
+ * Devolve sempre um Response.
+ */
+async function fetchIncomingMedia(rawUrl, connection) {
+  const url = String(rawUrl || '');
+  const asResponse = (buffer, mimetype) =>
+    new Response(buffer, { status: 200, headers: { 'content-type': mimetype || 'application/octet-stream' } });
+
+  if (url.startsWith('__UAZAPI_DOWNLOAD__:')) {
+    const messageId = url.slice('__UAZAPI_DOWNLOAD__:'.length);
+    if (!connection?.uazapi_url || !connection?.uazapi_token) return new Response(null, { status: 404 });
+    for (const asBase64 of [false, true]) {
+      const dl = await uazapiProvider.downloadMedia(connection.uazapi_url, connection.uazapi_token, messageId, { asBase64 });
+      if (!dl?.success) continue;
+      if (dl.buffer) return asResponse(dl.buffer, dl.mimetype);
+      if (dl.base64) return asResponse(Buffer.from(String(dl.base64).replace(/^data:[^,]*,/, ''), 'base64'), dl.mimetype);
+      if (dl.url) {
+        const r = await fetch(dl.url);
+        if (r.ok) return asResponse(Buffer.from(await r.arrayBuffer()), dl.mimetype || r.headers.get('content-type'));
+      }
+    }
+    return new Response(null, { status: 502 });
+  }
+
+  const meta = url.match(/\/api\/uploads\/meta\/([A-Za-z0-9._-]+)/);
+  if (meta && connection?.meta_token) {
+    const headers = { Authorization: `Bearer ${connection.meta_token}` };
+    const info = await fetch(`https://graph.facebook.com/v21.0/${meta[1]}`, { headers });
+    if (!info.ok) return new Response(null, { status: info.status });
+    const data = await info.json().catch(() => null);
+    if (!data?.url) return new Response(null, { status: 404 });
+    // A CDN da Meta recusa pedidos sem User-Agent
+    const file = await fetch(data.url, { headers: { ...headers, 'User-Agent': 'WhatsApp/2.23 CloudAPI-Media-Proxy' } });
+    if (!file.ok) return new Response(null, { status: file.status });
+    return asResponse(Buffer.from(await file.arrayBuffer()), data.mime_type || file.headers.get('content-type'));
+  }
+
+  return fetch(resolveMediaUrl(url));
+}
+
 function resolveMediaUrl(url) {
   if (!url) return null;
   if (/^https?:\/\//i.test(url) || /^data:/i.test(url)) return url;
@@ -3165,7 +3224,7 @@ function resolveMediaUrl(url) {
 /**
  * Transcribe audio using the agent's own AI provider (OpenAI or Gemini)
  */
-async function transcribeAudio(audioUrl, mimetype, aiConfig) {
+async function transcribeAudio(audioUrl, mimetype, aiConfig, connection = null) {
   try {
     // Resolve URL to absolute
     const resolvedUrl = resolveMediaUrl(audioUrl);
@@ -3177,7 +3236,7 @@ async function transcribeAudio(audioUrl, mimetype, aiConfig) {
     logInfo('ai_agent_processor.transcribe_downloading', { url: resolvedUrl?.slice(0, 120), provider: aiConfig?.provider });
 
     // Download audio to buffer
-    const audioResponse = await fetch(resolvedUrl);
+    const audioResponse = await fetchIncomingMedia(audioUrl, connection);
     if (!audioResponse.ok) {
       logError('ai_agent_processor.transcribe_download_failed', new Error(`HTTP ${audioResponse.status}`), { url: resolvedUrl?.slice(0, 120) });
       return null;
@@ -3310,7 +3369,7 @@ async function transcribeWithGemini(audioBuffer, mimeType, apiKey, model) {
  * Build a multimodal message content array for image messages
  * Downloads the image and converts to base64 data URI so both OpenAI and Gemini can access it
  */
-async function buildImageMessage(imageUrl, caption) {
+async function buildImageMessage(imageUrl, caption, connection = null) {
   const content = [];
 
   if (caption) {
@@ -3325,7 +3384,7 @@ async function buildImageMessage(imageUrl, caption) {
   // Download and convert to base64 data URI so external AI APIs can access local images
   if (finalUrl && !finalUrl.startsWith('data:')) {
     try {
-      const imgResp = await fetch(finalUrl);
+      const imgResp = await fetchIncomingMedia(imageUrl, connection);
       if (imgResp.ok) {
         const imgBuf = await imgResp.arrayBuffer();
         const bytes = new Uint8Array(imgBuf);
@@ -3361,7 +3420,7 @@ async function buildImageMessage(imageUrl, caption) {
  * Build multimodal message for document - try to read if possible
  * For PDFs and images disguised as documents, convert to base64 for AI vision
  */
-async function buildDocumentMessage(mediaUrl, filename, caption, mimetype) {
+async function buildDocumentMessage(mediaUrl, filename, caption, mimetype, connection = null) {
   try {
     const resolvedDocUrl = resolveMediaUrl(mediaUrl);
 
@@ -3370,7 +3429,7 @@ async function buildDocumentMessage(mediaUrl, filename, caption, mimetype) {
     const isTextBased = textTypes.some(t => (mimetype || '').includes(t));
     
     if (isTextBased && resolvedDocUrl) {
-      const resp = await fetch(resolvedDocUrl);
+      const resp = await fetchIncomingMedia(mediaUrl, connection);
       if (resp.ok) {
         const textContent = await resp.text();
         const truncated = textContent.substring(0, 3000);
@@ -3384,7 +3443,7 @@ async function buildDocumentMessage(mediaUrl, filename, caption, mimetype) {
 
     if (isVisionCapable && resolvedDocUrl) {
       try {
-        const resp = await fetch(resolvedDocUrl);
+        const resp = await fetchIncomingMedia(mediaUrl, connection);
         if (resp.ok) {
           const buf = await resp.arrayBuffer();
           const b64 = Buffer.from(buf).toString('base64');

@@ -62,6 +62,7 @@ import {
   Star,
   Zap,
   MessageCircleReply,
+  Bot,
 } from "lucide-react";
 import { formatDistanceToNow, format, subDays, startOfDay, endOfDay } from "date-fns";
 import { ptBR } from "date-fns/locale";
@@ -1037,6 +1038,16 @@ export function ConversationList({
                         {conv.is_pinned && <Pin className="h-3 w-3 text-primary flex-shrink-0" />}
                         {conv.is_favorite && <Star className="h-3 w-3 text-yellow-500 fill-yellow-500 flex-shrink-0" />}
                         {conv.is_muted && <BellOff className="h-3 w-3 text-muted-foreground flex-shrink-0" />}
+                        {conv.ai_agent_name && (
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <Bot className="h-3.5 w-3.5 text-primary flex-shrink-0" aria-label={`IA atendendo: ${conv.ai_agent_name}`} />
+                            </TooltipTrigger>
+                            <TooltipContent side="right">
+                              <p>IA atendendo: {conv.ai_agent_name}</p>
+                            </TooltipContent>
+                          </Tooltip>
+                        )}
                          {(conv.automation_active || conv.active_flow) && (
                            <Tooltip>
                              <TooltipTrigger asChild>

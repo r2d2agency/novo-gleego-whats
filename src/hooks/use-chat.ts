@@ -48,6 +48,8 @@ export interface Conversation {
   created_at: string;
   automation_active?: boolean;
    active_flow?: ActiveFlowInfo | null;
+   /** Nome do agente de IA atendendo esta conversa agora (null = nenhum) */
+   ai_agent_name?: string | null;
 }
 
 export interface Connection {
@@ -75,6 +77,8 @@ export interface ChatMessage {
   from_me: boolean;
   sender_id: string | null;
   sender_name: string | null;
+  /** Mensagem enviada pela IA: nome do agente */
+  ai_agent_name?: string | null;
   sender_phone: string | null;
   content: string | null;
   message_type: string;
