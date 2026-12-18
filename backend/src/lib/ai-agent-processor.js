@@ -17,6 +17,7 @@ import * as whatsappProvider from './whatsapp-provider.js';
 import { buildAppBarberGuardrailResponse, detectAppBarberRequiredTool, getAppBarberToolResultStatus, inferAppBarberToolSource, isAppBarberToolResultFailure } from './appbarber-intent.js';
 import { normalizeBrazilDateTime } from './timezone.js';
 import { getAgentAIConfig } from './ai-config.js';
+import { isRegularLinkInSchedule, isGlobalActivationInSchedule } from './agent-schedule.js';
 import { setLocalTypingStatus } from '../routes/evolution.js';
 
 // ==================== MESSAGE BATCHING ====================
@@ -141,8 +142,16 @@ async function processMessageInternal({
     // 1.0 Uma sessão aberta pela conexão só continua enquanto a IA seguir ativada nessa conexão.
     // Sem isso, desativar a IA na conexão não parava as conversas em que ela já respondia.
     if (session && session.started_via !== 'manual') {
-      const stillLinked = await isAgentStillActiveOnConnection(session.agent_id, connection.id);
-      if (!stillLinked) {
+      const linkState = await getAgentLinkState(session.agent_id, connection.id);
+      if (linkState === 'off_schedule') {
+        // Fora dos dias/horários configurados na conexão: não responde, mas a conversa
+        // continua com a IA quando o horário voltar.
+        logInfo('ai_agent_processor.outside_schedule', {
+          sessionId: session.id, agentId: session.agent_id, connectionId: connection.id, conversationId,
+        });
+        return { handled: false, reason: 'outside_schedule' };
+      }
+      if (linkState === 'unlinked') {
         logInfo('ai_agent_processor.session_ended_agent_unlinked', {
           sessionId: session.id, agentId: session.agent_id, connectionId: connection.id, conversationId,
         });
@@ -585,29 +594,34 @@ async function createSession(agentId, conversationId, contactPhone, contactName,
 }
 
 /**
- * A IA (normal ou global) ainda está ativada nesta conexão?
+ * A IA (normal ou global) ainda está ativada nesta conexão, e dentro do horário?
+ * @returns {'active'|'off_schedule'|'unlinked'}
  */
-async function isAgentStillActiveOnConnection(agentId, connectionId) {
+async function getAgentLinkState(agentId, connectionId) {
   const regular = await query(
-    `SELECT 1 FROM ai_agent_connections ac
+    `SELECT ac.mode, ac.schedule_windows, ac.business_hours_start, ac.business_hours_end, ac.business_days
+       FROM ai_agent_connections ac
        JOIN ai_agents a ON a.id = ac.agent_id
       WHERE ac.agent_id = $1 AND ac.connection_id = $2
         AND ac.is_active = true AND a.is_active = true
       LIMIT 1`,
     [agentId, connectionId]
   );
-  if (regular.rows.length > 0) return true;
+  if (regular.rows.length > 0) {
+    return isRegularLinkInSchedule(regular.rows[0]) ? 'active' : 'off_schedule';
+  }
   try {
     const global = await query(
-      `SELECT 1 FROM global_agent_activations act
+      `SELECT act.schedule_mode, act.schedule_windows FROM global_agent_activations act
          JOIN global_ai_agents ga ON ga.id = act.global_agent_id AND ga.is_active = true
         WHERE act.global_agent_id = $1 AND act.connection_id = $2 AND act.is_active = true
         LIMIT 1`,
       [agentId, connectionId]
     );
-    return global.rows.length > 0;
+    if (global.rows.length === 0) return 'unlinked';
+    return isGlobalActivationInSchedule(global.rows[0]) ? 'active' : 'off_schedule';
   } catch {
-    return false;
+    return 'unlinked';
   }
 }
 
@@ -687,7 +701,7 @@ async function getSessionHistory(sessionId, contextWindow) {
  */
 async function findAgentForConnection(connectionId, messageContent) {
   const result = await query(
-    `SELECT a.*, ac.mode, ac.trigger_keywords, 
+    `SELECT a.*, ac.mode, ac.trigger_keywords, ac.schedule_windows,
             ac.business_hours_start, ac.business_hours_end, ac.business_days
      FROM ai_agent_connections ac
      JOIN ai_agents a ON a.id = ac.agent_id
@@ -707,12 +721,13 @@ async function findAgentForConnection(connectionId, messageContent) {
 }
 
 function shouldActivateAgent(agentConn, messageContent) {
-  const { mode, trigger_keywords, business_hours_start, business_hours_end, business_days } = agentConn;
+  const { mode, trigger_keywords } = agentConn;
 
   if (mode === 'always') return true;
 
-  if (mode === 'business_hours') {
-    return isWithinBusinessHours(business_hours_start, business_hours_end, business_days);
+  // Dias e horários da conexão, no horário de Brasília
+  if (mode === 'business_hours' || mode === 'scheduled') {
+    return isRegularLinkInSchedule(agentConn);
   }
 
   if (mode === 'keywords') {
@@ -725,21 +740,6 @@ function shouldActivateAgent(agentConn, messageContent) {
   return false;
 }
 
-function isWithinBusinessHours(startTime, endTime, businessDays) {
-  const now = new Date();
-  const dayOfWeek = now.getDay();
-
-  const days = parseArray(businessDays, [1, 2, 3, 4, 5]);
-  if (!days.includes(dayOfWeek)) return false;
-
-  const currentMinutes = now.getHours() * 60 + now.getMinutes();
-  const [startH, startM] = (startTime || '08:00').split(':').map(Number);
-  const [endH, endM] = (endTime || '18:00').split(':').map(Number);
-  const start = startH * 60 + startM;
-  const end = endH * 60 + endM;
-
-  return currentMinutes >= start && currentMinutes < end;
-}
 
 // ==================== GLOBAL AGENT RESOLUTION ====================
 
@@ -873,41 +873,8 @@ async function findGlobalAgentForConnection(connectionId) {
 }
 
 function isGlobalAgentActive(agent) {
-  const { schedule_mode, schedule_windows } = agent;
-
-  if (schedule_mode === 'always') return true;
-  if (schedule_mode === 'manual') return true; // manual = controlled by is_active flag only
-
-  if (schedule_mode === 'scheduled') {
-    const windows = Array.isArray(schedule_windows) ? schedule_windows : [];
-    if (windows.length === 0) return false;
-
-    const now = new Date();
-    const dayOfWeek = now.getDay();
-    const currentMinutes = now.getHours() * 60 + now.getMinutes();
-
-    for (const window of windows) {
-      const days = Array.isArray(window.days) ? window.days : [];
-      if (!days.includes(dayOfWeek)) continue;
-
-      const [startH, startM] = (window.start || '00:00').split(':').map(Number);
-      const [endH, endM] = (window.end || '23:59').split(':').map(Number);
-      const start = startH * 60 + (startM || 0);
-      const end = endH * 60 + (endM || 0);
-
-      // Handle overnight windows (e.g., 22:00 - 07:00)
-      if (start <= end) {
-        if (currentMinutes >= start && currentMinutes < end) return true;
-      } else {
-        // Crosses midnight
-        if (currentMinutes >= start || currentMinutes < end) return true;
-      }
-    }
-
-    return false;
-  }
-
-  return false;
+  // always/manual = só o liga/desliga; scheduled = janelas no horário de Brasília
+  return isGlobalActivationInSchedule(agent);
 }
 
 // ==================== HANDOFF ====================

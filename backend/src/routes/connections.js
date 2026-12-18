@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
 import { endConnectionAgentSessions } from '../lib/ai-agent-processor.js';
+import { normalizeScheduleWindows } from '../lib/agent-schedule.js';
 import { getUserConnections } from '../lib/user-connections.js';
 import * as wapiProvider from '../lib/wapi-provider.js';
 import * as uazapiProvider from '../lib/uazapi-provider.js';
@@ -1162,6 +1163,7 @@ router.get('/:id/ai-agents', async (req, res) => {
     try {
       const r = await query(`
         SELECT ac.id as link_id, ac.mode, ac.is_active, a.id as agent_id, a.name, a.is_active as agent_active,
+               ac.schedule_windows, ac.business_hours_start, ac.business_hours_end, ac.business_days,
                'regular' as kind
         FROM ai_agent_connections ac
         JOIN ai_agents a ON a.id = ac.agent_id
@@ -1175,7 +1177,7 @@ router.get('/:id/ai-agents', async (req, res) => {
     try {
       const g = await query(`
         SELECT act.id as link_id, act.schedule_mode as mode, act.is_active,
-               ga.id as agent_id, ga.name, ga.is_active as agent_active,
+               ga.id as agent_id, ga.name, ga.is_active as agent_active, act.schedule_windows,
                'global' as kind
         FROM global_agent_activations act
         JOIN global_ai_agents ga ON ga.id = act.global_agent_id
@@ -1265,6 +1267,47 @@ router.post('/:id/ai-agents', async (req, res) => {
   } catch (err) {
     console.error('assign agent to connection error:', err);
     res.status(500).json({ error: 'Erro ao atribuir agente', details: err.message });
+  }
+});
+
+// Dias e horários do agente nesta conexão: { kind, schedule: 'always' | 'scheduled', windows: [{ days, start, end }] }
+router.patch('/:id/ai-agents/:linkId', async (req, res) => {
+  try {
+    const userOrg = await getUserOrganization(req.userId);
+    if (!userOrg) return res.status(403).json({ error: 'Sem organização' });
+
+    const connCheck = await query(
+      `SELECT id FROM connections WHERE id = $1 AND organization_id = $2`,
+      [req.params.id, userOrg.organization_id]
+    );
+    if (connCheck.rows.length === 0) return res.status(404).json({ error: 'Conexão não encontrada' });
+
+    const { kind, schedule } = req.body || {};
+    if (!['regular', 'global'].includes(kind) || !['always', 'scheduled'].includes(schedule)) {
+      return res.status(400).json({ error: 'kind (regular|global) e schedule (always|scheduled) são obrigatórios' });
+    }
+    const windows = schedule === 'scheduled' ? normalizeScheduleWindows(req.body.windows) : [];
+    if (schedule === 'scheduled' && windows.length === 0) {
+      return res.status(400).json({ error: 'Informe pelo menos um horário com dia, início e fim' });
+    }
+
+    const result = kind === 'regular'
+      ? await query(
+          `UPDATE ai_agent_connections SET mode = $1, schedule_windows = $2::jsonb
+            WHERE id = $3 AND connection_id = $4 RETURNING id`,
+          [schedule, JSON.stringify(windows), req.params.linkId, req.params.id]
+        )
+      : await query(
+          `UPDATE global_agent_activations SET schedule_mode = $1, schedule_windows = $2::jsonb, updated_at = NOW()
+            WHERE id = $3 AND connection_id = $4 RETURNING id`,
+          [schedule, JSON.stringify(windows), req.params.linkId, req.params.id]
+        );
+    if (result.rows.length === 0) return res.status(404).json({ error: 'Agente não encontrado nesta conexão' });
+
+    res.json({ success: true, schedule, windows });
+  } catch (err) {
+    console.error('update agent schedule error:', err);
+    res.status(500).json({ error: 'Erro ao salvar horários do agente' });
   }
 });
 

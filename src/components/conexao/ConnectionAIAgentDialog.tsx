@@ -5,7 +5,8 @@ import { Badge } from '@/components/ui/badge';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { Bot, Loader2, Trash2, Globe, User, Activity, RefreshCw, Pause, Play } from 'lucide-react';
+import { Bot, Loader2, Trash2, Globe, User, Activity, RefreshCw, Pause, Play, Clock } from 'lucide-react';
+import { AgentScheduleEditor, describeSchedule, type ScheduleWindow } from './AgentScheduleEditor';
 import { api } from '@/lib/api';
 import { toast } from 'sonner';
 
@@ -23,6 +24,10 @@ interface AssignedAgent {
   mode: string;
   is_active: boolean;
   agent_active: boolean;
+  schedule_windows?: ScheduleWindow[] | string | null;
+  business_hours_start?: string | null;
+  business_hours_end?: string | null;
+  business_days?: number[] | null;
 }
 
 interface LogEntry {
@@ -59,6 +64,7 @@ export function ConnectionAIAgentDialog({ open, onClose, connectionId, connectio
   const [selected, setSelected] = useState<string>('');
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [scheduleOpen, setScheduleOpen] = useState<string | null>(null);
 
   // Logs state
   const [logs, setLogs] = useState<LogEntry[]>([]);
@@ -179,7 +185,7 @@ export function ConnectionAIAgentDialog({ open, onClose, connectionId, connectio
             Agente IA — {connectionName}
           </DialogTitle>
           <DialogDescription>
-            Escolha um agente sempre ativo nesta conexão e veja os logs da IA em tempo real.
+            Escolha o agente desta conexão, os dias e horários em que ele atende, e veja os logs da IA em tempo real.
           </DialogDescription>
         </DialogHeader>
 
@@ -203,7 +209,8 @@ export function ConnectionAIAgentDialog({ open, onClose, connectionId, connectio
                   ) : (
                     <div className="space-y-2">
                       {assigned.map(a => (
-                        <div key={a.link_id} className="flex items-center justify-between p-3 rounded-md border bg-card">
+                        <div key={a.link_id} className="space-y-2">
+                        <div className="flex items-center justify-between p-3 rounded-md border bg-card">
                           <div className="flex items-center gap-2 min-w-0">
                             {a.kind === 'global' ? <Globe className="h-4 w-4 text-primary flex-shrink-0" /> : <User className="h-4 w-4 text-primary flex-shrink-0" />}
                             <div className="min-w-0">
@@ -212,15 +219,28 @@ export function ConnectionAIAgentDialog({ open, onClose, connectionId, connectio
                                 <Badge variant="outline" className="text-[10px] h-4 px-1">
                                   {a.kind === 'global' ? 'Global' : 'Próprio'}
                                 </Badge>
-                                <Badge variant={a.is_active && a.agent_active ? 'default' : 'secondary'} className="text-[10px] h-4 px-1">
-                                  {a.is_active && a.agent_active ? 'Sempre ativo' : 'Inativo'}
+                                <Badge variant={a.is_active && a.agent_active ? 'default' : 'secondary'} className="text-[10px] h-auto min-h-4 px-1 whitespace-normal">
+                                  {a.is_active && a.agent_active ? describeSchedule(a) : 'Inativo'}
                                 </Badge>
                               </div>
                             </div>
                           </div>
-                          <Button size="icon" variant="ghost" onClick={() => handleRemove(a)} className="h-8 w-8 text-destructive hover:text-destructive">
-                            <Trash2 className="h-4 w-4" />
-                          </Button>
+                          <div className="flex items-center gap-1 flex-shrink-0">
+                            <Button size="sm" variant={scheduleOpen === a.link_id ? 'secondary' : 'ghost'} onClick={() => setScheduleOpen(scheduleOpen === a.link_id ? null : a.link_id)} className="h-8 text-xs">
+                              <Clock className="h-3.5 w-3.5 mr-1" />Horários
+                            </Button>
+                            <Button size="icon" variant="ghost" onClick={() => handleRemove(a)} className="h-8 w-8 text-destructive hover:text-destructive">
+                              <Trash2 className="h-4 w-4" />
+                            </Button>
+                          </div>
+                        </div>
+                        {scheduleOpen === a.link_id && (
+                          <AgentScheduleEditor
+                            connectionId={connectionId}
+                            link={a}
+                            onSaved={() => { setScheduleOpen(null); load(); }}
+                          />
+                        )}
                         </div>
                       ))}
                     </div>

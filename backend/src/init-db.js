@@ -2669,6 +2669,8 @@ ALTER TABLE ai_agent_sessions ADD COLUMN IF NOT EXISTS started_via VARCHAR(20);
 ALTER TABLE conversations ADD COLUMN IF NOT EXISTS ai_handoff_hold BOOLEAN DEFAULT false;
 -- Assinar as mensagens da IA com o nome do agente (*Nome* na primeira linha)
 ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS sign_messages BOOLEAN DEFAULT false;
+-- Dias e horários do agente em cada conexão (mode = 'scheduled'), no horário de Brasília
+ALTER TABLE ai_agent_connections ADD COLUMN IF NOT EXISTS schedule_windows JSONB DEFAULT '[]'::jsonb;
 CREATE INDEX IF NOT EXISTS idx_ai_agent_messages_session ON ai_agent_messages(session_id);
 CREATE INDEX IF NOT EXISTS idx_ai_prompt_templates_organization ON ai_prompt_templates(organization_id);
 CREATE INDEX IF NOT EXISTS idx_ai_agent_connections_agent ON ai_agent_connections(agent_id);
