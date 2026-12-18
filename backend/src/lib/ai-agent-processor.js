@@ -1016,6 +1016,7 @@ async function sendSingleAgentMessage(connection, contactPhone, text, sessionId,
 
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     try {
+      const sendStartedAt = new Date(Date.now() - 2000);
       const result = await whatsappProvider.sendMessage(connection, contactPhone, text, 'text', null);
 
       if (result.success) {
@@ -1025,13 +1026,28 @@ async function sendSingleAgentMessage(connection, contactPhone, text, sessionId,
           [connection.id, contactPhone]
         );
         
-        if (conversationResult.rows[0]) {
-          await query(
-            `INSERT INTO chat_messages (conversation_id, message_id, content, message_type, from_me, status, timestamp)
-             VALUES ($1, $2, $3, 'text', true, 'sent', NOW())
-             ON CONFLICT (message_id) WHERE message_id IS NOT NULL AND message_id NOT LIKE 'temp_%' DO NOTHING`,
-            [conversationResult.rows[0].id, result.messageId || `ai-agent-${Date.now()}`, text]
+        const conversationId = conversationResult.rows[0]?.id;
+        if (conversationId) {
+          // O aviso (webhook) do próprio envio pode chegar antes desta gravação, às vezes com
+          // outro id: se a mesma mensagem já entrou no chat durante o envio, não grava de novo.
+          const echoed = await query(
+            `SELECT 1 FROM chat_messages
+              WHERE conversation_id = $1 AND from_me = true AND message_type = 'text'
+                AND COALESCE(content, '') = $2 AND created_at >= $3
+                AND COALESCE(is_deleted, false) = false
+              LIMIT 1`,
+            [conversationId, text, sendStartedAt]
           );
+          if (echoed.rows.length === 0) {
+            // sender_name 'Agente IA' marca a linha até o aviso do envio chegar (o webhook
+            // reconhece pela marca quando o id do aviso é diferente do id da resposta).
+            await query(
+              `INSERT INTO chat_messages (conversation_id, message_id, content, message_type, from_me, sender_name, status, timestamp)
+               VALUES ($1, $2, $3, 'text', true, 'Agente IA', 'sent', NOW())
+               ON CONFLICT (message_id) WHERE message_id IS NOT NULL AND message_id NOT LIKE 'temp_%' DO NOTHING`,
+              [conversationId, result.messageId || `ai-agent-${Date.now()}`, text]
+            );
+          }
         }
         return result;
       }

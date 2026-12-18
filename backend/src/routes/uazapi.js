@@ -694,7 +694,7 @@ async function persistIncomingMessage(connection, payload, options = {}) {
       if (message.fromMe) {
         // Flow row confirmed: it must not absorb another message later
         await query(
-          `UPDATE chat_messages SET sender_name = NULL WHERE id = $1 AND from_me = true AND sender_name = 'Fluxo'`,
+          `UPDATE chat_messages SET sender_name = NULL WHERE id = $1 AND from_me = true AND sender_name IN ('Fluxo', 'Agente IA')`,
           [existingMessage.rows[0].id]
         );
       }
@@ -733,7 +733,7 @@ async function persistIncomingMessage(connection, payload, options = {}) {
                -- starts with temp_ and this check would fail to match it, causing
                -- a duplicate row to be inserted below. The exact message_id match
                -- above already ruled out this being the very same id.
-               (sender_id IS NOT NULL OR sender_name = 'Fluxo' OR message_id LIKE 'flow_%' OR message_id LIKE 'camp_%')
+               (sender_id IS NOT NULL OR sender_name IN ('Fluxo', 'Agente IA') OR message_id LIKE 'flow_%' OR message_id LIKE 'camp_%')
                AND status IN ('pending','sent')
                AND (
                  -- Text: match by exact content (safe: distinct texts don't collide)
@@ -749,7 +749,7 @@ async function persistIncomingMessage(connection, payload, options = {}) {
         );
         if (pending.rows.length > 0) {
           const existing = pending.rows[0];
-          if (existing.sender_name === 'Fluxo') {
+          if (existing.sender_name === 'Fluxo' || existing.sender_name === 'Agente IA') {
             // Adopt the provider id and clear the marker, keeping the content saved by the flow
             await query(
               `UPDATE chat_messages SET message_id = $1, sender_name = NULL WHERE id = $2`,
