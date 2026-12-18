@@ -531,14 +531,7 @@ async function processMessageInternal({
     await sendAgentMessage(connection, contactPhone, signAgentText(agent, responseText), session.id);
 
     // 14. Notify external number if enabled (only on first message of session)
-    if (agent.notify_external_enabled && agent.notify_external_phone && session._isNewSession) {
-      const summary = agent.notify_external_summary !== false
-        ? `📋 *Resumo do Atendimento IA*\n\n👤 *Cliente:* ${contactName || contactPhone}\n📱 *Telefone:* ${contactPhone}\n🤖 *Agente:* ${agent.name}\n\n💬 *Solicitação:* ${typeof userMessageForAI === 'string' ? userMessageForAI : messageContent}\n\n📝 *Resposta do Agente:* ${responseText.substring(0, 500)}`
-        : `🔔 *Nova interação*\n\n👤 ${contactName || contactPhone} enviou mensagem para o agente *${agent.name}*.`;
-      
-      sendAgentMessage(connection, agent.notify_external_phone, summary, session.id)
-        .catch(err => logError('ai_agent_processor.external_notify_error', err));
-    }
+    // A notificação externa sai só na transferência para humano (handleHandoff)
 
     // 15. Update session stats
     await updateSessionStats(session.id, result.tokensUsed || 0, responseTime);
@@ -927,6 +920,62 @@ async function handleHandoff(session, agent, connection, contactPhone, reason) {
     agentId: agent.id,
     reason,
   });
+
+  // Avisa o número externo configurado no agente (só na transferência, não a cada mensagem)
+  await notifyExternalHandoff(session, agent, connection, contactPhone, reason)
+    .catch(err => logError('ai_agent_processor.external_notify_error', err));
+}
+
+const HANDOFF_REASON_LABELS = {
+  keyword_trigger: 'o cliente pediu um atendente',
+  auto_failure_limit: 'a IA não conseguiu resolver',
+  solicitado_pela_ia: 'a IA transferiu',
+};
+
+/**
+ * Notificação externa da transferência: vai pela conexão escolhida no agente
+ * (ou pela conexão da conversa, se nenhuma foi escolhida).
+ */
+async function notifyExternalHandoff(session, agent, connection, contactPhone, reason) {
+  const phone = String(agent.notify_external_phone || '').replace(/\D/g, '');
+  if (!agent.notify_external_enabled || !phone) return;
+
+  let sendConnection = connection;
+  if (agent.notify_external_connection_id && agent.notify_external_connection_id !== connection?.id) {
+    const c = await query(`SELECT * FROM connections WHERE id = $1`, [agent.notify_external_connection_id]);
+    if (c.rows[0]) sendConnection = c.rows[0];
+  }
+
+  const conv = await query(
+    `SELECT c.contact_name, u.name AS assigned_name, d.name AS department_name
+       FROM conversations c
+       LEFT JOIN users u ON u.id = c.assigned_to
+       LEFT JOIN departments d ON d.id = c.department_id
+      WHERE c.id = $1`,
+    [session.conversation_id]
+  );
+  const info = conv.rows[0] || {};
+  const destino = [info.assigned_name, info.department_name].filter(Boolean).join(' · ');
+  const motivo = HANDOFF_REASON_LABELS[reason] || reason || '';
+
+  let text = `🔔 *Transferência para atendente*\n\n👤 *Cliente:* ${info.contact_name || contactPhone}\n📱 *Telefone:* ${contactPhone}\n🤖 *Agente:* ${agent.name}`;
+  if (destino) text += `\n➡️ *Para:* ${destino}`;
+  if (motivo) text += `\n📝 *Motivo:* ${motivo}`;
+
+  if (agent.notify_external_summary !== false) {
+    const msgs = await query(
+      `SELECT content, from_me FROM chat_messages
+        WHERE conversation_id = $1 AND message_type = 'text' AND COALESCE(content, '') <> ''
+        ORDER BY timestamp DESC LIMIT 6`,
+      [session.conversation_id]
+    );
+    const linhas = msgs.rows.reverse().map((m) => `${m.from_me ? '🤖' : '👤'} ${String(m.content).slice(0, 200)}`);
+    if (linhas.length) text += `\n\n💬 *Últimas mensagens:*\n${linhas.join('\n')}`;
+  }
+
+  const result = await whatsappProvider.sendMessage(sendConnection, phone, text, 'text', null);
+  if (!result?.success) throw new Error(result?.error || 'falha ao enviar notificação');
+  logInfo('ai_agent_processor.external_notify_sent', { agentId: agent.id, connectionId: sendConnection.id });
 }
 
 // ==================== SEND MESSAGE ====================

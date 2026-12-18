@@ -10,6 +10,13 @@ import { endConnectionAgentSessions } from '../lib/ai-agent-processor.js';
 
 const router = Router();
 
+// Conexão da notificação externa: só aceita uma conexão da própria organização ('' = nenhuma)
+async function validNotifyConnection(connectionId, organizationId) {
+  if (!connectionId) return null;
+  const r = await query('SELECT id FROM connections WHERE id = $1 AND organization_id = $2', [connectionId, organizationId]);
+  return r.rows[0]?.id || null;
+}
+
 async function ensureAutoReplySchema() {
   await query(`ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS agent_mode VARCHAR(20) DEFAULT 'standard'`);
   await query(`
@@ -170,7 +177,11 @@ router.post('/', authenticate, async (req, res) => {
       appbarber_api_key,
       appbarber_establishment_code,
       agent_mode = 'standard',
-      sign_messages = false
+      sign_messages = false,
+      notify_external_enabled,
+      notify_external_phone,
+      notify_external_summary,
+      notify_external_connection_id
     } = req.body;
 
     if (!name) {
@@ -213,6 +224,18 @@ router.post('/', authenticate, async (req, res) => {
       appbarber_api_key || null, appbarber_establishment_code || null,
       userCtx.id, sign_messages === true
     ]);
+
+    // Notificação externa (antes não era gravada ao criar o agente)
+    if (notify_external_enabled !== undefined || notify_external_phone || notify_external_connection_id) {
+      const notifyConnId = await validNotifyConnection(notify_external_connection_id, userCtx.organization_id);
+      const upd = await query(
+        `UPDATE ai_agents SET notify_external_enabled = $1, notify_external_phone = $2,
+                notify_external_summary = $3, notify_external_connection_id = $4
+          WHERE id = $5 RETURNING *`,
+        [notify_external_enabled === true, notify_external_phone || null, notify_external_summary !== false, notifyConnId, result.rows[0].id]
+      );
+      if (upd.rows[0]) result.rows[0] = upd.rows[0];
+    }
 
     // Set agent_mode separately (avoids reshaping the big INSERT)
     if (agent_mode && agent_mode !== 'standard') {
@@ -268,6 +291,7 @@ router.patch('/:id', authenticate, async (req, res) => {
       'lead_scoring_criteria', 'auto_create_deal_funnel_id', 'auto_create_deal_stage_id',
       'call_agent_config',
       'notify_external_enabled', 'notify_external_phone', 'notify_external_summary',
+      'notify_external_connection_id',
       'appbarber_api_key', 'appbarber_establishment_code',
       'agent_mode', 'sign_messages'
     ];
@@ -291,6 +315,9 @@ router.patch('/:id', authenticate, async (req, res) => {
         }
         if (field === 'ai_api_key') {
           value = cleanAIKey(value) || null;
+        }
+        if (field === 'notify_external_connection_id') {
+          value = await validNotifyConnection(value, userCtx.organization_id);
         }
         if (['personality_traits', 'lead_scoring_criteria', 'call_agent_config'].includes(field) && typeof value === 'object') {
           value = JSON.stringify(value);

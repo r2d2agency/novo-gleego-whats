@@ -110,6 +110,12 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
     enabled: !!user?.organization_id,
   });
 
+  const { data: orgConnections } = useQuery({
+    queryKey: ['org-connections', user?.organization_id],
+    queryFn: () => api<Array<{ id: string; name: string; phone_number?: string | null; provider?: string }>>(`/api/organizations/${user?.organization_id}/connections`),
+    enabled: !!user?.organization_id,
+  });
+
   const { data: orgDepartments } = useQuery({
     queryKey: ['org-departments', user?.organization_id],
     queryFn: () => api<Array<{ id: string; name: string }>>(`/api/organizations/${user?.organization_id}/departments`),
@@ -143,6 +149,7 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
     notify_external_enabled: false,
     sign_messages: false,
     notify_external_phone: '',
+    notify_external_connection_id: '',
     notify_external_summary: true,
     default_user_id: '' as string,
     default_department_id: '' as string,
@@ -189,6 +196,7 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
           notify_external_enabled: (agent as any).notify_external_enabled || false,
           sign_messages: agent.sign_messages === true,
           notify_external_phone: (agent as any).notify_external_phone || '',
+          notify_external_connection_id: (agent as any).notify_external_connection_id || '',
           notify_external_summary: (agent as any).notify_external_summary !== false,
           default_user_id: agent.default_user_id || '',
           default_department_id: agent.default_department_id || '',
@@ -223,6 +231,7 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
           notify_external_enabled: false,
           sign_messages: false,
           notify_external_phone: '',
+          notify_external_connection_id: '',
           notify_external_summary: true,
           default_user_id: '',
           default_department_id: '',
@@ -945,7 +954,7 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
                       <div>
                         <Label>Ativar notificação externa</Label>
                         <p className="text-xs text-muted-foreground">
-                          Envia um resumo do atendimento para um número externo
+                          Avisa um número de WhatsApp quando a IA transfere a conversa para um atendente
                         </p>
                       </div>
                       <Switch
@@ -956,6 +965,29 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
 
                     {formData.notify_external_enabled && (
                       <>
+                        <div className="grid gap-2">
+                          <Label>Enviar pela conexão</Label>
+                          <Select
+                            value={formData.notify_external_connection_id || 'same'}
+                            onValueChange={(v) => setFormData(prev => ({ ...prev, notify_external_connection_id: v === 'same' ? '' : v }))}
+                          >
+                            <SelectTrigger>
+                              <SelectValue placeholder="Escolha a conexão" />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="same">A mesma conexão da conversa</SelectItem>
+                              {(orgConnections || []).map((c) => (
+                                <SelectItem key={c.id} value={c.id}>
+                                  {c.name}{c.phone_number ? ` (${c.phone_number})` : ''}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                          <p className="text-xs text-muted-foreground">
+                            Número de WhatsApp que vai mandar o aviso
+                          </p>
+                        </div>
+
                         <div className="grid gap-2">
                           <Label className="flex items-center gap-1">
                             <Phone className="h-3.5 w-3.5" />
@@ -973,9 +1005,9 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
 
                         <div className="flex items-center justify-between">
                           <div>
-                            <Label>Enviar resumo completo</Label>
+                            <Label>Incluir as últimas mensagens</Label>
                             <p className="text-xs text-muted-foreground">
-                              Inclui a solicitação do cliente e resposta do agente
+                              Manda junto as últimas mensagens da conversa
                             </p>
                           </div>
                           <Switch
