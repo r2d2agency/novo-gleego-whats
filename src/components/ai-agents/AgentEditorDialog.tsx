@@ -597,6 +597,9 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
                       <Switch
                         checked={formData.capabilities.includes(cap.id)}
                         onCheckedChange={() => toggleCapability(cap.id)}
+                        // O clique na chave não pode chegar à linha, que também liga/desliga:
+                        // senão liga e desliga no mesmo clique e nada muda.
+                        onClick={(e) => e.stopPropagation()}
                       />
                     </div>
                   ))}
