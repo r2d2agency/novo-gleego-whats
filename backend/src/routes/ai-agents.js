@@ -169,7 +169,8 @@ router.post('/', authenticate, async (req, res) => {
       call_agent_config = {},
       appbarber_api_key,
       appbarber_establishment_code,
-      agent_mode = 'standard'
+      agent_mode = 'standard',
+      sign_messages = false
     } = req.body;
 
     if (!name) {
@@ -192,11 +193,11 @@ router.post('/', authenticate, async (req, res) => {
         lead_scoring_criteria, auto_create_deal_funnel_id, auto_create_deal_stage_id,
         call_agent_config,
         appbarber_api_key, appbarber_establishment_code,
-        created_by
+        created_by, sign_messages
       ) VALUES (
         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
          $11, $12, $13, $14::agent_capability[], $15, $16, $17, $18::text[], $19,
-        $20, $21, $22, $23, $24, $25, $26, $27, $28
+        $20, $21, $22, $23, $24, $25, $26, $27, $28, $29
       ) RETURNING *
     `, [
       userCtx.organization_id, name, description, avatar_url,
@@ -210,7 +211,7 @@ router.post('/', authenticate, async (req, res) => {
       JSON.stringify(lead_scoring_criteria), auto_create_deal_funnel_id || null, auto_create_deal_stage_id || null,
       JSON.stringify(call_agent_config),
       appbarber_api_key || null, appbarber_establishment_code || null,
-      userCtx.id
+      userCtx.id, sign_messages === true
     ]);
 
     // Set agent_mode separately (avoids reshaping the big INSERT)
@@ -268,7 +269,7 @@ router.patch('/:id', authenticate, async (req, res) => {
       'call_agent_config',
       'notify_external_enabled', 'notify_external_phone', 'notify_external_summary',
       'appbarber_api_key', 'appbarber_establishment_code',
-      'agent_mode'
+      'agent_mode', 'sign_messages'
     ];
 
     const updates = [];

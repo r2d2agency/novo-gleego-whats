@@ -2667,6 +2667,8 @@ ALTER TABLE ai_agent_sessions ADD COLUMN IF NOT EXISTS started_via VARCHAR(20);
 -- Conversa transferida pela IA para um humano: a IA fica em silêncio nela até o atendimento
 -- ser finalizado ou a IA ser religada à mão na conversa.
 ALTER TABLE conversations ADD COLUMN IF NOT EXISTS ai_handoff_hold BOOLEAN DEFAULT false;
+-- Assinar as mensagens da IA com o nome do agente (*Nome* na primeira linha)
+ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS sign_messages BOOLEAN DEFAULT false;
 CREATE INDEX IF NOT EXISTS idx_ai_agent_messages_session ON ai_agent_messages(session_id);
 CREATE INDEX IF NOT EXISTS idx_ai_prompt_templates_organization ON ai_prompt_templates(organization_id);
 CREATE INDEX IF NOT EXISTS idx_ai_agent_connections_agent ON ai_agent_connections(agent_id);

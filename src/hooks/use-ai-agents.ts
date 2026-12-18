@@ -110,6 +110,7 @@ export interface AIAgent {
   greeting_message: string | null;
   fallback_message: string;
   handoff_message: string;
+  sign_messages?: boolean;
   handoff_keywords: string[];
   auto_handoff_after_failures: number;
   takeover_timeout_seconds: number;

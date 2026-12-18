@@ -141,6 +141,7 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
     inactivity_message: 'Como não recebi sua resposta, vou encerrar nosso atendimento por aqui. Se precisar, é só me chamar novamente! 😊',
     call_agent_config: { allow_all: true, allowed_agent_ids: [], rules: [] } as CallAgentConfig,
     notify_external_enabled: false,
+    sign_messages: false,
     notify_external_phone: '',
     notify_external_summary: true,
     default_user_id: '' as string,
@@ -186,6 +187,7 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
           inactivity_message: (agent as any).inactivity_message || 'Como não recebi sua resposta, vou encerrar nosso atendimento por aqui. Se precisar, é só me chamar novamente! 😊',
           call_agent_config: { ...defaultCallAgentConfig, ...parsedConfig },
           notify_external_enabled: (agent as any).notify_external_enabled || false,
+          sign_messages: agent.sign_messages === true,
           notify_external_phone: (agent as any).notify_external_phone || '',
           notify_external_summary: (agent as any).notify_external_summary !== false,
           default_user_id: agent.default_user_id || '',
@@ -219,6 +221,7 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
           inactivity_message: 'Como não recebi sua resposta, vou encerrar nosso atendimento por aqui. Se precisar, é só me chamar novamente! 😊',
           call_agent_config: defaultCallAgentConfig,
           notify_external_enabled: false,
+          sign_messages: false,
           notify_external_phone: '',
           notify_external_summary: true,
           default_user_id: '',
@@ -377,6 +380,20 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
                       placeholder="Ex: Assistente de Vendas"
                       value={formData.name}
                       onChange={(e) => setFormData(prev => ({ ...prev, name: e.target.value }))}
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between rounded-md border p-3">
+                    <div>
+                      <Label htmlFor="sign_messages">Assinar mensagens com o nome do agente</Label>
+                      <p className="text-xs text-muted-foreground">
+                        As mensagens enviadas pela IA começam com {formData.name.trim() ? <span className="text-primary">*{formData.name.trim()}*</span> : 'o nome do agente'} na primeira linha
+                      </p>
+                    </div>
+                    <Switch
+                      id="sign_messages"
+                      checked={formData.sign_messages}
+                      onCheckedChange={(v) => setFormData(prev => ({ ...prev, sign_messages: v }))}
                     />
                   </div>
 

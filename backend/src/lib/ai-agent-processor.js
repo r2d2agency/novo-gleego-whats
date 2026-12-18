@@ -242,7 +242,7 @@ async function processMessageInternal({
 
       // Send greeting message if configured and it's a brand new session
       if (agent.greeting_message) {
-        await sendAgentMessage(connection, contactPhone, agent.greeting_message, session.id);
+        await sendAgentMessage(connection, contactPhone, signAgentText(agent, agent.greeting_message), session.id);
         // Save greeting as agent message
         await saveAgentMessage(session.id, 'assistant', agent.greeting_message, 0);
       }
@@ -518,7 +518,7 @@ async function processMessageInternal({
     await saveAgentMessage(session.id, 'assistant', responseText, result.tokensUsed || 0, toolCallsExecuted);
 
     // 13. Send response (sendAgentMessage handles per-chunk typing + human-like delays)
-    await sendAgentMessage(connection, contactPhone, responseText, session.id);
+    await sendAgentMessage(connection, contactPhone, signAgentText(agent, responseText), session.id);
 
     // 14. Notify external number if enabled (only on first message of session)
     if (agent.notify_external_enabled && agent.notify_external_phone && session._isNewSession) {
@@ -925,7 +925,7 @@ async function handleHandoff(session, agent, connection, contactPhone, reason) {
 
   // Send handoff message
   const handoffMsg = agent.handoff_message || 'Vou transferir você para um atendente humano. Aguarde um momento.';
-  await sendAgentMessage(connection, contactPhone, handoffMsg, session.id);
+  await sendAgentMessage(connection, contactPhone, signAgentText(agent, handoffMsg), session.id);
 
   // A IA fica em silêncio nesta conversa até o humano finalizar o atendimento
   await query(`UPDATE conversations SET ai_handoff_hold = true WHERE id = $1`, [session.conversation_id])
@@ -962,6 +962,19 @@ async function handleHandoff(session, agent, connection, contactPhone, reason) {
 }
 
 // ==================== SEND MESSAGE ====================
+
+/**
+ * Assinatura opcional do agente, no mesmo formato da assinatura do chat: *Nome* na 1ª linha.
+ * Se a própria IA já começou com a assinatura (copiando o histórico), não repete.
+ */
+function signAgentText(agent, text) {
+  const name = String(agent?.name || '').trim();
+  if (!agent?.sign_messages || !name || !text) return text;
+  const signature = `*${name}*`;
+  let body = String(text).replace(/^\s+/, '');
+  if (body.startsWith(signature)) body = body.slice(signature.length).replace(/^[ \t]*\n?/, '');
+  return `${signature}\n${body}`;
+}
 
 async function sendAgentMessage(connection, contactPhone, text, sessionId, maxRetries = 3) {
   // Look up conversation up-front so we can flag the chat UI as "typing"
