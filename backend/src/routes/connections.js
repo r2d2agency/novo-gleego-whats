@@ -1237,6 +1237,12 @@ router.post('/:id/ai-agents', async (req, res) => {
     if (!agent_id || !['regular', 'global'].includes(kind)) {
       return res.status(400).json({ error: 'agent_id e kind (regular|global) são obrigatórios' });
     }
+    // Dias e horários escolhidos já na ativação (sem passar por "sempre ativo")
+    const schedule = req.body.schedule === 'scheduled' ? 'scheduled' : 'always';
+    const windows = schedule === 'scheduled' ? normalizeScheduleWindows(req.body.windows) : [];
+    if (schedule === 'scheduled' && windows.length === 0) {
+      return res.status(400).json({ error: 'Informe pelo menos um horário com dia, início e fim' });
+    }
 
     const connCheck = await query(
       `SELECT id FROM connections WHERE id = $1 AND organization_id = $2`,
@@ -1246,22 +1252,22 @@ router.post('/:id/ai-agents', async (req, res) => {
 
     if (kind === 'regular') {
       const result = await query(`
-        INSERT INTO ai_agent_connections (agent_id, connection_id, mode, priority, is_active)
-        VALUES ($1, $2, 'always', 10, true)
+        INSERT INTO ai_agent_connections (agent_id, connection_id, mode, schedule_windows, priority, is_active)
+        VALUES ($1, $2, $3, $4::jsonb, 10, true)
         ON CONFLICT (agent_id, connection_id) DO UPDATE SET 
-          mode = 'always', is_active = true, priority = 10
+          mode = EXCLUDED.mode, schedule_windows = EXCLUDED.schedule_windows, is_active = true, priority = 10
         RETURNING id
-      `, [agent_id, req.params.id]);
+      `, [agent_id, req.params.id, schedule, JSON.stringify(windows)]);
       return res.status(201).json({ link_id: result.rows[0].id, kind: 'regular' });
     } else {
       const result = await query(`
         INSERT INTO global_agent_activations (
-          global_agent_id, organization_id, connection_id, is_active, schedule_mode, activated_by
-        ) VALUES ($1, $2, $3, true, 'always', $4)
+          global_agent_id, organization_id, connection_id, is_active, schedule_mode, schedule_windows, activated_by
+        ) VALUES ($1, $2, $3, true, $5, $6::jsonb, $4)
         ON CONFLICT (global_agent_id, connection_id) DO UPDATE SET 
-          is_active = true, schedule_mode = 'always'
+          is_active = true, schedule_mode = EXCLUDED.schedule_mode, schedule_windows = EXCLUDED.schedule_windows
         RETURNING id
-      `, [agent_id, userOrg.organization_id, req.params.id, req.userId]);
+      `, [agent_id, userOrg.organization_id, req.params.id, req.userId, schedule, JSON.stringify(windows)]);
       return res.status(201).json({ link_id: result.rows[0].id, kind: 'global' });
     }
   } catch (err) {

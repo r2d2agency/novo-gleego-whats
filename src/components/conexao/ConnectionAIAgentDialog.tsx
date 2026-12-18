@@ -6,7 +6,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Bot, Loader2, Trash2, Globe, User, Activity, RefreshCw, Pause, Play, Clock } from 'lucide-react';
-import { AgentScheduleEditor, describeSchedule, type ScheduleWindow } from './AgentScheduleEditor';
+import { AgentScheduleEditor, ScheduleFields, DEFAULT_WINDOWS, describeSchedule, validateSchedule, type ScheduleWindow } from './AgentScheduleEditor';
 import { api } from '@/lib/api';
 import { toast } from 'sonner';
 
@@ -65,6 +65,9 @@ export function ConnectionAIAgentDialog({ open, onClose, connectionId, connectio
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [scheduleOpen, setScheduleOpen] = useState<string | null>(null);
+  // Horário escolhido antes de ativar (começa em "só em dias e horários")
+  const [newSchedule, setNewSchedule] = useState<'always' | 'scheduled'>('scheduled');
+  const [newWindows, setNewWindows] = useState<ScheduleWindow[]>(DEFAULT_WINDOWS);
 
   // Logs state
   const [logs, setLogs] = useState<LogEntry[]>([]);
@@ -129,14 +132,18 @@ export function ConnectionAIAgentDialog({ open, onClose, connectionId, connectio
     if (!selected) return;
     const [kind, id] = selected.split(':');
     if (!kind || !id) return;
+    const scheduleError = validateSchedule(newSchedule, newWindows);
+    if (scheduleError) { toast.error(scheduleError); return; }
     setSaving(true);
     try {
       await api(`/api/connections/${connectionId}/ai-agents`, {
         method: 'POST',
-        body: { agent_id: id, kind },
+        body: { agent_id: id, kind, schedule: newSchedule, windows: newSchedule === 'scheduled' ? newWindows : [] },
       });
-      toast.success('Agente ativado para esta conexão — sempre ativo');
+      toast.success(newSchedule === 'scheduled' ? 'Agente ativado nos dias e horários escolhidos' : 'Agente ativado 24 horas');
       setSelected('');
+      setNewSchedule('scheduled');
+      setNewWindows(DEFAULT_WINDOWS);
       load();
     } catch (err: any) {
       toast.error(err?.message || 'Erro ao ativar agente');
@@ -269,10 +276,25 @@ export function ConnectionAIAgentDialog({ open, onClose, connectionId, connectio
                           ))}
                         </SelectContent>
                       </Select>
-                      <Button onClick={handleAssign} disabled={!selected || saving}>
-                        {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Ativar'}
-                      </Button>
+                      {!selected && (
+                        <Button disabled>Ativar</Button>
+                      )}
                     </div>
+                    {selected && (
+                      <div className="mt-3 space-y-3 rounded-md border bg-muted/20 p-3">
+                        <h5 className="text-sm font-medium">Quando este agente atende?</h5>
+                        <ScheduleFields
+                          schedule={newSchedule}
+                          windows={newWindows}
+                          onChange={(s, w) => { setNewSchedule(s); setNewWindows(w); }}
+                        />
+                        <div className="flex justify-end">
+                          <Button onClick={handleAssign} disabled={saving}>
+                            {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Ativar'}
+                          </Button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
 

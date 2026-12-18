@@ -70,63 +70,44 @@ function describeDays(days: number[]): string {
 
 export function describeSchedule(link: ScheduledAgentLink): string {
   const { schedule, windows } = readSchedule(link);
-  if (schedule === 'always' || windows.length === 0) return 'Sempre ativo';
+  if (schedule === 'always' || windows.length === 0) return '24 horas';
   return windows.map((w) => `${describeDays(w.days)} ${w.start}–${w.end}`).join(' · ');
 }
 
-interface Props {
-  connectionId: string;
-  link: ScheduledAgentLink;
-  onSaved: () => void;
+export const DEFAULT_WINDOWS: ScheduleWindow[] = [{ days: [1, 2, 3, 4, 5], start: '08:00', end: '18:00' }];
+
+/** Confere as faixas; devolve a mensagem de erro ou null. */
+export function validateSchedule(schedule: 'always' | 'scheduled', windows: ScheduleWindow[]): string | null {
+  if (schedule === 'always') return null;
+  if (windows.length === 0) return 'Adicione pelo menos um horário';
+  const invalid = windows.find((w) => w.days.length === 0 || !w.start || !w.end || w.start === w.end);
+  return invalid ? 'Em cada horário, escolha pelo menos um dia e um início diferente do fim' : null;
 }
 
-export function AgentScheduleEditor({ connectionId, link, onSaved }: Props) {
-  const initial = readSchedule(link);
-  const [schedule, setSchedule] = useState<'always' | 'scheduled'>(initial.schedule);
-  const [windows, setWindows] = useState<ScheduleWindow[]>(
-    initial.windows.length > 0 ? initial.windows : [{ days: [1, 2, 3, 4, 5], start: '08:00', end: '18:00' }],
-  );
-  const [saving, setSaving] = useState(false);
+interface FieldsProps {
+  schedule: 'always' | 'scheduled';
+  windows: ScheduleWindow[];
+  onChange: (schedule: 'always' | 'scheduled', windows: ScheduleWindow[]) => void;
+}
 
+/** Campos de dias e horários (sem salvar): usados ao ativar e ao editar. */
+export function ScheduleFields({ schedule, windows, onChange }: FieldsProps) {
+  const setWindows = (next: ScheduleWindow[]) => onChange(schedule, next);
   const updateWindow = (index: number, patch: Partial<ScheduleWindow>) =>
-    setWindows((prev) => prev.map((w, i) => (i === index ? { ...w, ...patch } : w)));
-
+    setWindows(windows.map((w, i) => (i === index ? { ...w, ...patch } : w)));
   const toggleDay = (index: number, day: number) => {
     const w = windows[index];
     updateWindow(index, { days: w.days.includes(day) ? w.days.filter((d) => d !== day) : [...w.days, day].sort() });
   };
 
-  const save = async () => {
-    if (schedule === 'scheduled') {
-      const invalid = windows.find((w) => w.days.length === 0 || !w.start || !w.end || w.start === w.end);
-      if (invalid) {
-        toast.error('Em cada horário, escolha pelo menos um dia e um início diferente do fim');
-        return;
-      }
-    }
-    setSaving(true);
-    try {
-      await api(`/api/connections/${connectionId}/ai-agents/${link.link_id}`, {
-        method: 'PATCH',
-        body: { kind: link.kind, schedule, windows: schedule === 'scheduled' ? windows : [] },
-      });
-      toast.success(schedule === 'always' ? 'Agente sempre ativo nesta conexão' : 'Horários salvos');
-      onSaved();
-    } catch (err: any) {
-      toast.error(err?.message || 'Erro ao salvar horários');
-    } finally {
-      setSaving(false);
-    }
-  };
-
   return (
-    <div className="space-y-3 rounded-md border bg-muted/20 p-3">
-      <div className="flex gap-2">
-        <Button type="button" size="sm" variant={schedule === 'always' ? 'default' : 'outline'} onClick={() => setSchedule('always')}>
-          Sempre ativo
-        </Button>
-        <Button type="button" size="sm" variant={schedule === 'scheduled' ? 'default' : 'outline'} onClick={() => setSchedule('scheduled')}>
+    <div className="space-y-3">
+      <div className="flex flex-wrap gap-2">
+        <Button type="button" size="sm" variant={schedule === 'scheduled' ? 'default' : 'outline'} onClick={() => onChange('scheduled', windows.length > 0 ? windows : DEFAULT_WINDOWS)}>
           Só em dias e horários
+        </Button>
+        <Button type="button" size="sm" variant={schedule === 'always' ? 'default' : 'outline'} onClick={() => onChange('always', windows)}>
+          24 horas, todos os dias
         </Button>
       </div>
 
@@ -159,14 +140,14 @@ export function AgentScheduleEditor({ connectionId, link, onSaved }: Props) {
                   <Input type="time" className="h-8 w-28" value={w.end} onChange={(e) => updateWindow(i, { end: e.target.value })} />
                 </div>
                 {windows.length > 1 && (
-                  <Button type="button" size="icon" variant="ghost" className="h-8 w-8 text-destructive" onClick={() => setWindows((prev) => prev.filter((_, idx) => idx !== i))}>
+                  <Button type="button" size="icon" variant="ghost" className="h-8 w-8 text-destructive" onClick={() => setWindows(windows.filter((_, idx) => idx !== i))}>
                     <Trash2 className="h-4 w-4" />
                   </Button>
                 )}
               </div>
             </div>
           ))}
-          <Button type="button" size="sm" variant="outline" onClick={() => setWindows((prev) => [...prev, { days: [6], start: '08:00', end: '12:00' }])}>
+          <Button type="button" size="sm" variant="outline" onClick={() => setWindows([...windows, { days: [6], start: '08:00', end: '12:00' }])}>
             <Plus className="mr-1 h-3.5 w-3.5" />Outro horário
           </Button>
           <p className="text-xs text-muted-foreground">
@@ -174,7 +155,43 @@ export function AgentScheduleEditor({ connectionId, link, onSaved }: Props) {
           </p>
         </div>
       )}
+    </div>
+  );
+}
 
+interface Props {
+  connectionId: string;
+  link: ScheduledAgentLink;
+  onSaved: () => void;
+}
+
+export function AgentScheduleEditor({ connectionId, link, onSaved }: Props) {
+  const initial = readSchedule(link);
+  const [schedule, setSchedule] = useState<'always' | 'scheduled'>(initial.schedule);
+  const [windows, setWindows] = useState<ScheduleWindow[]>(initial.windows.length > 0 ? initial.windows : DEFAULT_WINDOWS);
+  const [saving, setSaving] = useState(false);
+
+  const save = async () => {
+    const error = validateSchedule(schedule, windows);
+    if (error) { toast.error(error); return; }
+    setSaving(true);
+    try {
+      await api(`/api/connections/${connectionId}/ai-agents/${link.link_id}`, {
+        method: 'PATCH',
+        body: { kind: link.kind, schedule, windows: schedule === 'scheduled' ? windows : [] },
+      });
+      toast.success(schedule === 'always' ? 'Agente 24 horas nesta conexão' : 'Horários salvos');
+      onSaved();
+    } catch (err: any) {
+      toast.error(err?.message || 'Erro ao salvar horários');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="space-y-3 rounded-md border bg-muted/20 p-3">
+      <ScheduleFields schedule={schedule} windows={windows} onChange={(s, w) => { setSchedule(s); setWindows(w); }} />
       <div className="flex justify-end">
         <Button type="button" size="sm" onClick={save} disabled={saving}>
           {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Salvar horários'}

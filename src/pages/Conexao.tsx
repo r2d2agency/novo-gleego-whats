@@ -1608,8 +1608,8 @@ const handleGetQRCode = async (connection: Connection) => {
                     <div className="flex items-center gap-2">
                       <Bot className="h-4 w-4 text-primary" />
                       <div>
-                        <p className="text-sm font-medium">Agente IA Sempre Ativo</p>
-                        <p className="text-xs text-muted-foreground">Atendimento automático com contexto do chat</p>
+                        <p className="text-sm font-medium">Agente IA</p>
+                        <p className="text-xs text-muted-foreground">Atendimento automático, nos dias e horários escolhidos</p>
                       </div>
                     </div>
                     <Badge variant="outline" className="text-xs">
