@@ -884,7 +884,7 @@ async function processActionNode(content, connection, phone, variables, conversa
         if (!conversationId) break;
         try {
           await query(
-            `UPDATE conversations SET attendance_status = 'finished', updated_at = NOW() WHERE id = $1`,
+            `UPDATE conversations SET attendance_status = 'finished', ai_handoff_hold = false, updated_at = NOW() WHERE id = $1`,
             [conversationId]
           );
           console.log(`Flow action: Closed conversation ${conversationId}`);

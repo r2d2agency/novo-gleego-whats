@@ -170,6 +170,13 @@ async function processMessageInternal({
     // 2. If no active session, check if an agent is linked to this connection
     let preloadedAgent = null; // keep reference for global agents (they don't live in ai_agents)
     if (!session) {
+      // Já transferida para um humano: a IA não volta a responder por cima dele.
+      const hold = await query(`SELECT ai_handoff_hold FROM conversations WHERE id = $1`, [conversationId]);
+      if (hold.rows[0]?.ai_handoff_hold) {
+        logInfo('ai_agent_processor.handoff_hold_active', { conversationId });
+        return { handled: false, reason: 'handoff_hold' };
+      }
+
       let agent = await findAgentForConnection(connection.id, messageContent);
       let agentSource = 'regular';
       
@@ -493,6 +500,17 @@ async function processMessageInternal({
         if (mustBlockAnswer) {
           responseText = buildAppBarberGuardrailResponse(requiredTool, latestToolCall?.result);
         }
+      }
+    }
+
+    // 11.9 Se a IA transferiu para um humano nesta mensagem, a mensagem de transferência já foi
+    // enviada e a sessão foi encerrada: não manda mais nada por cima.
+    if (toolCallsExecuted.some(t => t.name === 'transfer_to_human')) {
+      const still = await query(`SELECT is_active FROM ai_agent_sessions WHERE id = $1`, [session.id]);
+      if (still.rows[0] && still.rows[0].is_active === false) {
+        await updateAgentStats(agent.id, result.tokensUsed || 0, responseTime, toolCallsExecuted);
+        logInfo('ai_agent_processor.transferred_by_tool', { sessionId: session.id, agentId: agent.id });
+        return { handled: true, agentId: agent.id, response: agent.handoff_message, transferred: true };
       }
     }
 
@@ -909,6 +927,10 @@ async function handleHandoff(session, agent, connection, contactPhone, reason) {
   const handoffMsg = agent.handoff_message || 'Vou transferir você para um atendente humano. Aguarde um momento.';
   await sendAgentMessage(connection, contactPhone, handoffMsg, session.id);
 
+  // A IA fica em silêncio nesta conversa até o humano finalizar o atendimento
+  await query(`UPDATE conversations SET ai_handoff_hold = true WHERE id = $1`, [session.conversation_id])
+    .catch(err => logError('ai_agent_processor.handoff_hold_error', err));
+
   // Transfer to department/user if configured
   if (agent.default_department_id || agent.default_user_id) {
     const updates = [];
@@ -1085,12 +1107,22 @@ async function sendSingleAgentMessage(connection, contactPhone, text, sessionId,
 async function buildSystemPrompt(agent, organizationId, contactName, userMessage, aiConfig) {
   let prompt = agent.system_prompt || 'Você é um assistente virtual profissional e prestativo.';
 
+  // O agente se apresenta com o nome configurado (agentes globais já recebem o nome personalizado)
+  if (!agent._isGlobalAgent && agent.name && String(agent.name).trim()) {
+    prompt = `Seu nome é "${String(agent.name).trim()}". Quando se apresentar ou perguntarem seu nome, use esse nome.\n\n` + prompt;
+  }
+
   // Add information about available human agents and departments for transfer
   try {
     const [usersResult, deptsResult] = await Promise.all([
-      query(`SELECT id, name FROM users WHERE organization_id = $1 AND is_active = true`, [organizationId]),
+      query(`SELECT u.id, u.name FROM users u
+              JOIN organization_members om ON om.user_id = u.id
+             WHERE om.organization_id = $1
+             ORDER BY u.name`, [organizationId]),
       query(`SELECT id, name FROM departments WHERE organization_id = $1 AND is_active = true`, [organizationId])
     ]);
+    const defaultUser = usersResult.rows.find(u => u.id === agent.default_user_id);
+    const defaultDept = deptsResult.rows.find(d => d.id === agent.default_department_id);
 
     if (usersResult.rows.length > 0 || deptsResult.rows.length > 0) {
       prompt += `\n\n[INFORMAÇÕES DE TRANSFERÊNCIA]`;
@@ -1101,6 +1133,9 @@ async function buildSystemPrompt(agent, organizationId, contactName, userMessage
         prompt += `\nDepartamentos disponíveis para transferência: ${deptsResult.rows.map(d => d.name).join(', ')}`;
       }
       prompt += `\nSe o cliente pedir para falar com um humano ou alguém específico destes nomes/deptos, use a ferramenta transfer_to_human.`;
+      if (defaultUser || defaultDept) {
+        prompt += `\nSe o cliente pedir um humano sem dizer quem, chame transfer_to_human sem nome: o atendimento vai para ${[defaultUser?.name, defaultDept ? 'o departamento ' + defaultDept.name : null].filter(Boolean).join(' / ')}.`;
+      }
     }
   } catch (e) {
     // Ignore db errors for prompt building
@@ -2043,7 +2078,10 @@ async function executeTransferToHuman(session, agent, connection, contactPhone, 
 
     if (args.target_user_name) {
       const userResult = await query(
-        `SELECT id, name FROM users WHERE organization_id = $1 AND (name ILIKE $2 OR email ILIKE $2) AND is_active = true LIMIT 1`,
+        `SELECT u.id, u.name FROM users u
+           JOIN organization_members om ON om.user_id = u.id
+          WHERE om.organization_id = $1 AND (u.name ILIKE $2 OR u.email ILIKE $2)
+          LIMIT 1`,
         [organizationId, `%${args.target_user_name}%`]
       );
       if (userResult.rows.length > 0) {
@@ -2390,6 +2428,9 @@ async function updateAgentStats(agentId, tokensUsed, responseTimeMs, toolCalls) 
  * Seeds the session with recent chat history so the AI has context
  */
 export async function startAgentSession(agentId, conversationId, contactPhone, contactName) {
+  // Religar a IA à mão na conversa tira o silêncio de uma transferência anterior
+  await query(`UPDATE conversations SET ai_handoff_hold = false WHERE id = $1`, [conversationId]);
+
   // End any existing active session first
   await query(
     `UPDATE ai_agent_sessions SET is_active = false, ended_at = NOW() 

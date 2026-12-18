@@ -711,7 +711,7 @@ router.post('/conversations/finish-stale', authenticate, async (req, res) => {
          ORDER BY conversation_id, timestamp DESC
        )
        UPDATE conversations conv
-       SET attendance_status = 'finished', updated_at = NOW()
+       SET attendance_status = 'finished', ai_handoff_hold = false, updated_at = NOW()
        FROM connections conn, last_msgs lm
        WHERE conv.connection_id = conn.id
          AND conv.id = lm.conversation_id
@@ -1626,6 +1626,7 @@ router.post('/conversations/:id/finish', authenticate, async (req, res) => {
     const result = await query(
       `UPDATE conversations 
        SET attendance_status = 'finished', 
+           ai_handoff_hold = false,
            updated_at = NOW() 
        WHERE id = $1 
        RETURNING *`,

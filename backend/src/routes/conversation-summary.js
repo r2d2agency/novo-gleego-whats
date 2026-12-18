@@ -549,7 +549,7 @@ router.post('/:conversationId/finish-with-summary', async (req, res) => {
     // Finish the conversation
     await query(`
       UPDATE conversations 
-      SET attendance_status = 'finished', updated_at = NOW() 
+      SET attendance_status = 'finished', ai_handoff_hold = false, updated_at = NOW() 
       WHERE id = $1
     `, [conversationId]);
 
