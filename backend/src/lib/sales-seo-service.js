@@ -133,8 +133,14 @@ export async function detectSalesSeoLead(connectionId, conversationId, message, 
       await query(
         `INSERT INTO sales_seo_leads (
           organization_id, tracker_id, conversation_id, connection_id, 
-          phone, entry_message, evolution_status
-        ) VALUES ($1, $2, $3, $4, $5, $6, 1)`,
+          phone, entry_message, evolution_status, created_at
+        ) VALUES ($1, $2, $3, $4, $5, $6,
+          -- Importação de mensagem antiga: se já houve resposta depois dela, entra como Engajado (2)
+          CASE WHEN $7::timestamptz IS NOT NULL AND EXISTS (
+            SELECT 1 FROM chat_messages r
+             WHERE r.conversation_id = $3 AND r.from_me = true AND r.timestamp > $7::timestamptz
+          ) THEN 2 ELSE 1 END,
+          COALESCE($7::timestamptz, NOW()))`,
         [
           organizationId,
           tracker.id,
@@ -142,6 +148,7 @@ export async function detectSalesSeoLead(connectionId, conversationId, message, 
           connectionId,
           message.phone || null,
           message.content,
+          message.occurred_at || null,
         ]
       );
 

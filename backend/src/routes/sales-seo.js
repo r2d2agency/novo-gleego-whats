@@ -64,8 +64,8 @@ router.post('/import-retroactive', async (req, res) => {
     const days = Math.min(Math.max(Number(req.body?.days || 7), 1), 30);
 
     const result = await query(
-      `SELECT m.id, m.conversation_id, m.content, m.message_type, m.sender_name, m.sender_phone,
-              c.connection_id, conv.contact_name, conv.contact_phone
+      `SELECT m.id, m.conversation_id, m.content, m.message_type, m.sender_name, m.sender_phone, m.timestamp,
+              conv.connection_id, conv.contact_name, conv.contact_phone
        FROM chat_messages m
        JOIN conversations conv ON conv.id = m.conversation_id
        JOIN connections c ON c.id = conv.connection_id
@@ -90,6 +90,9 @@ router.post('/import-retroactive', async (req, res) => {
           from_me: false,
           sender_name: row.sender_name || row.contact_name,
           sender_phone: row.sender_phone || row.contact_phone,
+          phone: row.contact_phone || row.sender_phone,
+          // Lead antigo: vale a data da mensagem, não a da importação
+          occurred_at: row.timestamp,
         }, true);
         const after = await query(`SELECT COUNT(*)::int AS count FROM sales_seo_leads WHERE conversation_id = $1`, [row.conversation_id]);
         if (Number(after.rows[0]?.count || 0) > Number(before.rows[0]?.count || 0)) matched++;
