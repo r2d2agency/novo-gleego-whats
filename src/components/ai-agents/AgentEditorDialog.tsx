@@ -297,8 +297,8 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
       };
 
       const savedAgent = agent?.id
-        ? await updateAgent(agent.id, payload)
-        : await createAgent(payload);
+        ? await updateAgent(agent.id, payload, { throwOnError: true })
+        : await createAgent(payload, { throwOnError: true });
 
       if (!savedAgent) {
         throw new Error(agent?.id ? 'Não foi possível salvar as alterações do agente.' : 'Não foi possível criar o agente.');

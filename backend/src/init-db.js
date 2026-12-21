@@ -2674,7 +2674,7 @@ ALTER TABLE ai_agent_connections ADD COLUMN IF NOT EXISTS schedule_windows JSONB
 -- Mensagem enviada pela IA: nome do agente (o chat mostra um robozinho nela)
 ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS ai_agent_name VARCHAR(255);
 -- Conexão usada para mandar a notificação externa do agente (vazio = a da conversa)
-ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS notify_external_connection_id UUID REFERENCES connections(id) ON DELETE SET NULL;
+ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS notify_external_connection_id UUID;
 CREATE INDEX IF NOT EXISTS idx_ai_agent_messages_session ON ai_agent_messages(session_id);
 CREATE INDEX IF NOT EXISTS idx_ai_prompt_templates_organization ON ai_prompt_templates(organization_id);
 CREATE INDEX IF NOT EXISTS idx_ai_agent_connections_agent ON ai_agent_connections(agent_id);

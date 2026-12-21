@@ -320,7 +320,8 @@ export const useAIAgents = () => {
     }
   }, []);
 
-  const createAgent = useCallback(async (data: Partial<AIAgent>): Promise<AIAgent | null> => {
+  // throwOnError: a tela do agente mostra o motivo real do erro ao salvar
+  const createAgent = useCallback(async (data: Partial<AIAgent>, opts?: { throwOnError?: boolean }): Promise<AIAgent | null> => {
     setLoading(true);
     setError(null);
     try {
@@ -333,13 +334,14 @@ export const useAIAgents = () => {
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Erro ao criar agente';
       setError(message);
+      if (opts?.throwOnError) throw err;
       return null;
     } finally {
       setLoading(false);
     }
   }, []);
 
-  const updateAgent = useCallback(async (id: string, data: Partial<AIAgent>): Promise<AIAgent | null> => {
+  const updateAgent = useCallback(async (id: string, data: Partial<AIAgent>, opts?: { throwOnError?: boolean }): Promise<AIAgent | null> => {
     setLoading(true);
     setError(null);
     try {
@@ -352,6 +354,7 @@ export const useAIAgents = () => {
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Erro ao atualizar agente';
       setError(message);
+      if (opts?.throwOnError) throw err;
       return null;
     } finally {
       setLoading(false);

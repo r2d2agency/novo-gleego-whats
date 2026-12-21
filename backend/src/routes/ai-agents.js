@@ -10,6 +10,18 @@ import { endConnectionAgentSessions } from '../lib/ai-agent-processor.js';
 
 const router = Router();
 
+// Garante a coluna da conexão da notificação (se a migração do início não rodou)
+let notifyColumnReady = false;
+async function ensureNotifyColumn() {
+  if (notifyColumnReady) return;
+  try {
+    await query(`ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS notify_external_connection_id UUID`);
+    notifyColumnReady = true;
+  } catch (e) {
+    logError('ai_agents.ensure_notify_column', e);
+  }
+}
+
 // Conexão da notificação externa: só aceita uma conexão da própria organização ('' = nenhuma)
 async function validNotifyConnection(connectionId, organizationId) {
   if (!connectionId) return null;
@@ -226,6 +238,7 @@ router.post('/', authenticate, async (req, res) => {
     ]);
 
     // Notificação externa (antes não era gravada ao criar o agente)
+    await ensureNotifyColumn();
     if (notify_external_enabled !== undefined || notify_external_phone || notify_external_connection_id) {
       const notifyConnId = await validNotifyConnection(notify_external_connection_id, userCtx.organization_id);
       const upd = await query(
@@ -317,6 +330,7 @@ router.patch('/:id', authenticate, async (req, res) => {
           value = cleanAIKey(value) || null;
         }
         if (field === 'notify_external_connection_id') {
+          await ensureNotifyColumn();
           value = await validNotifyConnection(value, userCtx.organization_id);
         }
         if (['personality_traits', 'lead_scoring_criteria', 'call_agent_config'].includes(field) && typeof value === 'object') {
