@@ -7,6 +7,7 @@ import { processKnowledgeSource, searchKnowledge } from '../lib/knowledge-proces
 import { buildAppBarberGuardrailResponse, detectAppBarberRequiredTool, getAppBarberToolResultStatus, inferAppBarberToolSource, isAppBarberToolResultFailure } from '../lib/appbarber-intent.js';
 import { cleanAIKey, getAgentAIConfig } from '../lib/ai-config.js';
 import { endConnectionAgentSessions } from '../lib/ai-agent-processor.js';
+import { getAgentReport } from '../lib/ai-agent-report.js';
 
 const router = Router();
 
@@ -833,64 +834,33 @@ router.delete('/:id/connections/:connectionId', authenticate, async (req, res) =
 
 // ==================== ESTATÍSTICAS ====================
 
-// Estatísticas do agente
-router.get('/:id/stats', authenticate, async (req, res) => {
+// Relatório da IA por período: um agente (agent_id) ou todos os da organização
+router.get('/stats/report', authenticate, async (req, res) => {
   try {
-    const { start_date, end_date } = req.query;
-
-    let dateFilter = '';
-    const params = [req.params.id];
-
-    if (start_date && end_date) {
-      dateFilter = 'AND date >= $2 AND date <= $3';
-      params.push(start_date, end_date);
+    const userCtx = await getUserContext(req.userId);
+    if (!userCtx?.organization_id) {
+      return res.status(403).json({ error: 'Usuário não pertence a uma organização' });
     }
 
-    // Estatísticas agregadas
-    const statsResult = await query(`
-      SELECT
-        COALESCE(SUM(total_sessions), 0) as total_sessions,
-        COALESCE(SUM(total_messages), 0) as total_messages,
-        COALESCE(SUM(total_tokens_used), 0) as total_tokens_used,
-        COALESCE(SUM(handoff_count), 0) as handoff_count,
-        COALESCE(AVG(avg_response_time_ms), 0) as avg_response_time_ms,
-        COALESCE(SUM(positive_feedback_count), 0) as positive_feedback,
-        COALESCE(SUM(negative_feedback_count), 0) as negative_feedback,
-        COALESCE(SUM(deals_created), 0) as deals_created,
-        COALESCE(SUM(meetings_scheduled), 0) as meetings_scheduled,
-        COALESCE(SUM(leads_qualified), 0) as leads_qualified
-      FROM ai_agent_stats
-      WHERE agent_id = $1 ${dateFilter}
-    `, params);
+    const { start, end, agent_id } = req.query;
+    const isDate = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v || '')) && !Number.isNaN(Date.parse(v))
+      && new Date(v).toISOString().slice(0, 10) === v;
+    if (!isDate(start) || !isDate(end) || start > end) {
+      return res.status(400).json({ error: 'Período inválido' });
+    }
+    if ((Date.parse(end) - Date.parse(start)) / 86400000 > 366) {
+      return res.status(400).json({ error: 'Escolha um período de até 1 ano' });
+    }
+    if (agent_id && !/^[0-9a-f-]{36}$/i.test(String(agent_id))) {
+      return res.status(400).json({ error: 'Agente inválido' });
+    }
 
-    // Dados diários
-    const dailyResult = await query(`
-      SELECT 
-        date,
-        total_sessions,
-        total_messages,
-        handoff_count,
-        deals_created
-      FROM ai_agent_stats
-      WHERE agent_id = $1 ${dateFilter}
-      ORDER BY date DESC
-      LIMIT 30
-    `, params);
-
-    // Sessões ativas
-    const activeResult = await query(
-      'SELECT COUNT(*) as count FROM ai_agent_sessions WHERE agent_id = $1 AND is_active = true',
-      [req.params.id]
-    );
-
-    res.json({
-      summary: statsResult.rows[0],
-      daily: dailyResult.rows,
-      active_sessions: parseInt(activeResult.rows[0].count)
-    });
+    res.json(await getAgentReport({
+      organizationId: userCtx.organization_id, agentId: agent_id || null, start, end,
+    }));
   } catch (error) {
-    logError('ai_agents.stats_error', error);
-    res.status(500).json({ error: 'Erro ao buscar estatísticas' });
+    logError('ai_agents.report_error', error);
+    res.status(500).json({ error: 'Erro ao buscar estatísticas', details: error.message });
   }
 });
 

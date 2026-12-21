@@ -221,27 +221,21 @@ export interface AgentConnection {
   created_at: string;
 }
 
-export interface AgentStats {
-  summary: {
-    total_sessions: number;
-    total_messages: number;
-    total_tokens_used: number;
-    handoff_count: number;
-    avg_response_time_ms: number;
-    positive_feedback: number;
-    negative_feedback: number;
-    deals_created: number;
-    meetings_scheduled: number;
-    leads_qualified: number;
-  };
-  daily: Array<{
-    date: string;
-    total_sessions: number;
-    total_messages: number;
-    handoff_count: number;
-    deals_created: number;
-  }>;
-  active_sessions: number;
+/** Relatório da IA num período (horário de Brasília) */
+export interface AgentReport {
+  start: string;
+  end: string;
+  attendances: number;
+  contacts: number;
+  handoffs: number;
+  takeovers: number;
+  ai_only: number;
+  messages: { customer: number; ai: number; total: number };
+  daily: Array<{ day: string; attendances: number; customer: number; ai: number }>;
+  deals_created: number;
+  meetings_scheduled: number;
+  leads_qualified: number;
+  tokens: number;
 }
 
 export interface AIModel {
@@ -536,27 +530,10 @@ export const useAIAgents = () => {
 
   // ==================== ESTATÍSTICAS ====================
 
-  const getAgentStats = useCallback(async (
-    agentId: string,
-    startDate?: string,
-    endDate?: string
-  ): Promise<AgentStats | null> => {
-    setLoading(true);
-    setError(null);
-    try {
-      const params = new URLSearchParams();
-      if (startDate) params.set('start_date', startDate);
-      if (endDate) params.set('end_date', endDate);
-      
-      const url = `/api/ai-agents/${agentId}/stats${params.toString() ? `?${params}` : ''}`;
-      return await api<AgentStats>(url, { auth: true });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Erro ao carregar estatísticas';
-      setError(message);
-      return null;
-    } finally {
-      setLoading(false);
-    }
+  const getAgentReport = useCallback((start: string, end: string, agentId?: string) => {
+    const params = new URLSearchParams({ start, end });
+    if (agentId) params.set('agent_id', agentId);
+    return api<AgentReport>(`/api/ai-agents/stats/report?${params}`, { auth: true });
   }, []);
 
   // ==================== MODELOS E TEMPLATES ====================
@@ -761,7 +738,7 @@ export const useAIAgents = () => {
     linkAgentToConnection,
     unlinkAgentFromConnection,
     // Estatísticas
-    getAgentStats,
+    getAgentReport,
     // Modelos e Templates
     getAIModels,
     getPromptTemplates,

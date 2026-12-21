@@ -248,10 +248,16 @@ export default function AgentesIA() {
               Crie assistentes inteligentes com base de conhecimento personalizada
             </p>
           </div>
-          <Button onClick={() => { setSelectedAgent(null); setEditorOpen(true); }}>
-            <Plus className="h-4 w-4 mr-2" />
-            Novo Agente
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" onClick={() => { setStatsAgent(null); setStatsOpen(true); }}>
+              <BarChart3 className="h-4 w-4 mr-2" />
+              Relatório da IA
+            </Button>
+            <Button onClick={() => { setSelectedAgent(null); setEditorOpen(true); }}>
+              <Plus className="h-4 w-4 mr-2" />
+              Novo Agente
+            </Button>
+          </div>
         </div>
 
         {/* Quick Stats */}
@@ -559,6 +565,7 @@ export default function AgentesIA() {
         open={statsOpen}
         onOpenChange={setStatsOpen}
         agent={statsAgent}
+        agents={agents}
       />
 
       <KnowledgeBaseDialog
