@@ -4520,7 +4520,38 @@ const migrationSteps = [
 ];
 
 
+// Falhas que passam sozinhas: conflito/espera de trava com o tráfego ao vivo, ou rede
+const TRANSIENT_CODES = new Set(['40P01', '55P03', '40001', '57014', '57P01', '57P03', '53300', 'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT']);
+const isTransient = (e) => TRANSIENT_CODES.has(e?.code) || /timeout|terminated/i.test(e?.message || '');
+
+async function runStep(step) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      // lock_timeout: não fica preso esperando a trava de uma tabela em uso
+      return await pool.query(`SET LOCAL lock_timeout = '15s';\n${step.sql}`);
+    } catch (error) {
+      if (attempt >= 4 || !isTransient(error)) throw error;
+      console.warn(`  ↻ ${step.name}: ${error.message} — tentando de novo (${attempt}/3)`);
+      await new Promise((r) => setTimeout(r, attempt * 2000));
+    }
+  }
+}
+
+// O banco já está em uso? Então um passo de ajuste que falha não pode desligar o sistema.
+async function coreTablesExist() {
+  const r = await pool.query(
+    `SELECT to_regclass('public.users') IS NOT NULL AND to_regclass('public.connections') IS NOT NULL
+            AND to_regclass('public.campaign_messages') IS NOT NULL AS ok`
+  );
+  return r.rows[0]?.ok === true;
+}
+
+/** Situação da preparação do banco, para o /ready (sem detalhes do banco) */
+export const initStatus = { state: 'starting', step: null, failed: [] };
+
 export async function initDatabase() {
+  initStatus.state = 'running';
+  initStatus.failed = [];
   console.log('🔄 Initializing database in steps...');
   
   let successCount = 0;
@@ -4530,14 +4561,16 @@ export async function initDatabase() {
   for (const step of migrationSteps) {
     try {
       console.log(`  → Step: ${step.name}...`);
-      await pool.query(step.sql);
+      initStatus.step = step.name;
+      await runStep(step);
       console.log(`  ✅ ${step.name} - OK`);
       successCount++;
     } catch (error) {
       console.error(`  ❌ ${step.name} - FAILED: ${error.message}`);
       failedSteps.push({ name: step.name, error: error.message });
+      initStatus.failed.push({ step: step.name, code: error.code || null });
       
-      if (step.critical) {
+      if (step.critical && !(await coreTablesExist().catch(() => false))) {
         criticalFailure = true;
         console.error(`  🛑 Critical step failed, stopping initialization`);
         break;
@@ -4556,6 +4589,7 @@ export async function initDatabase() {
   
   if (criticalFailure) {
     console.error('❌ Database initialization failed (critical step error)');
+    initStatus.state = 'failed';
     return false;
   }
   
@@ -4963,5 +4997,7 @@ export async function initDatabase() {
     console.error('  ⚠️ Failed recovery schema:', e.message);
   }
 
+  initStatus.step = null;
+  initStatus.state = initStatus.failed.length ? 'degraded' : 'ok';
   return true;
 }

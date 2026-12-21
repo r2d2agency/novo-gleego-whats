@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
 import { getDispatchLogs } from '../lib/campaign-dispatch-log.js';
+import { reschedulePendingMessages } from '../lib/campaign-reschedule.js';
 
 const router = Router();
 router.use(authenticate);
@@ -547,78 +548,8 @@ router.patch('/:id/status', async (req, res) => {
       if (campaignResult.rows.length > 0) {
         const campaign = campaignResult.rows[0];
         
-        // Get pending messages ordered by their original schedule
-        const pendingMessages = await query(
-          `SELECT id FROM campaign_messages 
-           WHERE campaign_id = $1 AND status = 'pending'
-           ORDER BY scheduled_at ASC`,
-          [id]
-        );
-        
-        if (pendingMessages.rows.length > 0) {
-          const minDelay = campaign.min_delay || 120;
-          const maxDelay = campaign.max_delay || 300;
-          const pauseAfter = campaign.pause_after_messages || 20;
-          const pauseDuration = (campaign.pause_duration || 10) * 60; // seconds
-          
-          const SP_OFFSET_MS = -3 * 60 * 60 * 1000;
-          const toSaoPauloDate = (utcDate) => new Date(utcDate.getTime() + SP_OFFSET_MS);
-          const fromSaoPauloDate = (spDate) => new Date(spDate.getTime() - SP_OFFSET_MS);
-          
-          // Parse time bounds
-          const startTimeHours = campaign.start_time ? parseInt(campaign.start_time.split(':')[0]) : 0;
-          const startTimeMinutes = campaign.start_time ? parseInt(campaign.start_time.split(':')[1]) : 0;
-          const endTimeHours = campaign.end_time ? parseInt(campaign.end_time.split(':')[0]) : 23;
-          const endTimeMinutes = campaign.end_time ? parseInt(campaign.end_time.split(':')[1]) : 59;
-          
-          // Start from now
-          let currentTime = new Date();
-          let messagesSincePause = 0;
-          
-          // Update each pending message with new scheduled time
-          for (let i = 0; i < pendingMessages.rows.length; i++) {
-            const msgId = pendingMessages.rows[i].id;
-            
-            // Enforce time window
-            let spTime = toSaoPauloDate(currentTime);
-            let scheduleHour = spTime.getUTCHours();
-            let scheduleMinute = spTime.getUTCMinutes();
-            
-            // Past end time → next day start
-            if (scheduleHour > endTimeHours || (scheduleHour === endTimeHours && scheduleMinute > endTimeMinutes)) {
-              spTime.setUTCDate(spTime.getUTCDate() + 1);
-              spTime.setUTCHours(startTimeHours, startTimeMinutes, 0, 0);
-              currentTime = fromSaoPauloDate(spTime);
-            }
-            
-            // Before start time → move to start
-            spTime = toSaoPauloDate(currentTime);
-            scheduleHour = spTime.getUTCHours();
-            scheduleMinute = spTime.getUTCMinutes();
-            if (scheduleHour < startTimeHours || (scheduleHour === startTimeHours && scheduleMinute < startTimeMinutes)) {
-              spTime.setUTCHours(startTimeHours, startTimeMinutes, 0, 0);
-              currentTime = fromSaoPauloDate(spTime);
-            }
-            
-            await query(
-              `UPDATE campaign_messages SET scheduled_at = $1 WHERE id = $2`,
-              [currentTime.toISOString(), msgId]
-            );
-            
-            // Calculate next time
-            const delay = Math.floor(Math.random() * (maxDelay - minDelay + 1)) + minDelay;
-            currentTime = new Date(currentTime.getTime() + delay * 1000);
-            messagesSincePause++;
-            
-            // Add pause if needed
-            if (messagesSincePause >= pauseAfter && i < pendingMessages.rows.length - 1) {
-              currentTime = new Date(currentTime.getTime() + pauseDuration * 1000);
-              messagesSincePause = 0;
-            }
-          }
-          
-          console.log(`Recalculated ${pendingMessages.rows.length} message times for campaign ${id} (respecting ${campaign.start_time}-${campaign.end_time} window)`);
-        }
+        const n = await reschedulePendingMessages(campaign);
+        console.log(`Recalculated ${n} message times for campaign ${id} (respecting ${campaign.start_time}-${campaign.end_time} window)`);
       }
     }
 

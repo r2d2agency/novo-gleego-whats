@@ -80,7 +80,7 @@ import supervisorRoutes from './routes/supervisor.js';
 import agentModesRoutes from './routes/agent-modes.js';
 import { startAgentModesScheduler } from './agent-modes-scheduler.js';
 
-import { initDatabase } from './init-db.js';
+import { initDatabase, initStatus } from './init-db.js';
 import { executeNotifications } from './scheduler.js';
 import { executeCampaignMessages } from './campaign-scheduler.js';
 import { executeScheduledMessages } from './scheduled-messages.js';
@@ -1266,7 +1266,7 @@ app.use((err, req, res, next) => {
 // Then run database initialization in the background. Cron jobs only start AFTER init succeeds.
 let dbReady = false;
 app.get('/ready', (req, res) => {
-  res.status(dbReady ? 200 : 503).json({ ready: dbReady });
+  res.status(dbReady ? 200 : 503).json({ ready: dbReady, init: initStatus });
 });
 
 const server = app.listen(PORT, () => {
@@ -1274,11 +1274,21 @@ const server = app.listen(PORT, () => {
   console.log(`🚀 Whatsale API listening on port ${PORT} (db init running in background)`);
 });
 
-initDatabase().then((ok) => {
-  if (!ok) {
-    console.error('🛑 Database initialization failed (critical step). Server stays up for diagnostics, but features will be broken.');
-    return;
+// Sem isto, uma falha passageira no arranque deixava todos os agendadores (disparos, mensagens
+// agendadas, cobranças...) desligados até o próximo reinício, sem nenhum aviso.
+async function initDatabaseUntilReady() {
+  for (;;) {
+    try {
+      if (await initDatabase()) return;
+    } catch (err) {
+      console.error('🛑 Unexpected error during database initialization:', err);
+    }
+    console.error('🛑 Database not ready — schedulers are OFF. Trying again in 30s.');
+    await new Promise((r) => setTimeout(r, 30000));
   }
+}
+
+initDatabaseUntilReady().then(() => {
   dbReady = true;
   console.log('✅ Database ready — starting schedulers');
   (() => {
@@ -1532,5 +1542,5 @@ initDatabase().then((ok) => {
     console.log('🛡️ Supervisor IA daily audit scheduled - runs at 19:00 daily');
   })();
 }).catch((err) => {
-  console.error('🛑 Unexpected error during database initialization:', err);
+  console.error('🛑 Error starting schedulers:', err);
 });

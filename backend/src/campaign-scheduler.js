@@ -5,6 +5,7 @@ import { executeFlow } from './lib/flow-executor.js';
 import { sendMetaTemplate } from './lib/meta-template-send.js';
 import { logDispatch } from './lib/campaign-dispatch-log.js';
 import { ensureContactConversation } from './lib/crm-conversation.js';
+import { respaceOverdueCampaigns } from './lib/campaign-reschedule.js';
 // Translation map for common Evolution API errors
 const errorTranslations = {
   'not a whatsapp number': 'Número não é WhatsApp',
@@ -259,6 +260,9 @@ export async function executeCampaignMessages() {
         console.log(`📤 [CAMPAIGN] Auto-started campaign: ${campaign.name} (Connection: ${connection.provider})`);
       }
     }
+
+    // Agendador voltou depois de parado: espaça o que atrasou em vez de mandar tudo junto
+    await respaceOverdueCampaigns();
 
     // Get pending messages that should be sent now (scheduled_at <= now)
     // Include contact data for variable replacement
