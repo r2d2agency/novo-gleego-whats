@@ -14,6 +14,7 @@ import { api, API_URL } from "@/lib/api";
 import { toast } from "sonner";
 import { ThemeToggle } from "@/components/layout/ThemeToggle";
 import { TaskTypeBadge } from "@/components/tasks/TaskTypeManager";
+import { TaskPriorityBadge, TaskPriorityPicker } from "@/components/tasks/TaskPriority";
 import {
   AlertTriangle, Bell, CalendarDays, CheckCircle2, Clock, FileText, Loader2, MessageSquare, Paperclip,
   Plus, Search, Send, ThumbsUp, User, X,
@@ -404,8 +405,9 @@ export default function PortalTarefas() {
                           className={cn("w-full rounded-md border bg-background p-3 text-left shadow-sm transition hover:border-primary/50",
                             c.approval_status === "pending" && "border-amber-400", fresh && "ring-1 ring-blue-400")}
                         >
-                          {(fresh || c.approval_status || c.type_name) && (
+                          {(fresh || c.approval_status || c.type_name || (c.client_requested && !isDone(c))) && (
                             <div className="mb-1.5 flex flex-wrap items-center gap-1">
+                              {c.client_requested && !isDone(c) && <TaskPriorityBadge priority={c.priority} />}
                               <TaskTypeBadge name={c.type_name} color={c.type_color} />
                               {fresh && <span className="inline-flex items-center gap-1 rounded-full bg-blue-100 px-2 py-0.5 text-[10px] font-semibold text-blue-800 dark:bg-blue-900/40 dark:text-blue-300"><span className="h-1.5 w-1.5 rounded-full bg-blue-600" />Novidade</span>}
                               <ApprovalBadge status={c.approval_status} />
@@ -459,6 +461,7 @@ function NewRequestDialog({ token, types, open, onOpenChange, onDone }: {
   token: string; types: TaskTypeOption[]; open: boolean; onOpenChange: (v: boolean) => void; onDone: () => void;
 }) {
   const [typeId, setTypeId] = useState("");
+  const [priority, setPriority] = useState("medium");
   const [name, setName] = useState(() => localStorage.getItem(NAME_KEY) || "");
   const [department, setDepartment] = useState("");
   const [title, setTitle] = useState("");
@@ -472,11 +475,11 @@ function NewRequestDialog({ token, types, open, onOpenChange, onDone }: {
       const attachments = await uploadFiles(token, files);
       await api(`/api/task-portal/${token}/requests`, {
         method: "POST", auth: false,
-        body: { requester_name: name, department, title, description, attachments, type_id: typeId || undefined },
+        body: { requester_name: name, department, title, description, attachments, priority, type_id: typeId || undefined },
       });
       localStorage.setItem(NAME_KEY, name.trim());
       toast.success("Pedido enviado! Você acompanha o andamento por aqui.");
-      setTitle(""); setDescription(""); setFiles([]); setTypeId("");
+      setTitle(""); setDescription(""); setFiles([]); setTypeId(""); setPriority("medium");
       onOpenChange(false);
       onDone();
     } catch (e) {
@@ -530,6 +533,7 @@ function NewRequestDialog({ token, types, open, onOpenChange, onDone }: {
             <Label htmlFor="pt-desc">Detalhes</Label>
             <Textarea id="pt-desc" value={description} onChange={(e) => setDescription(e.target.value)} rows={5} placeholder="Explique com suas palavras: onde, como e para quando." />
           </div>
+          <TaskPriorityPicker value={priority} onChange={setPriority} disabled={sending} />
           <FilePicker files={files} setFiles={setFiles} />
           <Button className="w-full" onClick={submit} disabled={sending || !name.trim() || !title.trim()}>
             {sending ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <Send className="h-4 w-4 mr-2" />}
@@ -557,7 +561,11 @@ function CardDialog({ token, cardId, columns, onClose, onChanged }: {
   const [changes, setChanges] = useState<string | null>(null);
   const column = columns.find((c) => c.id === card?.column_id);
 
-  useEffect(() => { if (!cardId) { setMessage(""); setFiles([]); setChanges(null); } }, [cardId]);
+  useEffect(() => {
+    if (!cardId) { setMessage(""); setFiles([]); setChanges(null); return; }
+    // O nome pode ter sido salvo pela "Nova solicitação" depois que a página abriu
+    setName((cur) => cur || localStorage.getItem(NAME_KEY) || "");
+  }, [cardId]);
 
   const remember = () => localStorage.setItem(NAME_KEY, name.trim());
 
@@ -598,7 +606,27 @@ function CardDialog({ token, cardId, columns, onClose, onChanged }: {
     }
   };
 
+  const changePriority = async (priority: string) => {
+    if (!card || priority === card.priority) return;
+    if (!name.trim()) return toast.error("Informe seu nome");
+    setSending(true);
+    try {
+      await api(`/api/task-portal/${token}/cards/${cardId}/priority`, {
+        method: "POST", auth: false, body: { priority, author_name: name },
+      });
+      remember();
+      toast.success("Prioridade atualizada! A equipe foi avisada.");
+      await refetch();
+      onChanged();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Erro ao mudar a prioridade");
+    } finally {
+      setSending(false);
+    }
+  };
+
   const needsName = !localStorage.getItem(NAME_KEY);
+  const canPrioritize = !!card?.client_requested && !column?.is_done_column && card.status !== "completed";
 
   return (
     <Dialog open={!!cardId} onOpenChange={(v) => !v && onClose()}>
@@ -650,6 +678,15 @@ function CardDialog({ token, cardId, columns, onClose, onChanged }: {
 
               {card.description && <p className="whitespace-pre-wrap break-words text-sm">{card.description}</p>}
 
+              {canPrioritize && (
+                <div className="space-y-2">
+                  {needsName && card.approval_status !== "pending" && (
+                    <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="Seu nome" maxLength={120} />
+                  )}
+                  <TaskPriorityPicker value={card.priority} onChange={changePriority} disabled={sending} />
+                </div>
+              )}
+
               {card.checklist_total > 0 && (
                 <div>
                   <div className="h-2 rounded-full bg-muted">
@@ -678,7 +715,7 @@ function CardDialog({ token, cardId, columns, onClose, onChanged }: {
               </div>
 
               <div className="space-y-2 rounded-lg border p-3">
-                {needsName && card.approval_status !== "pending" && (
+                {needsName && !canPrioritize && card.approval_status !== "pending" && (
                   <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="Seu nome" maxLength={120} />
                 )}
                 <Textarea value={message} onChange={(e) => setMessage(e.target.value)} rows={3} placeholder="Escreva uma mensagem para a equipe..." />

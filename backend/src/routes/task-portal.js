@@ -47,6 +47,8 @@ function tooMany(token, max = 60) {
 
 const clean = (v, max) => (v === undefined || v === null ? '' : String(v)).trim().slice(0, max);
 
+const PRIORITIES = { low: 'Baixa', medium: 'Média', high: 'Alta', urgent: 'Urgente' };
+
 async function loadBoard(token) {
   if (!token || token.length < 20) return null;
   await ensureTaskTypesSchema();
@@ -239,7 +241,7 @@ router.post('/:token/requests', async (req, res) => {
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'client_portal', true, true, $9, $10)
        RETURNING id, assigned_to`,
       [board.organization_id, board.id, column.id, title, clean(b.description, 10000) || null, pos.rows[0].p,
-       board.created_by, ['low', 'medium', 'high', 'urgent'].includes(b.priority) ? b.priority : 'medium',
+       board.created_by, Object.hasOwn(PRIORITIES, b.priority) ? b.priority : 'medium',
        name, clean(b.department, 120) || null]
     );
     const typeId = await validTaskTypeId(board.organization_id, b.type_id, { clientOnly: true });
@@ -281,6 +283,45 @@ router.post('/:token/cards/:id/comments', async (req, res) => {
   } catch (error) {
     logError('[task-portal] comment', error);
     res.status(500).json({ error: 'Erro ao enviar' });
+  }
+});
+
+// O cliente muda a prioridade de um pedido dele, enquanto não foi concluído
+router.post('/:token/cards/:id/priority', async (req, res) => {
+  try {
+    const board = await loadBoard(req.params.token);
+    if (!board) return res.status(404).json({ error: 'Link inválido ou desativado' });
+    if (tooMany(req.params.token)) return res.status(429).json({ error: 'Muitos envios seguidos. Tente de novo em 1 minuto.' });
+    const card = await visibleCard(board, req.params.id);
+    if (!card) return res.status(404).json({ error: 'Card não encontrado' });
+    const priority = req.body?.priority;
+    const name = clean(req.body?.author_name, 120);
+    if (!Object.hasOwn(PRIORITIES, priority)) return res.status(400).json({ error: 'Prioridade inválida' });
+    if (!name) return res.status(400).json({ error: 'Informe seu nome' });
+    if (!card.client_requested) return res.status(403).json({ error: 'Só dá para mudar a prioridade dos seus pedidos' });
+    const upd = await query(
+      `UPDATE task_cards tc SET priority = $2, updated_at = NOW()
+         FROM task_board_columns col
+        WHERE tc.id = $1 AND col.id = tc.column_id AND NOT COALESCE(col.is_done_column, false)
+          AND tc.status IS DISTINCT FROM 'completed' AND tc.priority IS DISTINCT FROM $2
+        RETURNING tc.id, tc.assigned_to`,
+      [card.id, priority]
+    );
+    if (!upd.rows[0]) {
+      if (card.priority === priority) return res.json({ ok: true });
+      return res.status(400).json({ error: 'Este pedido já foi concluído' });
+    }
+    const text = `Mudou a prioridade de ${PRIORITIES[card.priority] || 'Média'} para ${PRIORITIES[priority]}`;
+    await query(
+      `INSERT INTO task_card_comments (card_id, user_id, content, visibility, from_client, author_name)
+       VALUES ($1, NULL, $2, 'client', true, $3)`,
+      [card.id, `🚩 ${text}`, name]
+    );
+    notifyTeam(board, upd.rows[0], `${name} mudou a prioridade de "${card.title}"`, text);
+    res.json({ ok: true });
+  } catch (error) {
+    logError('[task-portal] priority', error);
+    res.status(500).json({ error: 'Erro ao mudar a prioridade' });
   }
 });
 
