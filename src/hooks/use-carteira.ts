@@ -294,6 +294,7 @@ export function useCarteiraMutations() {
       api<{ prospect: CarteiraProspect }>(`/api/crm/carteira/${id}/contato`, { method: "POST", body }),
     onSuccess: () => {
       refresh();
+      for (const key of ["crm-company-history", "call-log-report", "crm-productivity-report"]) qc.invalidateQueries({ queryKey: [key] });
       toast.success("Contato registrado");
     },
     onError,

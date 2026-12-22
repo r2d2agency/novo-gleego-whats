@@ -58,6 +58,7 @@ const CTWAAnalytics = lazy(() => import("./pages/CTWAAnalytics"));
 const RevenueIntelligence = lazy(() => import("./pages/RevenueIntelligence"));
 const RelatoriosOperacionais = lazy(() => import("./pages/RelatoriosOperacionais"));
 const RelatorioChamadas = lazy(() => import("./pages/RelatorioChamadas"));
+const RelatorioProdutividade = lazy(() => import("./pages/RelatorioProdutividade"));
 const SecretariaGrupos = lazy(() => import("./pages/SecretariaGrupos"));
 const ModuloFantasma = lazy(() => import("./pages/ModuloFantasma"));
 const SalesSEOAnalytics = lazy(() => import("./pages/SalesSEOAnalytics"));
@@ -189,6 +190,7 @@ const App = () => (
             <Route path="/revenue-intelligence" element={<ProtectedRoute><RevenueIntelligence /></ProtectedRoute>} />
             <Route path="/relatorios-operacionais" element={<ProtectedRoute><RelatoriosOperacionais /></ProtectedRoute>} />
             <Route path="/relatorio-chamadas" element={<ProtectedRoute><RelatorioChamadas /></ProtectedRoute>} />
+            <Route path="/relatorio-produtividade" element={<ProtectedRoute><RelatorioProdutividade /></ProtectedRoute>} />
             <Route path="/secretaria-grupos" element={<ProtectedRoute><SecretariaGrupos /></ProtectedRoute>} />
             <Route path="/modulo-fantasma" element={<ProtectedRoute><ModuloFantasma /></ProtectedRoute>} />
             <Route path="/sales-seo" element={<ProtectedRoute><SalesSEOAnalytics /></ProtectedRoute>} />

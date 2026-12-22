@@ -144,8 +144,10 @@ export interface CallLogReport {
     contact_name?: string;
     contact_phone?: string;
     user_name?: string;
-    conversation_id: string;
+    conversation_id: string | null;
     conversation_contact?: string;
+    origin: 'chat' | 'negociacao' | 'carteira';
+    company_name?: string;
   }>;
 }
 
@@ -166,6 +168,43 @@ export function useCallLogReport(params: {
   return useQuery({
     queryKey: ["call-log-report", params],
     queryFn: () => api<CallLogReport>(`/api/chat/call-logs/report?${searchParams.toString()}`),
+  });
+}
+
+export type ActivityKind =
+  | 'ligacao' | 'whatsapp' | 'email' | 'reuniao' | 'outro' | 'tarefa' | 'nota'
+  | 'etapa' | 'criada' | 'convertida' | 'ganha' | 'perdida';
+type AreaType = 'carteira' | 'funil' | 'outros';
+type KindTotals = Partial<Record<ActivityKind, number>>;
+
+export interface ProductivityReport {
+  period: { start_date: string; end_date: string };
+  total: number;
+  truncated: boolean;
+  areas: Array<{
+    key: string; type: AreaType; name: string; clients: number; total: number; totals: KindTotals;
+    users: Array<{ user_id: string | null; name: string; total: number; totals: KindTotals }>;
+  }>;
+  rows: Array<{
+    id: string; at: string; kind: ActivityKind; area_type: AreaType; area_name: string;
+    user_name: string | null; subject: string | null; company_name: string | null; phone: string | null;
+    detail: string | null; notes: string | null; deal_id: string | null;
+  }>;
+  options: {
+    funnels: Array<{ id: string; name: string }>;
+    carteiras: Array<{ id: string; name: string }>;
+    users: Array<{ id: string; name: string }>;
+  };
+}
+
+export function useProductivityReport(params: { startDate: string; endDate: string; userId?: string; area?: string }) {
+  const searchParams = new URLSearchParams({ start_date: params.startDate, end_date: params.endDate });
+  if (params.userId) searchParams.append('user_id', params.userId);
+  if (params.area) searchParams.append('area', params.area);
+  return useQuery({
+    queryKey: ["crm-productivity-report", params],
+    queryFn: () => api<ProductivityReport>(`/api/crm/reports/productivity?${searchParams.toString()}`),
+    placeholderData: (previous) => previous,
   });
 }
 

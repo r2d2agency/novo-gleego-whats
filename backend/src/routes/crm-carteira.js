@@ -7,6 +7,7 @@ import {
   phoneKeySql, logProspectActivity, syncProspectConversations, stopProspectCadence, ensureDefaultCarteira,
 } from '../lib/prospect-carteira.js';
 import { enrollProspects, getCadenceOptions } from '../lib/prospect-cadence.js';
+import { linkContactsToCompanies } from '../lib/prospect-company-link.js';
 
 // Carteira do SDR: contatos que ainda não viraram negociação
 const router = express.Router();
@@ -32,7 +33,7 @@ const BUCKETS = {
 /**
  * CNPJ e empresa dos contatos da carteira:
  * - contatos antigos com CNPJ só nos campos extras ganham a coluna cnpj;
- * - quem tem CNPJ é ligado à empresa cadastrada com o mesmo CNPJ (segmento, histórico).
+ * - o contato é ligado à empresa cadastrada por CNPJ, telefone ou nome (segmento, histórico).
  * Roda uma vez por organização a cada início do servidor, e de novo depois de importar.
  */
 const linkedOrgs = new Set();
@@ -45,13 +46,7 @@ export async function linkProspectCompanies(orgId, { force = false } = {}) {
         AND EXISTS (SELECT 1 FROM jsonb_each_text(p.custom_fields) WHERE key ILIKE '%cnpj%' AND value ~ '[0-9]')`,
     [orgId]
   );
-  await query(
-    `UPDATE crm_prospects p SET company_id = c.id
-       FROM crm_companies c
-      WHERE p.organization_id = $1 AND p.company_id IS NULL AND COALESCE(p.cnpj, '') <> ''
-        AND c.organization_id = $1 AND regexp_replace(COALESCE(c.cnpj, ''), '[^0-9]', '', 'g') = p.cnpj`,
-    [orgId]
-  );
+  await linkContactsToCompanies(orgId);
 }
 
 async function loadOrg(req, res) {
@@ -728,6 +723,11 @@ router.post('/:id/contato', async (req, res) => {
       organizationId: org.organization_id, prospectId: prospect.id, userId: req.userId,
       type: 'contact', channel, outcome, notes,
     });
+    // Para o contato aparecer também no histórico da empresa
+    if (!prospect.company_id) {
+      await linkContactsToCompanies(org.organization_id, { prospectId: prospect.id })
+        .catch((e) => console.error('[carteira] link company:', e.message));
+    }
     if (status !== prospect.status) {
       await logProspectActivity({
         organizationId: org.organization_id, prospectId: prospect.id, userId: req.userId,

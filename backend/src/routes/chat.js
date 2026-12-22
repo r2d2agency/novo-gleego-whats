@@ -7,6 +7,7 @@ import { buildTemplateComponents, resolveParamValue } from '../lib/meta-template
 import { findPhoneDuplicates, mergePhoneDuplicates } from '../lib/merge-phone-duplicates.js';
 import { startAgentSession, stopAgentSession, getActiveAgentSession, pauseSessionForHumanReply, setHumanTakeover, triggerAgentFirstMessage } from '../lib/ai-agent-processor.js';
 import { filenameFromContent } from '../lib/uazapi-media.js';
+import { ALL_CALLS_SQL, dayStart, dayEnd, reportPeriod } from '../lib/activity-report.js';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
@@ -4926,8 +4927,7 @@ router.get('/call-logs/report', authenticate, async (req, res) => {
     const userOrg = await getUserOrganization(req.userId);
     if (!userOrg) return res.status(403).json({ error: 'No organization' });
 
-    const endDate = req.query.end_date || new Date().toISOString().split('T')[0];
-    const startDate = req.query.start_date || new Date(Date.now() - 29 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+    const { startDate, endDate } = reportPeriod(req.query);
     const params = [userOrg.organization_id, startDate, endDate];
     let extra = '';
     if (req.query.user_id && req.query.user_id !== 'all') {
@@ -4940,52 +4940,57 @@ router.get('/call-logs/report', authenticate, async (req, res) => {
     }
     if (req.query.contact) {
       params.push(`%${req.query.contact}%`);
-      extra += ` AND (cl.contact_name ILIKE $${params.length} OR cl.contact_phone ILIKE $${params.length})`;
+      extra += ` AND (cl.contact_name ILIKE $${params.length} OR cl.contact_phone ILIKE $${params.length} OR EXISTS (
+        SELECT 1 FROM crm_companies fc WHERE fc.name ILIKE $${params.length} AND fc.id IN (
+          (SELECT fp.company_id FROM crm_prospects fp WHERE fp.id = cl.prospect_id), (SELECT fd.company_id FROM crm_deals fd WHERE fd.id = cl.deal_id))))`;
     }
 
     const [summary, byUser, byOutcome, daily, calls] = await Promise.all([
       query(
         `SELECT COUNT(*)::int AS total,
-                COUNT(*) FILTER (WHERE cl.outcome = 'answered')::int AS answered,
+                COUNT(*) FILTER (WHERE cl.answered)::int AS answered,
                 COALESCE(SUM(cl.duration_seconds), 0)::int AS duration_seconds,
                 COUNT(DISTINCT cl.contact_phone)::int AS contacts
-         FROM call_logs cl
-         WHERE cl.organization_id = $1 AND cl.created_at >= $2::date AND cl.created_at < ($3::date + interval '1 day') ${extra}`,
+         FROM ${ALL_CALLS_SQL} cl
+         WHERE cl.organization_id = $1 AND cl.created_at >= ${dayStart('$2')} AND cl.created_at < ${dayEnd('$3')} ${extra}`,
         params
       ),
       query(
         `SELECT u.id AS user_id, u.name AS user_name, COUNT(*)::int AS total,
                 COALESCE(SUM(cl.duration_seconds), 0)::int AS duration_seconds,
-                COUNT(*) FILTER (WHERE cl.outcome = 'answered')::int AS answered
-         FROM call_logs cl LEFT JOIN users u ON u.id = cl.user_id
-         WHERE cl.organization_id = $1 AND cl.created_at >= $2::date AND cl.created_at < ($3::date + interval '1 day') ${extra}
+                COUNT(*) FILTER (WHERE cl.answered)::int AS answered
+         FROM ${ALL_CALLS_SQL} cl LEFT JOIN users u ON u.id = cl.user_id
+         WHERE cl.organization_id = $1 AND cl.created_at >= ${dayStart('$2')} AND cl.created_at < ${dayEnd('$3')} ${extra}
          GROUP BY u.id, u.name ORDER BY total DESC`,
         params
       ),
       query(
         `SELECT cl.outcome, COUNT(*)::int AS total, COALESCE(SUM(cl.duration_seconds), 0)::int AS duration_seconds
-         FROM call_logs cl
-         WHERE cl.organization_id = $1 AND cl.created_at >= $2::date AND cl.created_at < ($3::date + interval '1 day') ${extra}
+         FROM ${ALL_CALLS_SQL} cl
+         WHERE cl.organization_id = $1 AND cl.created_at >= ${dayStart('$2')} AND cl.created_at < ${dayEnd('$3')} ${extra}
          GROUP BY cl.outcome ORDER BY total DESC`,
         params
       ),
       query(
-        `SELECT cl.created_at::date AS day, COUNT(*)::int AS total,
+        `SELECT to_char(cl.created_at AT TIME ZONE 'America/Sao_Paulo', 'YYYY-MM-DD') AS day, COUNT(*)::int AS total,
                 COALESCE(SUM(cl.duration_seconds), 0)::int AS duration_seconds
-         FROM call_logs cl
-         WHERE cl.organization_id = $1 AND cl.created_at >= $2::date AND cl.created_at < ($3::date + interval '1 day') ${extra}
-         GROUP BY cl.created_at::date ORDER BY day`,
+         FROM ${ALL_CALLS_SQL} cl
+         WHERE cl.organization_id = $1 AND cl.created_at >= ${dayStart('$2')} AND cl.created_at < ${dayEnd('$3')} ${extra}
+         GROUP BY 1 ORDER BY day`,
         params
       ),
       query(
         `SELECT cl.id, cl.created_at, cl.call_type, cl.outcome, cl.duration_seconds, cl.notes,
                 cl.contact_name, cl.contact_phone, u.name AS user_name, cl.conversation_id,
-                conv.contact_name AS conversation_contact
-         FROM call_logs cl
+                conv.contact_name AS conversation_contact, cl.origin, co.name AS company_name
+         FROM ${ALL_CALLS_SQL} cl
          LEFT JOIN users u ON u.id = cl.user_id
          LEFT JOIN conversations conv ON conv.id = cl.conversation_id
-         WHERE cl.organization_id = $1 AND cl.created_at >= $2::date AND cl.created_at < ($3::date + interval '1 day') ${extra}
-         ORDER BY cl.created_at DESC LIMIT 500`,
+         LEFT JOIN crm_prospects p ON p.id = cl.prospect_id
+         LEFT JOIN crm_deals d ON d.id = cl.deal_id
+         LEFT JOIN crm_companies co ON co.id = COALESCE(p.company_id, d.company_id)
+         WHERE cl.organization_id = $1 AND cl.created_at >= ${dayStart('$2')} AND cl.created_at < ${dayEnd('$3')} ${extra}
+         ORDER BY cl.created_at DESC LIMIT 10000`,
         params
       ),
     ]);

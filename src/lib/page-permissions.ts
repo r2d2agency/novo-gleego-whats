@@ -24,6 +24,7 @@ export const PAGE_PERMISSIONS = [
   { key: 'crm_relatorios', label: 'Relatórios', section: 'CRM', icon: 'BarChart3' },
   { key: 'relatorios_operacionais', label: 'Relatórios Operacionais', section: 'CRM', icon: 'BarChart4' },
   { key: 'relatorio_chamadas', label: 'Relatório de Chamadas', section: 'CRM', icon: 'Phone' },
+  { key: 'relatorio_produtividade', label: 'Relatório de Produtividade', section: 'CRM', icon: 'BarChart3' },
   { key: 'revenue_intelligence', label: 'Revenue Intel', section: 'CRM', icon: 'Brain' },
   { key: 'modulo_fantasma', label: 'Módulo Fantasma', section: 'CRM', icon: 'Ghost' },
   { key: 'crm_configuracoes', label: 'Configurações CRM', section: 'CRM', icon: 'Settings' },

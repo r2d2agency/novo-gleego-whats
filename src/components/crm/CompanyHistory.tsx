@@ -9,7 +9,7 @@ type Deal = {
   won_at: string | null; lost_at: string | null; lost_reason: string | null;
   funnel_name: string | null; stage_name: string | null; stage_color: string | null; owner_name: string | null;
 };
-type Call = { id: string; call_type: string | null; outcome: string | null; duration_seconds: number | null; notes: string | null; created_at: string; contact_name: string | null; user_name: string | null; deal_title: string | null };
+type Call = { id: string; call_type: string | null; outcome: string | null; duration_seconds: number | null; notes: string | null; created_at: string; contact_name: string | null; user_name: string | null; deal_title: string | null; origin?: string };
 type Enrollment = {
   id: string; status: string; current_step: number | null; next_step_at: string | null; enrolled_at: string; completed_at: string | null;
   paused_at: string | null; pause_reason: string | null; sequence_name: string; contact_name: string | null; total_steps: number;
@@ -29,6 +29,7 @@ const duration = (s: number | null) => (!s ? "" : s < 60 ? `${s}s` : `${Math.flo
 const OUTCOME: Record<string, string> = {
   answered: "Atendeu", no_answer: "Não atendeu", busy: "Ocupado", voicemail: "Caixa postal", wrong_number: "Número errado",
   callback: "Pediu retorno", not_interested: "Sem interesse", interested: "Interessado",
+  scheduled_callback: "Retorno agendado", deal_closed: "Negócio fechado", follow_up: "Necessita follow-up", other: "Outro",
 };
 const NURTURE: Record<string, { label: string; cls: string }> = {
   active: { label: "Ativa", cls: "text-emerald-700 bg-emerald-50 dark:bg-emerald-950 dark:text-emerald-300" },
@@ -181,7 +182,7 @@ export function CompanyHistory({ companyId }: { companyId: string }) {
                       Ligação {it.c.call_type === "incoming" ? "recebida" : "feita"}{it.c.user_name ? ` por ${it.c.user_name}` : ""}
                       {it.c.outcome ? ` · ${OUTCOME[it.c.outcome] || it.c.outcome}` : ""}{it.c.duration_seconds ? ` · ${duration(it.c.duration_seconds)}` : ""}
                     </p>
-                    {(it.c.contact_name || it.c.deal_title) && <p className="text-xs text-muted-foreground">{[it.c.contact_name, it.c.deal_title].filter(Boolean).join(" · ")}</p>}
+                    {(it.c.contact_name || it.c.deal_title || it.c.origin === "carteira") && <p className="text-xs text-muted-foreground">{[it.c.origin === "carteira" ? "Pela Carteira" : null, it.c.contact_name, it.c.deal_title].filter(Boolean).join(" · ")}</p>}
                     {it.c.notes && <p className="text-xs text-muted-foreground">"{it.c.notes}"</p>}
                   </>
                 )}

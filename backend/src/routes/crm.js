@@ -10,6 +10,9 @@ import { logInfo, logError } from '../logger.js';
 import { normalizeBrazilDateTime } from '../lib/timezone.js';
 import { carryProspectToDeal, phoneKeySql, resolveCarteira } from '../lib/prospect-carteira.js';
 
+import { ALL_CALLS_SQL, getProductivityReport, reportPeriod } from '../lib/activity-report.js';
+import { linkContactsToCompanies } from '../lib/prospect-company-link.js';
+
 const router = express.Router();
 const publicRouter = express.Router();
 
@@ -268,21 +271,6 @@ router.post('/groups', async (req, res) => {
        VALUES ($1, $2, $3) RETURNING *`,
       [org.organization_id, name, description]
     );
-    // Log history for contact added
-    const contactData = await query(`SELECT name FROM contacts WHERE id = $1`, [finalContactId]);
-    await query(
-      `INSERT INTO crm_deal_history (deal_id, user_id, action, to_value) VALUES ($1, $2, 'contact_added', $3)`,
-      [req.params.id, req.userId, contactData.rows[0]?.name || 'Contato']
-    );
-
-    // Log history if linked to a deal
-    if (result.rows[0].deal_id) {
-      await query(
-        `INSERT INTO crm_deal_history (deal_id, user_id, action, to_value) VALUES ($1, $2, 'task_completed', $3)`,
-        [result.rows[0].deal_id, req.userId, result.rows[0].title]
-      );
-    }
-
     res.json(result.rows[0]);
   } catch (error) {
     console.error('Error creating group:', error);
@@ -831,6 +819,8 @@ router.get('/companies/:id/history', async (req, res) => {
     const c = (await query(`SELECT id, phone FROM crm_companies WHERE id = $1 AND organization_id = $2`, [req.params.id, org.organization_id])).rows[0];
     if (!c) return res.status(404).json({ error: 'Company not found' });
     const orgId = org.organization_id;
+    // Contatos da Carteira desta empresa que ainda não estavam ligados a ela
+    await linkContactsToCompanies(orgId, { companyId: c.id }).catch((e) => console.error('[companies] link contacts:', e.message));
     // Telefone da empresa (últimos 8 dígitos) para achar ligações feitas fora de uma negociação
     const tail = String(c.phone || '').replace(/\D/g, '').slice(-8);
     const [deals, calls, nurturing, tasks, changes] = await Promise.all([
@@ -848,8 +838,8 @@ router.get('/companies/:id/history', async (req, res) => {
       ),
       query(
         `SELECT cl.id, cl.call_type, cl.outcome, cl.duration_seconds, cl.notes, cl.created_at, cl.contact_name,
-                u.name AS user_name, d.title AS deal_title
-           FROM call_logs cl
+                cl.origin, u.name AS user_name, d.title AS deal_title
+           FROM ${ALL_CALLS_SQL} cl
            LEFT JOIN users u ON u.id = cl.user_id
            LEFT JOIN crm_deals d ON d.id = cl.deal_id
           WHERE cl.organization_id = $2 AND (
@@ -1905,6 +1895,11 @@ router.post('/deals/:id/contacts', async (req, res) => {
        RETURNING *`,
       [req.params.id, finalContactId, role, is_primary || false]
     );
+    await query(
+      `INSERT INTO crm_deal_history (deal_id, user_id, action, to_value)
+       VALUES ($1, $2, 'contact_added', COALESCE((SELECT name FROM contacts WHERE id = $3), 'Contato'))`,
+      [req.params.id, req.userId, finalContactId]
+    ).catch((err) => logError('crm.contact_added_history', err));
     res.json(result.rows[0]);
   } catch (error) {
      logError('crm.add_contact_to_deal', error, {
@@ -2420,6 +2415,13 @@ router.post('/tasks/:id/complete', async (req, res) => {
        WHERE id = $2 AND organization_id = $3 RETURNING *`,
       [req.userId, req.params.id, org.organization_id]
     );
+
+    if (result.rows[0]?.deal_id) {
+      await query(
+        `INSERT INTO crm_deal_history (deal_id, user_id, action, to_value) VALUES ($1, $2, 'task_completed', $3)`,
+        [result.rows[0].deal_id, req.userId, result.rows[0].title]
+      ).catch((err) => logError('crm.task_completed_history', err));
+    }
 
     // Sync the linked Global Kanban card → mark completed & move to the done column.
     try {
@@ -3259,6 +3261,34 @@ router.get('/reports/deals-detail', async (req, res) => {
 // OPERATIONAL REPORTS
 // =============================================================================
 
+// Produtividade: o que cada pessoa fez em cada carteira e em cada funil.
+// Gestor vê a equipe; os demais, só as próprias atividades.
+router.get('/reports/productivity', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+    const manager = canManage(org.role);
+    const wanted = /^[0-9a-f-]{36}$/i.test(req.query.user_id || '') ? req.query.user_id : null;
+    const [report, funnels, carteiras, users] = await Promise.all([
+      getProductivityReport({
+        organizationId: org.organization_id,
+        ...reportPeriod(req.query),
+        userId: manager ? wanted : req.userId,
+        area: req.query.area,
+      }),
+      query(`SELECT id, name FROM crm_funnels WHERE organization_id = $1 ORDER BY name`, [org.organization_id]),
+      query(`SELECT id, name FROM crm_carteiras WHERE organization_id = $1 ORDER BY is_default DESC, name`, [org.organization_id]),
+      manager
+        ? query(`SELECT u.id, u.name FROM organization_members om JOIN users u ON u.id = om.user_id WHERE om.organization_id = $1 ORDER BY u.name`, [org.organization_id])
+        : { rows: [] },
+    ]);
+    res.json({ ...report, options: { funnels: funnels.rows, carteiras: carteiras.rows, users: users.rows } });
+  } catch (error) {
+    console.error('Error fetching productivity report:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
 router.get('/reports/operational', async (req, res) => {
   try {
     const org = await getUserOrg(req.userId);
@@ -3279,13 +3309,13 @@ router.get('/reports/operational', async (req, res) => {
         `SELECT u.id AS user_id, u.name AS user_name,
                 COUNT(DISTINCT conv.id) FILTER (WHERE conv.accepted_at >= $2::date AND conv.accepted_at < ($3::date + interval '1 day')) AS chats,
                 COUNT(DISTINCT sm.id) FILTER (WHERE sm.sent_at >= $2::date AND sm.sent_at < ($3::date + interval '1 day')) AS scheduled_sent,
-                COUNT(DISTINCT cl.id) FILTER (WHERE cl.timestamp >= $2::date AND cl.timestamp < ($3::date + interval '1 day')) AS calls,
+                COUNT(DISTINCT cl.id) AS calls,
                 COUNT(DISTINCT crm_t.id) FILTER (WHERE crm_t.type = 'follow_up' AND crm_t.created_at >= $2::date AND crm_t.created_at < ($3::date + interval '1 day')) AS followups,
                 COUNT(DISTINCT d.id) FILTER (WHERE d.created_at >= $2::date AND d.created_at < ($3::date + interval '1 day')) AS cards
          FROM users u
          LEFT JOIN conversations conv ON (conv.assigned_to = u.id OR conv.accepted_by = u.id) AND conv.connection_id IN (SELECT id FROM connections WHERE organization_id = $1)
          LEFT JOIN scheduled_messages sm ON sm.sender_id = u.id AND sm.sent_at >= $2::date AND sm.sent_at < ($3::date + interval '1 day')
-         LEFT JOIN chat_messages cl ON cl.sender_id = u.id AND cl.message_type = 'call_log' AND cl.timestamp >= $2::date AND cl.timestamp < ($3::date + interval '1 day')
+         LEFT JOIN ${ALL_CALLS_SQL} cl ON cl.user_id = u.id AND cl.organization_id = $1 AND cl.created_at >= $2::date AND cl.created_at < ($3::date + interval '1 day')
          LEFT JOIN crm_tasks crm_t ON crm_t.assigned_to = u.id AND crm_t.organization_id = $1
          LEFT JOIN crm_deals d ON d.owner_id = u.id AND d.organization_id = $1
          WHERE u.id IN (SELECT user_id FROM organization_members WHERE organization_id = $1)
@@ -3305,7 +3335,7 @@ router.get('/reports/operational', async (req, res) => {
                 (SELECT COUNT(*) FROM conversations conv WHERE conv.connection_id IN (SELECT id FROM connections WHERE organization_id = $1)
                    AND conv.accepted_at >= b.period AND conv.accepted_at < b.period + interval '1 ${req.query.group_by === 'month' ? 'month' : req.query.group_by === 'week' ? 'week' : 'day'}'
                    ${userIdFilter ? 'AND (conv.assigned_to = $4 OR conv.accepted_by = $4)' : ''}) AS chats,
-                (SELECT COUNT(*) FROM call_logs cl WHERE cl.organization_id = $1
+                (SELECT COUNT(*) FROM ${ALL_CALLS_SQL} cl WHERE cl.organization_id = $1
                    AND cl.created_at >= b.period AND cl.created_at < b.period + interval '1 ${req.query.group_by === 'month' ? 'month' : req.query.group_by === 'week' ? 'week' : 'day'}'
                    ${userIdFilter ? 'AND cl.user_id = $4' : ''}) AS calls,
                 (SELECT COUNT(*) FROM scheduled_messages sm WHERE sm.connection_id IN (SELECT id FROM connections WHERE organization_id = $1)
@@ -3322,7 +3352,7 @@ router.get('/reports/operational', async (req, res) => {
       query(
         `SELECT u.id AS user_id, u.name AS user_name, COUNT(*) AS total,
                 COUNT(*) FILTER (WHERE cl.call_type = 'outgoing') AS outgoing
-         FROM call_logs cl
+         FROM ${ALL_CALLS_SQL} cl
          JOIN users u ON u.id = cl.user_id
          WHERE cl.organization_id = $1
            AND cl.created_at >= $2::date AND cl.created_at < ($3::date + interval '1 day')
@@ -3739,8 +3769,9 @@ router.post('/prospects/:id/convert', async (req, res) => {
     const stage_id = stageResult.rows[0].id;
 
     // Create company if requested (either from is_company flag or explicit create_company param)
-    let company_id = null;
-    const shouldCreateCompany = create_company === true || prospect.is_company;
+    // Sem pedido explícito, a negociação fica na empresa a que o contato já está ligado
+    let company_id = create_company === true ? null : prospect.company_id;
+    const shouldCreateCompany = create_company === true || (prospect.is_company && !company_id);
     if (shouldCreateCompany) {
       const companyNameToUse = company_name?.trim() || prospect.name;
       const existingCompany = await query(
@@ -3911,8 +3942,9 @@ router.post('/prospects/bulk-convert', async (req, res) => {
         }
 
         // Create company if requested or if prospect is marked as company
-        let companyId = null;
-        const shouldCreateCompany = create_companies === true || prospect.is_company;
+        // Contato já ligado a uma empresa: a negociação fica nela
+        let companyId = prospect.company_id || null;
+        const shouldCreateCompany = !companyId && (create_companies === true || prospect.is_company);
         if (shouldCreateCompany) {
           const existingCompany = await query(
             `SELECT id FROM crm_companies WHERE organization_id = $1 AND name = $2 LIMIT 1`,

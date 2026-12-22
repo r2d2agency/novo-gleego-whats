@@ -41,7 +41,11 @@ const outcomeLabels: Record<string, string> = {
   deal_closed: 'Negócio fechado',
   not_interested: 'Sem interesse',
   follow_up: 'Necessita follow-up',
+  interested: 'Interessado',
+  other: 'Outro',
 };
+const originLabels: Record<string, string> = { chat: 'Chat', negociacao: 'Negociação', carteira: 'Carteira' };
+const PAGE = 50;
 const typeLabels: Record<string, string> = {
   outgoing: 'Realizada',
   incoming: 'Recebida',
@@ -54,6 +58,7 @@ export default function RelatorioChamadas() {
   const [userId, setUserId] = useState('all');
   const [outcome, setOutcome] = useState('all');
   const [contact, setContact] = useState('');
+  const [page, setPage] = useState(0);
   const { data, isLoading, refetch } = useCallLogReport({
     startDate,
     endDate,
@@ -62,6 +67,8 @@ export default function RelatorioChamadas() {
     contact: contact || undefined,
   });
 
+  const pages = Math.max(1, Math.ceil((data?.calls.length || 0) / PAGE));
+  const current = Math.min(page, pages - 1);
   const maxDaily = Math.max(1, ...(data?.daily || []).map((row) => number(row.total)));
   const answerRate = useMemo(() => {
     if (!data || number(data.summary.total) === 0) return 0;
@@ -71,11 +78,13 @@ export default function RelatorioChamadas() {
   const exportCsv = () => {
     if (!data) return;
     const rows = [
-      ['Data', 'Vendedor', 'Contato', 'Telefone', 'Tipo', 'Status', 'Duração (s)', 'Notas'],
+      ['Data', 'Vendedor', 'Origem', 'Contato', 'Empresa', 'Telefone', 'Tipo', 'Status', 'Duração (s)', 'Notas'],
       ...data.calls.map((call) => [
         safeFormat(call.created_at, 'dd/MM/yyyy HH:mm'),
         call.user_name || '',
+        originLabels[call.origin] || '',
         call.contact_name || call.conversation_contact || '',
+        call.company_name || '',
         call.contact_phone || '',
         typeLabels[call.call_type] || call.call_type,
         outcomeLabels[call.outcome] || call.outcome,
@@ -99,7 +108,7 @@ export default function RelatorioChamadas() {
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div>
             <h1 className="text-2xl font-bold">Relatório de Chamadas</h1>
-            <p className="text-sm text-muted-foreground">Ligações registradas no chat: status, duração, data, vendedor e contato.</p>
+            <p className="text-sm text-muted-foreground">Ligações registradas no chat, nas negociações e na Carteira.</p>
           </div>
           <div className="flex flex-wrap items-end gap-2">
             <div className="space-y-1">
@@ -136,7 +145,7 @@ export default function RelatorioChamadas() {
             </div>
             <div className="space-y-1">
               <Label className="text-xs">Contato</Label>
-              <Input value={contact} onChange={(e) => setContact(e.target.value)} placeholder="Nome ou telefone" className="w-48" />
+              <Input value={contact} onChange={(e) => setContact(e.target.value)} placeholder="Nome, empresa ou telefone" className="w-48" />
             </div>
             <Button onClick={() => refetch()} disabled={isLoading}>
               {isLoading ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <Phone className="h-4 w-4 mr-2" />}
@@ -176,7 +185,7 @@ export default function RelatorioChamadas() {
                 <CardContent className="space-y-2">
                   {data.daily.map((row) => (
                     <div key={row.day} className="grid grid-cols-[80px_1fr_110px] items-center gap-3 text-sm">
-                      <span className="text-muted-foreground">{safeFormat(String(row.day).slice(0, 10), 'dd/MM')}</span>
+                      <span className="text-muted-foreground">{safeFormat(`${String(row.day).slice(0, 10)}T12:00:00`, 'dd/MM')}</span>
                       <div className="h-2 rounded-full bg-muted">
                         <div className="h-2 rounded-full bg-primary" style={{ width: `${Math.max((number(row.total) / maxDaily) * 100, number(row.total) ? 4 : 0)}%` }} />
                       </div>
@@ -230,30 +239,38 @@ export default function RelatorioChamadas() {
                 <Table>
                   <TableHeader>
                     <TableRow>
-                      <TableHead>Data</TableHead><TableHead>Vendedor</TableHead><TableHead>Contato</TableHead>
+                      <TableHead>Data</TableHead><TableHead>Vendedor</TableHead><TableHead>Origem</TableHead><TableHead>Contato</TableHead>
                       <TableHead>Tipo</TableHead><TableHead>Status</TableHead><TableHead className="text-right">Duração</TableHead><TableHead>Notas</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {data.calls.map((call) => (
+                    {data.calls.slice(current * PAGE, (current + 1) * PAGE).map((call) => (
                       <TableRow key={call.id}>
                         <TableCell>{safeFormat(call.created_at, 'dd/MM/yyyy HH:mm')}</TableCell>
                         <TableCell>{call.user_name || '-'}</TableCell>
+                        <TableCell>{originLabels[call.origin] || '-'}</TableCell>
                         <TableCell>
                           <p className="font-medium">{call.contact_name || call.conversation_contact || '-'}</p>
-                          <p className="text-xs text-muted-foreground">{call.contact_phone || ''}</p>
+                          <p className="text-xs text-muted-foreground">{[call.company_name, call.contact_phone].filter(Boolean).join(' · ')}</p>
                         </TableCell>
                         <TableCell>{typeLabels[call.call_type] || call.call_type}</TableCell>
                         <TableCell><Badge variant={call.outcome === 'answered' ? 'default' : 'secondary'}>{outcomeLabels[call.outcome] || call.outcome}</Badge></TableCell>
-                        <TableCell className="text-right">{duration(number(call.duration_seconds))}</TableCell>
+                        <TableCell className="text-right">{number(call.duration_seconds) ? duration(number(call.duration_seconds)) : '-'}</TableCell>
                         <TableCell className="max-w-64 truncate text-xs text-muted-foreground">{call.notes || '-'}</TableCell>
                       </TableRow>
                     ))}
                     {data.calls.length === 0 && (
-                      <TableRow><TableCell colSpan={7} className="text-center text-muted-foreground py-8">Nenhuma ligação encontrada.</TableCell></TableRow>
+                      <TableRow><TableCell colSpan={8} className="text-center text-muted-foreground py-8">Nenhuma ligação encontrada.</TableCell></TableRow>
                     )}
                   </TableBody>
                 </Table>
+                {pages > 1 && (
+                  <div className="flex items-center justify-end gap-2 pt-3 text-sm text-muted-foreground">
+                    <Button size="sm" variant="outline" disabled={current === 0} onClick={() => setPage(current - 1)}>Anterior</Button>
+                    <span>{current + 1} de {pages}</span>
+                    <Button size="sm" variant="outline" disabled={current >= pages - 1} onClick={() => setPage(current + 1)}>Próxima</Button>
+                  </div>
+                )}
               </CardContent>
             </Card>
           </>
