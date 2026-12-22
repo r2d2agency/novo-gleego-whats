@@ -28,9 +28,16 @@ const money = (value: unknown) =>
   new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(n(value));
 const safeFormat = (value: unknown, pattern: string) => {
   if (!value) return '-';
-  const date = new Date(String(value));
+  // Dia puro (2026-12-22) é local, senão aparece o dia anterior
+  const text = String(value);
+  const date = new Date(/^\d{4}-\d{2}-\d{2}$/.test(text) ? `${text}T00:00:00` : text);
   return Number.isNaN(date.getTime()) ? '-' : format(date, pattern, { locale: ptBR });
 };
+const CALL_ORIGINS = [
+  { key: 'chat', label: 'Chat', color: '#6366f1' },
+  { key: 'negociacao', label: 'Negociações (CRM)', color: '#22c55e' },
+  { key: 'carteira', label: 'Carteira', color: '#f59e0b' },
+] as const;
 const CHART_COLORS = ['#6366f1', '#22c55e', '#f59e0b', '#ef4444', '#06b6d4', '#a855f7'];
 
 export function OperationalDashboard() {
@@ -40,7 +47,7 @@ export function OperationalDashboard() {
   const [funnelId, setFunnelId] = useState('all');
   const [groupBy, setGroupBy] = useState<'day' | 'week' | 'month'>('day');
 
-  const { data, isLoading, refetch } = useOperationalReport({ startDate, endDate, userId, funnelId, groupBy });
+  const { data, isLoading, isFetching, isError, refetch } = useOperationalReport({ startDate, endDate, userId, funnelId, groupBy });
   const { data: dealsReport, refetch: refetchDeals } = useDealsDetailReport({ startDate, endDate });
   const { data: funnels = [] } = useCRMFunnels();
 
@@ -49,16 +56,35 @@ export function OperationalDashboard() {
     return {
       period: safeFormat(raw, groupBy === 'month' ? 'MMM/yyyy' : groupBy === 'week' ? "'Semana' dd/MM" : 'dd/MM'),
       chats: n(row.chats), calls: n(row.calls), scheduled: n(row.scheduled_sent), tasks: n(row.tasks),
+      chat: n(row.calls_chat), negociacao: n(row.calls_negociacao), carteira: n(row.calls_carteira),
     };
   }), [data, groupBy]);
 
+  const calls = useMemo(() => {
+    const empty = () => ({ total: 0, answered: 0, chat: 0, negociacao: 0, carteira: 0 });
+    const all = empty();
+    const answeredByOrigin = { chat: 0, negociacao: 0, carteira: 0 };
+    const people = new Map<string, ReturnType<typeof empty> & { id: string; name: string }>();
+    for (const row of data?.callsByOrigin || []) {
+      const id = row.user_id || '';
+      if (!people.has(id)) people.set(id, { ...empty(), id, name: row.user_name });
+      for (const target of [all, people.get(id)!]) {
+        target.total += n(row.total);
+        target.answered += n(row.answered);
+        target[row.origin] += n(row.total);
+      }
+      answeredByOrigin[row.origin] += n(row.answered);
+    }
+    return { ...all, answeredByOrigin, people: [...people.values()].sort((a, b) => b.total - a.total) };
+  }, [data]);
+
   const totals = useMemo(() => ({
     chats: (data?.byUser || []).reduce((sum, row) => sum + n(row.chats), 0),
-    calls: (data?.calls || []).reduce((sum, row) => sum + n(row.total), 0),
+    calls: calls.total,
     scheduled: (data?.scheduled || []).reduce((sum, row) => sum + n(row.total), 0),
     followups: (data?.followups || []).reduce((sum, row) => sum + n(row.followups), 0),
     cards: n(data?.assignedCards),
-  }), [data]);
+  }), [data, calls]);
 
   const funnelPie = useMemo(() => (data?.byFunnel || [])
     .filter((row) => n(row.total) > 0)
@@ -73,8 +99,11 @@ export function OperationalDashboard() {
   const exportCsv = () => {
     if (!data) return;
     const rows = [
-      ['Vendedor', 'Atendimentos', 'Ligações', 'Agendadas', 'Follow-ups', 'Cards'],
-      ...(data.byUser || []).map((r) => [r.user_name, r.chats, r.calls, r.scheduled_sent, r.followups, r.cards]),
+      ['Vendedor', 'Atendimentos', 'Ligações', 'Ligações pelo chat', 'Ligações em negociações', 'Ligações pela Carteira', 'Ligações atendidas', 'Agendadas', 'Follow-ups', 'Cards'],
+      ...(data.byUser || []).map((r) => {
+        const c = calls.people.find((p) => p.id === r.user_id);
+        return [r.user_name, r.chats, r.calls, n(c?.chat), n(c?.negociacao), n(c?.carteira), n(c?.answered), r.scheduled_sent, r.followups, r.cards];
+      }),
     ];
     const csv = rows.map((row) => row.map((cell) => `"${String(cell ?? '').replace(/"/g, '""')}"`).join(';')).join('\n');
     const url = URL.createObjectURL(new Blob([`﻿${csv}`], { type: 'text/csv;charset=utf-8' }));
@@ -134,8 +163,8 @@ export function OperationalDashboard() {
                 </SelectContent>
               </Select>
             </div>
-            <Button onClick={refresh} disabled={isLoading} className="gap-2">
-              {isLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+            <Button onClick={refresh} disabled={isFetching} className="gap-2">
+              {isFetching ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
               Atualizar
             </Button>
             <Button variant="outline" onClick={exportCsv} className="gap-2">
@@ -144,6 +173,14 @@ export function OperationalDashboard() {
           </div>
         </CardContent>
       </Card>
+
+      {isError && !isFetching && (
+        <Card className="shadow-card">
+          <CardContent className="py-10 text-center text-sm text-muted-foreground">
+            Não foi possível carregar o relatório. Tente de novo ou escolha um período menor.
+          </CardContent>
+        </Card>
+      )}
 
       {isLoading && !data && (
         <div className="flex justify-center py-20"><Loader2 className="h-8 w-8 animate-spin text-primary" /></div>
@@ -219,6 +256,74 @@ export function OperationalDashboard() {
               </CardContent>
             </Card>
           </div>
+
+          <Card className="shadow-card">
+            <CardHeader className="pb-2">
+              <CardTitle className="text-base flex items-center gap-2"><Phone className="h-4 w-4 text-primary" /> Ligações por origem</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                <div className="rounded-lg border p-3">
+                  <p className="text-xs text-muted-foreground">Todas</p>
+                  <p className="text-2xl font-bold">{calls.total}</p>
+                  <p className="text-xs text-muted-foreground">{calls.answered} atendidas</p>
+                </div>
+                {CALL_ORIGINS.map(({ key, label, color }) => (
+                  <div key={key} className="rounded-lg border p-3">
+                    <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                      <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: color }} /> {label}
+                    </p>
+                    <p className="text-2xl font-bold">{calls[key]}</p>
+                    <p className="text-xs text-muted-foreground">
+                      {calls.answeredByOrigin[key]} atendidas · {calls.total ? Math.round((calls[key] / calls.total) * 100) : 0}%
+                    </p>
+                  </div>
+                ))}
+              </div>
+              {calls.total === 0 ? (
+                <p className="py-8 text-center text-sm text-muted-foreground">Nenhuma ligação registrada no período.</p>
+              ) : (
+                <>
+                  <div className="h-[260px]">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <BarChart data={timeline} margin={{ top: 8, right: 8, left: -20, bottom: 0 }}>
+                        <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" />
+                        <XAxis dataKey="period" tick={{ fontSize: 11 }} stroke="hsl(var(--muted-foreground))" />
+                        <YAxis allowDecimals={false} tick={{ fontSize: 11 }} stroke="hsl(var(--muted-foreground))" />
+                        <Tooltip contentStyle={{ background: 'hsl(var(--card))', border: '1px solid hsl(var(--border))', borderRadius: 8 }} />
+                        <Legend />
+                        {CALL_ORIGINS.map(({ key, label, color }) => (
+                          <Bar key={key} dataKey={key} name={label} stackId="origem" fill={color} />
+                        ))}
+                      </BarChart>
+                    </ResponsiveContainer>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <Table>
+                      <TableHeader><TableRow>
+                        <TableHead>Vendedor</TableHead>
+                        {CALL_ORIGINS.map(({ key, label }) => <TableHead key={key} className="text-right">{label}</TableHead>)}
+                        <TableHead className="text-right">Total</TableHead>
+                        <TableHead className="text-right">Atendidas</TableHead>
+                        <TableHead className="text-right">Não atendidas</TableHead>
+                      </TableRow></TableHeader>
+                      <TableBody>
+                        {calls.people.map((person) => (
+                          <TableRow key={person.id}>
+                            <TableCell className="font-medium">{person.name}</TableCell>
+                            {CALL_ORIGINS.map(({ key }) => <TableCell key={key} className="text-right">{person[key]}</TableCell>)}
+                            <TableCell className="text-right font-medium">{person.total}</TableCell>
+                            <TableCell className="text-right">{person.answered}</TableCell>
+                            <TableCell className="text-right">{person.total - person.answered}</TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </div>
+                </>
+              )}
+            </CardContent>
+          </Card>
 
           <Card className="shadow-card">
             <CardHeader className="pb-2"><CardTitle className="text-base flex items-center gap-2"><Users className="h-4 w-4 text-primary" /> Produtividade por vendedor</CardTitle></CardHeader>

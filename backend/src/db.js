@@ -129,3 +129,28 @@ export async function query(text, params) {
   }
 }
 
+/**
+ * Consultas pesadas (relatórios): uma conexão só, uma consulta por vez e com tempo
+ * máximo, para um relatório nunca parar o chat. `fn` recebe a função de consulta.
+ */
+export async function withReportClient(fn, timeoutMs = 30000) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(`SET LOCAL statement_timeout = ${Number(timeoutMs)}`);
+    const result = await fn(async (text, params) => {
+      const startedAt = Date.now();
+      const res = await client.query(text, params);
+      const durationMs = Date.now() - startedAt;
+      if (durationMs > 800) logInfo('db.query_slow', { duration_ms: durationMs, sql: summarizeSql(text) });
+      return res;
+    });
+    await client.query('COMMIT');
+    return result;
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}

@@ -1,5 +1,5 @@
 import express from 'express';
-import { query } from '../db.js';
+import { query, withReportClient } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
 import { onDealStageChanged } from '../crm-automation-scheduler.js';
 import { emitLeadEvent } from '../lib/event-bus.js';
@@ -10,7 +10,7 @@ import { logInfo, logError } from '../logger.js';
 import { normalizeBrazilDateTime } from '../lib/timezone.js';
 import { carryProspectToDeal, phoneKeySql, resolveCarteira } from '../lib/prospect-carteira.js';
 
-import { ALL_CALLS_SQL, getProductivityReport, reportPeriod } from '../lib/activity-report.js';
+import { ALL_CALLS_SQL, getProductivityReport, reportPeriod, dayStart, dayEnd } from '../lib/activity-report.js';
 import { linkContactsToCompanies } from '../lib/prospect-company-link.js';
 
 const router = express.Router();
@@ -3175,8 +3175,7 @@ router.get('/reports/deals-detail', async (req, res) => {
     const org = await getUserOrg(req.userId);
     if (!org) return res.status(403).json({ error: 'No organization' });
 
-    const endDate = req.query.end_date || new Date().toISOString().split('T')[0];
-    const startDate = req.query.start_date || new Date(Date.now() - 29 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+    const { startDate, endDate } = reportPeriod(req.query);
     const params = [org.organization_id, startDate, endDate];
     let extra = '';
     if (req.query.funnel_id && req.query.funnel_id !== 'all') {
@@ -3198,7 +3197,7 @@ router.get('/reports/deals-detail', async (req, res) => {
                 COALESCE(SUM(d.value) FILTER (WHERE d.status = 'won'), 0) AS won_value,
                 ROUND(AVG(EXTRACT(EPOCH FROM (COALESCE(d.won_at, d.lost_at, NOW()) - d.created_at)) / 86400)::numeric, 1) AS avg_days
          FROM crm_deals d
-         WHERE d.organization_id = $1 AND d.created_at >= $2::date AND d.created_at < ($3::date + interval '1 day') ${extra}`,
+         WHERE d.organization_id = $1 AND d.created_at >= ${dayStart('$2')} AND d.created_at < ${dayEnd('$3')} ${extra}`,
         params
       ),
       query(
@@ -3209,7 +3208,7 @@ router.get('/reports/deals-detail', async (req, res) => {
                 COALESCE(SUM(d.value) FILTER (WHERE d.status = 'won'), 0) AS won_value
          FROM crm_funnels f
          LEFT JOIN crm_deals d ON d.funnel_id = f.id AND d.organization_id = $1
-           AND d.created_at >= $2::date AND d.created_at < ($3::date + interval '1 day')
+           AND d.created_at >= ${dayStart('$2')} AND d.created_at < ${dayEnd('$3')}
          WHERE f.organization_id = $1
          GROUP BY f.id, f.name ORDER BY created DESC`,
         [org.organization_id, startDate, endDate]
@@ -3223,7 +3222,7 @@ router.get('/reports/deals-detail', async (req, res) => {
          FROM crm_stages s
          JOIN crm_funnels f ON f.id = s.funnel_id
          LEFT JOIN crm_deals d ON d.stage_id = s.id AND d.organization_id = $1
-           AND d.created_at >= $2::date AND d.created_at < ($3::date + interval '1 day')
+           AND d.created_at >= ${dayStart('$2')} AND d.created_at < ${dayEnd('$3')}
          WHERE f.organization_id = $1
          GROUP BY f.id, f.name, s.id, s.name
          ORDER BY f.name, s.position`,
@@ -3238,7 +3237,7 @@ router.get('/reports/deals-detail', async (req, res) => {
          LEFT JOIN crm_stages s ON s.id = d.stage_id
          LEFT JOIN users u ON u.id = d.owner_id
          LEFT JOIN crm_companies c ON c.id = d.company_id
-         WHERE d.organization_id = $1 AND d.created_at >= $2::date AND d.created_at < ($3::date + interval '1 day') ${extra}
+         WHERE d.organization_id = $1 AND d.created_at >= ${dayStart('$2')} AND d.created_at < ${dayEnd('$3')} ${extra}
          ORDER BY d.created_at DESC LIMIT 500`,
         params
       ),
@@ -3294,74 +3293,111 @@ router.get('/reports/operational', async (req, res) => {
     const org = await getUserOrg(req.userId);
     if (!org) return res.status(403).json({ error: 'No organization' });
 
-    const endDate = req.query.end_date || new Date().toISOString().split('T')[0];
-    const startDate = req.query.start_date || new Date(Date.now() - 29 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+    const { startDate, endDate } = reportPeriod(req.query);
     const params = [org.organization_id, startDate, endDate];
     const userIdFilter = req.query.user_id && req.query.user_id !== 'all' ? req.query.user_id : null;
     const funnelIdFilter = req.query.funnel_id && req.query.funnel_id !== 'all' ? req.query.funnel_id : null;
-    const periodColumn = req.query.group_by === 'month' ? "date_trunc('month', %s::timestamp)"
-      : req.query.group_by === 'week' ? "date_trunc('week', %s::timestamp)"
-      : "%s::date";
-    const bucket = (column) => periodColumn.replace('%s', column);
+    const unit = ['month', 'week'].includes(req.query.group_by) ? req.query.group_by : 'day';
 
-    const [byUser, daily, calls, scheduled, followups, byFunnel, tasksByFunnel, tasksByType, assignedCards] = await Promise.all([
-      query(
-        `SELECT u.id AS user_id, u.name AS user_name,
-                COUNT(DISTINCT conv.id) FILTER (WHERE conv.accepted_at >= $2::date AND conv.accepted_at < ($3::date + interval '1 day')) AS chats,
-                COUNT(DISTINCT sm.id) FILTER (WHERE sm.sent_at >= $2::date AND sm.sent_at < ($3::date + interval '1 day')) AS scheduled_sent,
-                COUNT(DISTINCT cl.id) AS calls,
-                COUNT(DISTINCT crm_t.id) FILTER (WHERE crm_t.type = 'follow_up' AND crm_t.created_at >= $2::date AND crm_t.created_at < ($3::date + interval '1 day')) AS followups,
-                COUNT(DISTINCT d.id) FILTER (WHERE d.created_at >= $2::date AND d.created_at < ($3::date + interval '1 day')) AS cards
-         FROM users u
-         LEFT JOIN conversations conv ON (conv.assigned_to = u.id OR conv.accepted_by = u.id) AND conv.connection_id IN (SELECT id FROM connections WHERE organization_id = $1)
-         LEFT JOIN scheduled_messages sm ON sm.sender_id = u.id AND sm.sent_at >= $2::date AND sm.sent_at < ($3::date + interval '1 day')
-         LEFT JOIN ${ALL_CALLS_SQL} cl ON cl.user_id = u.id AND cl.organization_id = $1 AND cl.created_at >= $2::date AND cl.created_at < ($3::date + interval '1 day')
-         LEFT JOIN crm_tasks crm_t ON crm_t.assigned_to = u.id AND crm_t.organization_id = $1
-         LEFT JOIN crm_deals d ON d.owner_id = u.id AND d.organization_id = $1
-         WHERE u.id IN (SELECT user_id FROM organization_members WHERE organization_id = $1)
-         GROUP BY u.id, u.name
-         ORDER BY chats DESC, u.name`,
-        params
-      ),
-      query(
-        `WITH buckets AS (
-           SELECT generate_series(
-             date_trunc('${req.query.group_by === 'month' ? 'month' : req.query.group_by === 'week' ? 'week' : 'day'}', $2::timestamp),
-             date_trunc('${req.query.group_by === 'month' ? 'month' : req.query.group_by === 'week' ? 'week' : 'day'}', $3::timestamp),
-             interval '1 ${req.query.group_by === 'month' ? 'month' : req.query.group_by === 'week' ? 'week' : 'day'}'
-           ) AS period
+    const { byUser, daily, calls, callsByOrigin, scheduled, followups, byFunnel, tasksByFunnel, tasksByType, assignedCardsResult } = await withReportClient(async (query) => {
+      // Cada número é contado à parte e já no período. Juntar tudo em um JOIN só
+      // multiplica conversas x tarefas x negociações e derruba o banco.
+      const inPeriod = (column) => `${column} >= ${dayStart('$2')} AND ${column} < ${dayEnd('$3')}`;
+      const orgConnections = '(SELECT id FROM connections WHERE organization_id = $1)';
+      const byUser = await query(
+        `WITH chats AS (
+           SELECT p.user_id, COUNT(DISTINCT conv.id) AS total
+             FROM conversations conv
+             CROSS JOIN LATERAL (VALUES (conv.assigned_to), (conv.accepted_by)) AS p(user_id)
+            WHERE conv.connection_id IN ${orgConnections} AND ${inPeriod('conv.accepted_at')} AND p.user_id IS NOT NULL
+            GROUP BY 1
+         ), sent AS (
+           SELECT sm.sender_id AS user_id, COUNT(*) AS total FROM scheduled_messages sm
+            WHERE ${inPeriod('sm.sent_at')} GROUP BY 1
+         ), calls AS (
+           SELECT cl.user_id, COUNT(*) AS total FROM ${ALL_CALLS_SQL} cl
+            WHERE cl.organization_id = $1 AND ${inPeriod('cl.created_at')} GROUP BY 1
+         ), followups AS (
+           SELECT t.assigned_to AS user_id, COUNT(*) AS total FROM crm_tasks t
+            WHERE t.organization_id = $1 AND t.type = 'follow_up' AND ${inPeriod('t.created_at')} GROUP BY 1
+         ), cards AS (
+           SELECT d.owner_id AS user_id, COUNT(*) AS total FROM crm_deals d
+            WHERE d.organization_id = $1 AND ${inPeriod('d.created_at')} GROUP BY 1
          )
-         SELECT b.period,
-                (SELECT COUNT(*) FROM conversations conv WHERE conv.connection_id IN (SELECT id FROM connections WHERE organization_id = $1)
-                   AND conv.accepted_at >= b.period AND conv.accepted_at < b.period + interval '1 ${req.query.group_by === 'month' ? 'month' : req.query.group_by === 'week' ? 'week' : 'day'}'
-                   ${userIdFilter ? 'AND (conv.assigned_to = $4 OR conv.accepted_by = $4)' : ''}) AS chats,
-                (SELECT COUNT(*) FROM ${ALL_CALLS_SQL} cl WHERE cl.organization_id = $1
-                   AND cl.created_at >= b.period AND cl.created_at < b.period + interval '1 ${req.query.group_by === 'month' ? 'month' : req.query.group_by === 'week' ? 'week' : 'day'}'
-                   ${userIdFilter ? 'AND cl.user_id = $4' : ''}) AS calls,
-                (SELECT COUNT(*) FROM scheduled_messages sm WHERE sm.connection_id IN (SELECT id FROM connections WHERE organization_id = $1)
-                   AND sm.sent_at >= b.period AND sm.sent_at < b.period + interval '1 ${req.query.group_by === 'month' ? 'month' : req.query.group_by === 'week' ? 'week' : 'day'}'
-                   ${userIdFilter ? 'AND sm.sender_id = $4' : ''}) AS scheduled_sent,
-                (SELECT COUNT(*) FROM crm_tasks t WHERE t.organization_id = $1
-                   AND t.created_at >= b.period AND t.created_at < b.period + interval '1 ${req.query.group_by === 'month' ? 'month' : req.query.group_by === 'week' ? 'week' : 'day'}'
-                   ${userIdFilter ? 'AND t.assigned_to = $4' : ''}
-                   ${funnelIdFilter ? 'AND t.deal_id IN (SELECT id FROM crm_deals WHERE funnel_id = $5)' : ''}) AS tasks
-         FROM buckets b ORDER BY b.period`,
-        userIdFilter && funnelIdFilter ? [...params, userIdFilter, funnelIdFilter]
-          : userIdFilter ? [...params, userIdFilter] : params
-      ),
-      query(
+         SELECT u.id AS user_id, u.name AS user_name,
+                COALESCE(chats.total, 0) AS chats, COALESCE(sent.total, 0) AS scheduled_sent,
+                COALESCE(calls.total, 0) AS calls, COALESCE(followups.total, 0) AS followups,
+                COALESCE(cards.total, 0) AS cards
+           FROM users u
+           LEFT JOIN chats ON chats.user_id = u.id
+           LEFT JOIN sent ON sent.user_id = u.id
+           LEFT JOIN calls ON calls.user_id = u.id
+           LEFT JOIN followups ON followups.user_id = u.id
+           LEFT JOIN cards ON cards.user_id = u.id
+          WHERE u.id IN (SELECT user_id FROM organization_members WHERE organization_id = $1)
+          ORDER BY 3 DESC, u.name`,
+        params
+      );
+
+      const dailyParams = [...params];
+      const addParam = (value) => `$${dailyParams.push(value)}`;
+      const userParam = userIdFilter ? addParam(userIdFilter) : null;
+      const funnelParam = funnelIdFilter ? addParam(funnelIdFilter) : null;
+      const firstBucket = `date_trunc('${unit}', $2::timestamp)`;
+      const lastBucket = `date_trunc('${unit}', $3::timestamp)`;
+      const brazilTime = (value) => `(${value} AT TIME ZONE 'America/Sao_Paulo')`;
+      const perBucket = (from, column, where, extra = '') => `
+           SELECT date_trunc('${unit}', ${brazilTime(column)}) AS period, COUNT(*) AS total${extra} FROM ${from}
+            WHERE ${where} AND ${column} >= ${brazilTime(firstBucket)} AND ${column} < ${brazilTime(`(${lastBucket} + interval '1 ${unit}')`)}
+            GROUP BY 1`;
+      const daily = await query(
+        `WITH chats AS (${perBucket('conversations conv', 'conv.accepted_at',
+          `conv.connection_id IN ${orgConnections}${userParam ? ` AND (conv.assigned_to = ${userParam} OR conv.accepted_by = ${userParam})` : ''}`)}
+         ), calls AS (${perBucket(`${ALL_CALLS_SQL} cl`, 'cl.created_at',
+          `cl.organization_id = $1${userParam ? ` AND cl.user_id = ${userParam}` : ''}`,
+          `, COUNT(*) FILTER (WHERE cl.origin = 'chat') AS chat, COUNT(*) FILTER (WHERE cl.origin = 'negociacao') AS negociacao, COUNT(*) FILTER (WHERE cl.origin = 'carteira') AS carteira`)}
+         ), sent AS (${perBucket('scheduled_messages sm', 'sm.sent_at',
+          `sm.connection_id IN ${orgConnections}${userParam ? ` AND sm.sender_id = ${userParam}` : ''}`)}
+         ), tasks AS (${perBucket('crm_tasks t', 't.created_at',
+          `t.organization_id = $1${userParam ? ` AND t.assigned_to = ${userParam}` : ''}${funnelParam ? ` AND t.deal_id IN (SELECT id FROM crm_deals WHERE funnel_id = ${funnelParam})` : ''}`)}
+         )
+         SELECT to_char(b.period, 'YYYY-MM-DD') AS period, COALESCE(chats.total, 0) AS chats, COALESCE(calls.total, 0) AS calls,
+                COALESCE(calls.chat, 0) AS calls_chat, COALESCE(calls.negociacao, 0) AS calls_negociacao,
+                COALESCE(calls.carteira, 0) AS calls_carteira,
+                COALESCE(sent.total, 0) AS scheduled_sent, COALESCE(tasks.total, 0) AS tasks
+           FROM generate_series(${firstBucket}, ${lastBucket}, interval '1 ${unit}') AS b(period)
+           LEFT JOIN chats ON chats.period = b.period
+           LEFT JOIN calls ON calls.period = b.period
+           LEFT JOIN sent ON sent.period = b.period
+           LEFT JOIN tasks ON tasks.period = b.period
+          ORDER BY b.period`,
+        dailyParams
+      );
+
+      const calls = await query(
         `SELECT u.id AS user_id, u.name AS user_name, COUNT(*) AS total,
                 COUNT(*) FILTER (WHERE cl.call_type = 'outgoing') AS outgoing
          FROM ${ALL_CALLS_SQL} cl
          JOIN users u ON u.id = cl.user_id
          WHERE cl.organization_id = $1
-           AND cl.created_at >= $2::date AND cl.created_at < ($3::date + interval '1 day')
+           AND cl.created_at >= ${dayStart('$2')} AND cl.created_at < ${dayEnd('$3')}
            ${userIdFilter ? 'AND cl.user_id = $4' : ''}
          GROUP BY u.id, u.name
          ORDER BY total DESC`,
         userIdFilter ? [...params, userIdFilter] : params
-      ),
-      query(
+      );
+      // Mesmo período e pessoa de cima, separado por onde a ligação foi registrada
+      const callsByOrigin = await query(
+        `SELECT cl.user_id, COALESCE(u.name, 'Sem usuário') AS user_name, cl.origin,
+                COUNT(*)::int AS total, COUNT(*) FILTER (WHERE cl.answered)::int AS answered
+           FROM ${ALL_CALLS_SQL} cl
+           LEFT JOIN users u ON u.id = cl.user_id
+          WHERE cl.organization_id = $1 AND ${inPeriod('cl.created_at')}
+            ${userIdFilter ? 'AND cl.user_id = $4' : ''}
+          GROUP BY 1, 2, 3`,
+        userIdFilter ? [...params, userIdFilter] : params
+      );
+      const scheduled = await query(
         `SELECT u.id AS user_id, u.name AS user_name,
                 COUNT(*) AS total,
                 COUNT(*) FILTER (WHERE sm.status = 'sent') AS sent,
@@ -3369,24 +3405,24 @@ router.get('/reports/operational', async (req, res) => {
                 COUNT(*) FILTER (WHERE sm.status = 'failed') AS failed
          FROM scheduled_messages sm
          LEFT JOIN users u ON u.id = sm.sender_id
-         WHERE sm.created_at >= $2::date AND sm.created_at < ($3::date + interval '1 day')
+         WHERE sm.created_at >= ${dayStart('$2')} AND sm.created_at < ${dayEnd('$3')}
            AND sm.connection_id IN (SELECT id FROM connections WHERE organization_id = $1)
          GROUP BY u.id, u.name
          ORDER BY total DESC`,
         params
-      ),
-      query(
+      );
+      const followups = await query(
         `SELECT u.id AS user_id, u.name AS user_name,
                 COUNT(*) FILTER (WHERE t.type = 'follow_up') AS followups,
                 COUNT(*) FILTER (WHERE t.type = 'follow_up' AND t.status = 'completed') AS completed
          FROM crm_tasks t
          LEFT JOIN users u ON u.id = t.assigned_to
-         WHERE t.organization_id = $1 AND t.created_at >= $2::date AND t.created_at < ($3::date + interval '1 day')
+         WHERE t.organization_id = $1 AND t.created_at >= ${dayStart('$2')} AND t.created_at < ${dayEnd('$3')}
          GROUP BY u.id, u.name
          ORDER BY followups DESC`,
         params
-      ),
-      query(
+      );
+      const byFunnel = await query(
         `SELECT f.id AS funnel_id, f.name AS funnel_name,
                 COUNT(DISTINCT d.id) AS total,
                 COUNT(DISTINCT d.id) FILTER (WHERE d.status = 'won') AS won,
@@ -3394,13 +3430,13 @@ router.get('/reports/operational', async (req, res) => {
                 COALESCE(SUM(d.value), 0) AS total_value
          FROM crm_funnels f
          LEFT JOIN crm_deals d ON d.funnel_id = f.id AND d.organization_id = $1
-           AND d.created_at >= $2::date AND d.created_at < ($3::date + interval '1 day')
+           AND d.created_at >= ${dayStart('$2')} AND d.created_at < ${dayEnd('$3')}
          WHERE f.organization_id = $1
          GROUP BY f.id, f.name
          ORDER BY total DESC`,
         params
-      ),
-      query(
+      );
+      const tasksByFunnel = await query(
         `SELECT f.id AS funnel_id, f.name AS funnel_name, t.type AS task_type,
                 COUNT(*) AS total,
                 COUNT(*) FILTER (WHERE t.status = 'completed') AS completed,
@@ -3408,37 +3444,39 @@ router.get('/reports/operational', async (req, res) => {
          FROM crm_tasks t
          JOIN crm_deals d ON d.id = t.deal_id
          JOIN crm_funnels f ON f.id = d.funnel_id
-         WHERE t.organization_id = $1 AND t.created_at >= $2::date AND t.created_at < ($3::date + interval '1 day')
+         WHERE t.organization_id = $1 AND t.created_at >= ${dayStart('$2')} AND t.created_at < ${dayEnd('$3')}
          GROUP BY f.id, f.name, t.type
          ORDER BY f.name, total DESC`,
         params
-      ),
-      query(
+      );
+      const tasksByType = await query(
         `SELECT t.type, COUNT(*) AS total,
                 COUNT(*) FILTER (WHERE t.status = 'completed') AS completed,
                 COUNT(*) FILTER (WHERE t.status = 'pending') AS pending
          FROM crm_tasks t
-         WHERE t.organization_id = $1 AND t.created_at >= $2::date AND t.created_at < ($3::date + interval '1 day')
+         WHERE t.organization_id = $1 AND t.created_at >= ${dayStart('$2')} AND t.created_at < ${dayEnd('$3')}
          GROUP BY t.type
          ORDER BY total DESC`,
         params
-      ),
-    ]);
-
-    const assignedCardsResult = await query(
+      );
+      const assignedCardsResult = await query(
       `SELECT COUNT(*)::int AS total
        FROM crm_deals
        WHERE organization_id = $1
          AND owner_id IS NOT NULL
-         AND created_at >= $2::date AND created_at < ($3::date + interval '1 day')`,
+         AND created_at >= ${dayStart('$2')} AND created_at < ${dayEnd('$3')}`,
       params
     );
+
+      return { byUser, daily, calls, callsByOrigin, scheduled, followups, byFunnel, tasksByFunnel, tasksByType, assignedCardsResult };
+    });
 
     res.json({
       period: { start_date: startDate, end_date: endDate },
       byUser: byUser.rows,
       daily: daily.rows,
       calls: calls.rows,
+      callsByOrigin: callsByOrigin.rows,
       scheduled: scheduled.rows,
       followups: followups.rows,
       byFunnel: byFunnel.rows,

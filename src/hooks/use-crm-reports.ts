@@ -116,10 +116,14 @@ export interface OperationalReport {
     day?: string;
     chats: number;
     calls: number;
+    calls_chat?: number;
+    calls_negociacao?: number;
+    calls_carteira?: number;
     scheduled_sent: number;
     tasks: number;
   }>;
   calls: Array<{ user_id: string; user_name: string; total: number; outgoing: number }>;
+  callsByOrigin?: Array<{ user_id: string | null; user_name: string; origin: 'chat' | 'negociacao' | 'carteira'; total: number; answered: number }>;
   scheduled: Array<{ user_id: string; user_name: string; total: number; sent: number; pending: number; failed: number }>;
   followups: Array<{ user_id: string; user_name: string; followups: number; completed: number }>;
   byFunnel: Array<{ funnel_id: string; funnel_name: string; total: number; won: number; open: number; total_value: number }>;
@@ -241,6 +245,10 @@ export function useDealsDetailReport(params: { startDate?: string; endDate?: str
   return useQuery({
     queryKey: ["crm-deals-detail-report", params],
     queryFn: () => api<DealsDetailReport>(`/api/crm/reports/deals-detail?${searchParams.toString()}`),
+    // Relatório pesado: não repete sozinho em erro nem ao voltar para a aba
+    retry: false,
+    refetchOnWindowFocus: false,
+    staleTime: 60_000,
   });
 }
 
@@ -261,6 +269,10 @@ export function useOperationalReport(params: {
   return useQuery({
     queryKey: ["crm-operational-report", params],
     queryFn: () => api<OperationalReport>(`/api/crm/reports/operational?${searchParams.toString()}`),
+    // Relatório pesado: não repete sozinho em erro nem ao voltar para a aba
+    retry: false,
+    refetchOnWindowFocus: false,
+    staleTime: 60_000,
   });
 }
 
