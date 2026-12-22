@@ -12,7 +12,7 @@
 import { query } from '../db.js';
 import { callAI, callAIWithTools } from './ai-caller.js';
 import { logInfo, logError } from '../logger.js';
-import { searchKnowledge } from './knowledge-processor.js';
+import { buildKnowledgePrompt } from './knowledge-processor.js';
 import * as whatsappProvider from './whatsapp-provider.js';
 import * as uazapiProvider from './uazapi-provider.js';
 import { buildAppBarberGuardrailResponse, detectAppBarberRequiredTool, getAppBarberToolResultStatus, inferAppBarberToolSource, isAppBarberToolResultFailure } from './appbarber-intent.js';
@@ -435,7 +435,7 @@ async function processMessageInternal({
       });
     } else {
       // 9. Build system prompt with RAG knowledge base
-      const systemPrompt = await buildSystemPrompt(agent, organizationId, contactName, userMessageForAI || userMessageForHistory, aiConfig);
+      const systemPrompt = await buildSystemPrompt(agent, organizationId, contactName, userMessageForAI || userMessageForHistory, history);
 
       // 10. Build messages array
       const messages = [
@@ -1149,7 +1149,7 @@ async function sendSingleAgentMessage(connection, contactPhone, text, sessionId,
 
 // ==================== SYSTEM PROMPT ====================
 
-async function buildSystemPrompt(agent, organizationId, contactName, userMessage, aiConfig) {
+async function buildSystemPrompt(agent, organizationId, contactName, userMessage, history = []) {
   let prompt = agent.system_prompt || 'Você é um assistente virtual profissional e prestativo.';
 
   // O agente se apresenta com o nome configurado (agentes globais já recebem o nome personalizado)
@@ -1197,54 +1197,8 @@ async function buildSystemPrompt(agent, organizationId, contactName, userMessage
     prompt += `\n\nTraços de personalidade: ${traits.join(', ')}`;
   }
 
-  // RAG: Search knowledge base using semantic similarity
-  if (userMessage && aiConfig?.apiKey) {
-    try {
-      const ragResults = await searchKnowledge(agent.id, 
-        typeof userMessage === 'string' ? userMessage : JSON.stringify(userMessage), 
-        { provider: aiConfig.provider, apiKey: aiConfig.apiKey }, 
-        5
-      );
-
-      logInfo('ai_agent_processor.rag_results', {
-        agentId: agent.id,
-        resultsCount: ragResults.length,
-      });
-
-      if (ragResults.length > 0) {
-        const knowledgeContext = ragResults
-          .map((r, i) => {
-            const label = r.metadata?.name ? ` (Fonte: ${r.metadata.name})` : '';
-            const sim = r.metadata?.fallback ? '' : ` [relevância: ${(r.similarity * 100).toFixed(0)}%]`;
-            return `--- Trecho ${i + 1}${label}${sim} ---\n${r.content}`;
-          })
-          .join('\n\n');
-
-        prompt += `\n\nBase de Conhecimento (use estas informações para responder quando relevante):\n${knowledgeContext}`;
-      }
-    } catch (err) {
-      logError('ai_agent_processor.rag_search_error', err);
-      // Fallback to old behavior
-      const knowledgeResult = await query(
-        `SELECT source_content FROM ai_knowledge_sources WHERE agent_id = $1 AND is_active = true ORDER BY priority DESC LIMIT 3`,
-        [agent.id]
-      );
-      if (knowledgeResult.rows.length > 0) {
-        const knowledgeContext = knowledgeResult.rows.map(k => k.source_content.substring(0, 2000)).join('\n\n');
-        prompt += `\n\nBase de Conhecimento:\n${knowledgeContext}`;
-      }
-    }
-  } else {
-    // No AI config for embeddings - use raw content (original behavior)
-    const knowledgeResult = await query(
-      `SELECT source_content, extracted_text FROM ai_knowledge_sources WHERE agent_id = $1 AND is_active = true ORDER BY priority DESC`,
-      [agent.id]
-    );
-    if (knowledgeResult.rows.length > 0) {
-      const knowledgeContext = knowledgeResult.rows.map(k => (k.extracted_text || k.source_content || '').substring(0, 2000)).join('\n\n');
-      prompt += `\n\nBase de Conhecimento:\n${knowledgeContext}`;
-    }
-  }
+  // Cérebro: trechos que respondem à mensagem do cliente
+  prompt += await buildKnowledgePrompt(agent.id, userMessage, history);
 
   // Add context about the contact
   if (contactName) {
@@ -2329,12 +2283,7 @@ async function executeCallAgent(organizationId, agentName, question) {
     const specialist = agentResult.rows[0];
     const aiConfig = await getAgentAIConfig(specialist, organizationId);
 
-    const knowledgeResult = await query(
-      `SELECT source_content FROM ai_knowledge_sources WHERE agent_id = $1 AND is_active = true ORDER BY priority DESC`,
-      [specialist.id]
-    );
-    const knowledgeContext = knowledgeResult.rows.map(k => k.source_content).join('\n\n');
-    const systemPrompt = `${specialist.system_prompt || 'Você é um assistente.'}\n\n${knowledgeContext ? `Base de conhecimento:\n${knowledgeContext}` : ''}`;
+    const systemPrompt = `${specialist.system_prompt || 'Você é um assistente.'}${await buildKnowledgePrompt(specialist.id, question)}`;
 
     const result = await callAI(aiConfig, [
       { role: 'system', content: systemPrompt },
@@ -2563,7 +2512,7 @@ export async function triggerAgentFirstMessage(agentId, conversationId) {
 
     // Build system prompt with RAG
     const aiConfig = await getAgentAIConfig(agent, organizationId);
-    const systemPrompt = await buildSystemPrompt(agent, organizationId, session.contact_name, contextMessage, aiConfig);
+    const systemPrompt = await buildSystemPrompt(agent, organizationId, session.contact_name, contextMessage);
 
     // Build messages - add STRONG instruction to continue the conversation proactively
     // This must override any "ask for name" or "greet" instructions in the agent's base prompt

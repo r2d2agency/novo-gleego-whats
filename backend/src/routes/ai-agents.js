@@ -3,7 +3,7 @@ import { authenticate } from '../middleware/auth.js';
 import { query } from '../db.js';
 import { logInfo, logError, getRecentLogs } from '../logger.js';
 import { callAI, callAIWithTools } from '../lib/ai-caller.js';
-import { processKnowledgeSource, searchKnowledge } from '../lib/knowledge-processor.js';
+import { processKnowledgeSource, searchKnowledge, buildKnowledgePrompt } from '../lib/knowledge-processor.js';
 import { buildAppBarberGuardrailResponse, detectAppBarberRequiredTool, getAppBarberToolResultStatus, inferAppBarberToolSource, isAppBarberToolResultFailure } from '../lib/appbarber-intent.js';
 import { cleanAIKey, getAgentAIConfig } from '../lib/ai-config.js';
 import { endConnectionAgentSessions } from '../lib/ai-agent-processor.js';
@@ -674,18 +674,7 @@ router.post('/:id/consult', authenticate, async (req, res) => {
       .join('\n');
 
     // Search knowledge base for relevant context
-    let knowledgeContext = '';
-    if (custom_prompt) {
-      try {
-        const knowledgeResults = await searchKnowledge(req.params.id, custom_prompt, aiConfig, 3);
-        if (knowledgeResults.length > 0) {
-          knowledgeContext = '\n\n--- Base de Conhecimento ---\n' +
-            knowledgeResults.map(r => r.content).join('\n---\n');
-        }
-      } catch (e) {
-        logError('ai_agents.consult_knowledge_error', e);
-      }
-    }
+    const knowledgeContext = custom_prompt ? await buildKnowledgePrompt(agent.id, custom_prompt) : '';
 
     // Build the system prompt for consultation
     const agentDesc = agent.description?.trim() ? `\n\n${agent.description.trim()}` : '';
@@ -2083,14 +2072,7 @@ async function executeCallAgent(organizationId, agentName, question) {
     const specialist = agentResult.rows[0];
     const specialistConfig = await getAgentAIConfig(specialist, organizationId);
 
-    // Get specialist's knowledge base
-    const knowledgeResult = await query(
-      `SELECT source_content FROM ai_knowledge_sources WHERE agent_id = $1 AND is_active = true ORDER BY priority DESC`,
-      [specialist.id]
-    );
-    const knowledgeContext = knowledgeResult.rows.map(k => k.source_content).join('\n\n');
-
-    const systemPrompt = `${specialist.system_prompt || 'Você é um assistente especialista.'}\n\n${knowledgeContext ? `Base de conhecimento:\n${knowledgeContext}` : ''}`;
+    const systemPrompt = `${specialist.system_prompt || 'Você é um assistente especialista.'}${await buildKnowledgePrompt(specialist.id, question)}`;
 
     // Call the specialist (no tools - specialists don't chain)
     const result = await callAI(specialistConfig, [
@@ -2142,21 +2124,15 @@ router.post('/:id/test', authenticate, async (req, res) => {
     // Get AI config
     const aiConfig = await getAgentAIConfig(agent, userCtx.organization_id);
 
-    // Build knowledge context
-    const knowledgeResult = await query(
-      `SELECT source_content FROM ai_knowledge_sources WHERE agent_id = $1 AND is_active = true ORDER BY priority DESC`,
-      [agent.id]
-    );
-    const knowledgeContext = knowledgeResult.rows.map(k => k.source_content).join('\n\n');
+    // Mesma busca no cérebro usada no WhatsApp
+    const knowledgeContext = await buildKnowledgePrompt(agent.id, message, history);
 
     // Build system prompt
     let systemPrompt = agent.system_prompt || 'Você é um assistente virtual profissional e prestativo.';
     if (agent.description && agent.description.trim()) {
       systemPrompt += `\n\n${agent.description.trim()}`;
     }
-     if (knowledgeContext) {
-       systemPrompt += `\n\nBase de Conhecimento (use estas informações para responder):\n${knowledgeContext}`;
-     }
+    systemPrompt += knowledgeContext;
  
      // Add explicit rules for AppBarber integration to prevent hallucinations
      if (agent.capabilities.includes('appbarber')) {
@@ -2362,7 +2338,7 @@ router.post('/:id/test', authenticate, async (req, res) => {
        tokens_used: result.tokensUsed || 0,
        model_used: result.model || aiConfig.model,
        sources_used: Array.from(new Set([
-         ...(knowledgeResult.rows.length > 0 ? ['knowledge_base'] : []),
+         ...(knowledgeContext ? ['knowledge_base'] : []),
          ...toolCallsExecuted.map(tc => tc.name),
        ])),
         reasoning: result.toolCallsExecuted?.map(tc => tc.reasoning).filter(Boolean).join('\n') || null,

@@ -114,7 +114,7 @@ export async function getOrganizationAIConfig(organizationId, preferredProvider 
     };
   }
 
-  const legacyResult = await query(
+  const legacyResult = !(await hasLegacyKeyTable()) ? { rows: [] } : await query(
     `SELECT *
        FROM organization_ai_config
       WHERE organization_id = $1
@@ -221,4 +221,13 @@ export async function getAgentAIConfig(agent, organizationId) {
   throw new Error(
     `Nenhuma chave de API válida configurada. Configure a chave da organização em Ajustes → IA ou informe uma chave específica no agente.${detail}`
   );
+}
+
+// Tabela antiga de chaves: só existe em algumas instalações
+let legacyKeyTable = null;
+export async function hasLegacyKeyTable() {
+  if (legacyKeyTable === null) {
+    legacyKeyTable = Boolean((await query(`SELECT to_regclass('organization_ai_config') IS NOT NULL AS ok`)).rows[0]?.ok);
+  }
+  return legacyKeyTable;
 }
