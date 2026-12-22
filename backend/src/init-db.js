@@ -1115,7 +1115,7 @@ ON CONFLICT (key) DO NOTHING;
 `;
 
 // ============================================
-// STEP 11: INDEXES (last step, non-critical)
+// STEP 11: INDEXES (criados em segundo plano por createIndexes, um a um)
 // ============================================
 const step11Indexes = `
 CREATE INDEX IF NOT EXISTS idx_connections_user_id ON connections(user_id);
@@ -1158,7 +1158,7 @@ CREATE INDEX IF NOT EXISTS idx_chat_contacts_phone ON chat_contacts(phone);
 
 -- Chat list performance (group/chat tab switching)
 CREATE INDEX IF NOT EXISTS idx_chat_messages_conv_ts ON chat_messages(conversation_id, timestamp DESC);
-CREATE INDEX IF NOT EXISTS idx_conversations_org_last ON conversations(organization_id, last_message_at DESC);
+CREATE INDEX IF NOT EXISTS idx_conversations_conn_last ON conversations(connection_id, last_message_at DESC);
 CREATE INDEX IF NOT EXISTS idx_conv_tag_links_conv ON conversation_tag_links(conversation_id);
 `;
 
@@ -4215,7 +4215,6 @@ const migrationSteps = [
   { name: 'Asaas Integration', sql: step8Asaas, critical: false },
   { name: 'Chat System', sql: step9Chat, critical: false },
   { name: 'System Settings', sql: step10Settings, critical: false },
-  { name: 'Indexes', sql: step11Indexes, critical: false },
   { name: 'Attendance Status', sql: step12Attendance, critical: false },
   { name: 'Departments / Queues', sql: step17Departments, critical: false },
   { name: 'Departments Conversations Link', sql: step17bDepartmentConversations, critical: false },
@@ -4549,7 +4548,55 @@ async function coreTablesExist() {
 }
 
 /** Situação da preparação do banco, para o /ready (sem detalhes do banco) */
-export const initStatus = { state: 'starting', step: null, failed: [] };
+export const initStatus = { state: 'starting', step: null, failed: [], indexes: { state: 'pending', failed: [] } };
+
+/**
+ * Cria os índices que faltam, um de cada vez e com CONCURRENTLY: não trava as mensagens enquanto
+ * cria, e um índice com erro não derruba os outros. Roda com o sistema já no ar.
+ */
+export async function createIndexes() {
+  const status = initStatus.indexes;
+  status.state = 'running';
+  status.failed = [];
+  let client;
+  try {
+    client = await pool.connect();
+    // Índice em tabela grande pode passar do limite de tempo normal das consultas
+    const run = (text) => client.query({ text, query_timeout: 60 * 60 * 1000 });
+    await run('SET statement_timeout = 0');
+    await run("SET lock_timeout = '5min'");
+
+    // Só um servidor por vez (na implantação, o antigo e o novo convivem por um instante)
+    const lock = await run('SELECT pg_try_advisory_lock(738211) AS ok');
+    if (!lock.rows[0].ok) {
+      status.state = 'skipped';
+      return;
+    }
+
+    for (const [sql, name] of step11Indexes.matchAll(/CREATE (?:UNIQUE )?INDEX IF NOT EXISTS (\w+)[^;]*/g)) {
+      // Criação interrompida deixa um índice inválido, que o IF NOT EXISTS daria como pronto
+      const dropInvalid = async () => {
+        const r = await run(`SELECT 1 FROM pg_index WHERE indexrelid = to_regclass('public.${name}') AND NOT indisvalid`);
+        if (r.rows.length) await run(`DROP INDEX CONCURRENTLY IF EXISTS public.${name}`);
+      };
+      try {
+        await dropInvalid();
+        await run(sql.replace('INDEX IF NOT EXISTS', 'INDEX CONCURRENTLY IF NOT EXISTS'));
+      } catch (error) {
+        console.error(`  ⚠️ Índice ${name}: ${error.message}`);
+        status.failed.push({ index: name, code: error.code || null });
+        await dropInvalid().catch(() => {});
+      }
+    }
+    status.state = status.failed.length ? 'degraded' : 'ok';
+    console.log(`📇 Índices: ${status.state}`);
+  } catch (error) {
+    status.state = 'failed';
+    console.error('⚠️ Não foi possível criar os índices:', error.message);
+  } finally {
+    client?.release(true); // descarta a conexão: ela ficou sem limite de tempo e com a trava
+  }
+}
 
 export async function initDatabase() {
   initStatus.state = 'running';
