@@ -53,7 +53,7 @@ const ALL_CAPABILITIES: { id: AgentCapability; label: string; description: strin
   { id: 'generate_content', label: 'Gerar Conteúdo', description: 'Cria rascunhos de emails e mensagens' },
   { id: 'summarize_history', label: 'Resumir Histórico', description: 'Resume interações anteriores com o cliente' },
   { id: 'qualify_leads', label: 'Qualificar Leads', description: 'Scoring automático baseado em dados' },
-  { id: 'call_agent', label: 'Chamar Outro Agente', description: 'Consulta outro agente especialista para informações' },
+  { id: 'call_agent', label: 'Consultar Agentes Especialistas', description: 'Pergunta a outros agentes, que você escolhe, antes de responder ao cliente' },
   { id: 'appbarber', label: 'AppBarber (Agendamento)', description: 'Integra com AppBarber para consultar serviços, horários e agendar clientes' },
 ];
 
@@ -319,7 +319,11 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
       ...prev,
       capabilities: prev.capabilities.includes(cap)
         ? prev.capabilities.filter(c => c !== cap)
-        : [...prev.capabilities, cap]
+        : [...prev.capabilities, cap],
+      // Ao ligar, já abre a lista para escolher quem ele pode consultar
+      ...(cap === 'call_agent' && !prev.capabilities.includes(cap)
+        ? { call_agent_config: { ...prev.call_agent_config, allow_all: false } }
+        : {}),
     }));
   };
 
@@ -661,13 +665,13 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
                   <div className="mt-4 space-y-3 border-t pt-4">
                     <div className="flex items-center gap-2">
                       <Brain className="h-4 w-4 text-primary" />
-                      <h4 className="font-medium text-sm">Configuração: Chamar Outro Agente</h4>
+                      <h4 className="font-medium text-sm">Agentes que ele pode consultar</h4>
                     </div>
 
                     <div className="flex items-center justify-between p-3 rounded-lg border">
                       <div>
                         <p className="font-medium text-sm">Permitir todos os agentes</p>
-                        <p className="text-xs text-muted-foreground">A IA decide automaticamente qual agente consultar</p>
+                        <p className="text-xs text-muted-foreground">Inclui os que você criar depois. Desligue para escolher um por um</p>
                       </div>
                       <Switch
                         checked={formData.call_agent_config.allow_all ?? true}
@@ -680,10 +684,10 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
 
                     {!formData.call_agent_config.allow_all && (
                       <div className="space-y-2">
-                        <p className="text-xs text-muted-foreground">Selecione quais agentes podem ser consultados e defina quando:</p>
+                        <p className="text-xs text-muted-foreground">Ligue os especialistas e diga quando consultar cada um. O cliente continua falando só com este agente.</p>
                         {availableAgents.length === 0 ? (
                           <p className="text-xs text-muted-foreground italic p-3 border rounded-lg">
-                            Nenhum outro agente disponível. Crie mais agentes para usar esta funcionalidade.
+                            Nenhum outro agente criado. Crie um agente para cada assunto, por exemplo Financeiro ou Suporte, e volte aqui.
                           </p>
                         ) : (
                           availableAgents.map((ag) => {
@@ -693,7 +697,12 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
                               <div key={ag.id} className={`rounded-lg border p-3 space-y-2 transition-colors ${isSelected ? 'border-primary bg-primary/5' : ''}`}>
                                 <div className="flex items-center justify-between">
                                   <div className="flex-1 min-w-0">
-                                    <p className="font-medium text-sm">{ag.name}</p>
+                                    <p className="font-medium text-sm">
+                                      {ag.name}
+                                      {ag.is_active === false && (
+                                        <span className="ml-2 text-xs font-normal text-destructive">Desligado: ative para poder ser consultado</span>
+                                      )}
+                                    </p>
                                     <p className="text-xs text-muted-foreground truncate">{ag.description || 'Sem descrição'}</p>
                                   </div>
                                   <Switch
@@ -720,6 +729,9 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
                               </div>
                             );
                           })
+                        )}
+                        {availableAgents.length > 0 && !availableAgents.some(a => (formData.call_agent_config.allowed_agent_ids || []).includes(a.id)) && (
+                          <p className="text-xs text-destructive">Nenhum especialista ligado: este agente não vai consultar ninguém.</p>
                         )}
                       </div>
                     )}

@@ -186,7 +186,7 @@ export default function AgentesIA() {
       generate_content: 'Gerar Conteúdo',
       summarize_history: 'Resumir',
       qualify_leads: 'Qualificar',
-      call_agent: 'Chamar Agente',
+      call_agent: 'Especialistas',
     };
     return labels[cap] || cap;
   };

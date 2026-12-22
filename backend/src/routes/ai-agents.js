@@ -6,6 +6,7 @@ import { callAI, callAIWithTools } from '../lib/ai-caller.js';
 import { processKnowledgeSource, searchKnowledge, buildKnowledgePrompt } from '../lib/knowledge-processor.js';
 import { buildAppBarberGuardrailResponse, detectAppBarberRequiredTool, getAppBarberToolResultStatus, inferAppBarberToolSource, isAppBarberToolResultFailure } from '../lib/appbarber-intent.js';
 import { cleanAIKey, getAgentAIConfig } from '../lib/ai-config.js';
+import { getSpecialists, buildSpecialistsPrompt, buildSpecialistTool, consultSpecialist } from '../lib/specialist-agents.js';
 import { endConnectionAgentSessions } from '../lib/ai-agent-processor.js';
 import { getAgentReport } from '../lib/ai-agent-report.js';
 
@@ -854,36 +855,6 @@ router.get('/stats/report', authenticate, async (req, res) => {
 });
 
 // ==================== PROCESSAR MENSAGEM (TEST & PRODUÇÃO) ====================
-
-/**
- * Build the call_agent tool definition for OpenAI/Gemini
- */
-function buildCallAgentTool(availableAgents) {
-  const agentNames = availableAgents.map(a => a.name);
-  const agentDescriptions = availableAgents.map(a => `- ${a.name}: ${a.description || a.system_prompt?.substring(0, 100) || 'Agente especialista'}`).join('\n');
-
-  return {
-    type: 'function',
-    function: {
-      name: 'consult_specialist_agent',
-      description: `Consulta outro agente especialista da equipe para obter informações sobre um assunto específico. Agentes disponíveis:\n${agentDescriptions}`,
-      parameters: {
-        type: 'object',
-        properties: {
-          agent_name: {
-            type: 'string',
-            description: `Nome do agente a consultar. Opções: ${agentNames.join(', ')}`,
-          },
-          question: {
-            type: 'string',
-            description: 'A pergunta ou contexto a enviar para o agente especialista',
-          },
-        },
-        required: ['agent_name', 'question'],
-      },
-    },
-  };
-}
 
 // ==================== TOOL: CREATE DEAL ====================
 
@@ -2057,45 +2028,6 @@ async function executeAppBarberTool(toolName, args, agent) {
 }
 
 
-async function executeCallAgent(organizationId, agentName, question) {
-  try {
-    // Find the specialist agent
-    const agentResult = await query(
-      `SELECT * FROM ai_agents WHERE organization_id = $1 AND name ILIKE $2 AND is_active = true LIMIT 1`,
-      [organizationId, `%${agentName}%`]
-    );
-
-    if (agentResult.rows.length === 0) {
-      return `Agente "${agentName}" não encontrado ou está inativo.`;
-    }
-
-    const specialist = agentResult.rows[0];
-    const specialistConfig = await getAgentAIConfig(specialist, organizationId);
-
-    const systemPrompt = `${specialist.system_prompt || 'Você é um assistente especialista.'}${await buildKnowledgePrompt(specialist.id, question)}`;
-
-    // Call the specialist (no tools - specialists don't chain)
-    const result = await callAI(specialistConfig, [
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: question },
-    ], {
-      temperature: specialist.temperature || 0.7,
-      maxTokens: specialist.max_tokens || 1000,
-    });
-
-    logInfo('ai_agents.call_agent_executed', {
-      specialist: specialist.name,
-      question: question.substring(0, 100),
-      tokensUsed: result.tokensUsed,
-    });
-
-    return result.content || 'O agente especialista não retornou uma resposta.';
-  } catch (error) {
-    logError('ai_agents.call_agent_error', error);
-    return `Erro ao consultar agente "${agentName}": ${error.message}`;
-  }
-}
-
 // Test agent chat endpoint
 router.post('/:id/test', authenticate, async (req, res) => {
   try {
@@ -2133,6 +2065,8 @@ router.post('/:id/test', authenticate, async (req, res) => {
       systemPrompt += `\n\n${agent.description.trim()}`;
     }
     systemPrompt += knowledgeContext;
+    const specialists = await getSpecialists(agent, userCtx.organization_id);
+    systemPrompt += buildSpecialistsPrompt(specialists);
  
      // Add explicit rules for AppBarber integration to prevent hallucinations
      if (agent.capabilities.includes('appbarber')) {
@@ -2157,40 +2091,8 @@ router.post('/:id/test', authenticate, async (req, res) => {
     // Check capabilities and build tools
     let tools = [];
 
-    // CALL_AGENT tool
-    if (capabilities.includes('call_agent')) {
-      const callConfig = typeof agent.call_agent_config === 'string' 
-        ? JSON.parse(agent.call_agent_config || '{}') 
-        : (agent.call_agent_config || {});
-      
-      let agentFilter = `organization_id = $1 AND id != $2 AND is_active = true`;
-      const params = [userCtx.organization_id, agent.id];
-
-      if (!callConfig.allow_all && callConfig.allowed_agent_ids && callConfig.allowed_agent_ids.length > 0) {
-        agentFilter += ` AND id = ANY($3)`;
-        params.push(callConfig.allowed_agent_ids);
-      }
-
-      const otherAgentsResult = await query(
-        `SELECT id, name, description, system_prompt FROM ai_agents WHERE ${agentFilter}`,
-        params
-      );
-
-      if (otherAgentsResult.rows.length > 0) {
-        const rules = callConfig.rules || [];
-        let toolAgents = otherAgentsResult.rows;
-        if (rules.length > 0) {
-          toolAgents = toolAgents.map(a => {
-            const rule = rules.find(r => r.agent_id === a.id);
-            if (rule && rule.topic_description) {
-              return { ...a, description: `${a.description || ''} | Consultar quando: ${rule.topic_description}` };
-            }
-            return a;
-          });
-        }
-        tools.push(buildCallAgentTool(toolAgents));
-      }
-    }
+    // Agentes especialistas
+    if (specialists.length > 0) tools.push(buildSpecialistTool(specialists));
 
     // CREATE_DEALS tool
     if (capabilities.includes('create_deals')) {
@@ -2265,7 +2167,7 @@ router.post('/:id/test', authenticate, async (req, res) => {
       const toolExecutor = async (toolName, args) => {
         switch (toolName) {
           case 'consult_specialist_agent':
-            return await executeCallAgent(userCtx.organization_id, args.agent_name, args.question);
+            return await consultSpecialist(agent, userCtx.organization_id, args);
           case 'create_deal':
             return await executeCreateDeal(userCtx.organization_id, userCtx.id, args);
           case 'manage_tasks':

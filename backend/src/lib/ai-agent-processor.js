@@ -18,6 +18,7 @@ import * as uazapiProvider from './uazapi-provider.js';
 import { buildAppBarberGuardrailResponse, detectAppBarberRequiredTool, getAppBarberToolResultStatus, inferAppBarberToolSource, isAppBarberToolResultFailure } from './appbarber-intent.js';
 import { normalizeBrazilDateTime } from './timezone.js';
 import { getAgentAIConfig } from './ai-config.js';
+import { getSpecialists, buildSpecialistsPrompt, buildSpecialistTool, consultSpecialist } from './specialist-agents.js';
 import { isRegularLinkInSchedule, isGlobalActivationInSchedule } from './agent-schedule.js';
 import { setLocalTypingStatus } from '../routes/evolution.js';
 
@@ -1199,6 +1200,7 @@ async function buildSystemPrompt(agent, organizationId, contactName, userMessage
 
   // Cérebro: trechos que respondem à mensagem do cliente
   prompt += await buildKnowledgePrompt(agent.id, userMessage, history);
+  prompt += buildSpecialistsPrompt(await getSpecialists(agent, organizationId));
 
   // Add context about the contact
   if (contactName) {
@@ -1365,27 +1367,8 @@ async function buildToolsForAgent(agent, capabilities, organizationId) {
      tools.push(buildAppBarberHistoryTool());
    }
 
-  if (capabilities.includes('call_agent')) {
-    const callConfig = typeof agent.call_agent_config === 'string'
-      ? JSON.parse(agent.call_agent_config || '{}')
-      : (agent.call_agent_config || {});
-
-    let agentFilter = `organization_id = $1 AND id != $2 AND is_active = true`;
-    const params = [organizationId, agent.id];
-    if (!callConfig.allow_all && callConfig.allowed_agent_ids?.length > 0) {
-      agentFilter += ` AND id = ANY($3)`;
-      params.push(callConfig.allowed_agent_ids);
-    }
-
-    const otherAgentsResult = await query(
-      `SELECT id, name, description, system_prompt FROM ai_agents WHERE ${agentFilter}`,
-      params
-    );
-
-    if (otherAgentsResult.rows.length > 0) {
-      tools.push(buildCallAgentTool(otherAgentsResult.rows));
-    }
-  }
+  const specialists = await getSpecialists(agent, organizationId);
+  if (specialists.length > 0) tools.push(buildSpecialistTool(specialists));
 
   // Always allow transfer to human if requested by capabilities or if it's a core function
   if (capabilities.includes('respond_messages')) {
@@ -1583,25 +1566,6 @@ function buildGenerateContentTool() {
           tone: { type: 'string', enum: ['formal', 'informal', 'professional', 'friendly', 'persuasive'] },
         },
         required: ['content_type', 'title', 'content'],
-      },
-    },
-  };
-}
-
-function buildCallAgentTool(availableAgents) {
-  const agentDescriptions = availableAgents.map(a => `- ${a.name}: ${a.description || 'Agente especialista'}`).join('\n');
-  return {
-    type: 'function',
-    function: {
-      name: 'consult_specialist_agent',
-      description: `Consulta outro agente especialista.\n${agentDescriptions}`,
-      parameters: {
-        type: 'object',
-        properties: {
-          agent_name: { type: 'string' },
-          question: { type: 'string' },
-        },
-        required: ['agent_name', 'question'],
       },
     },
   };
@@ -1987,7 +1951,7 @@ function createToolExecutor(organizationId, userId, agent, session, connection, 
       case 'generate_content':
         return executeGenerateContent(args);
       case 'consult_specialist_agent':
-        return executeCallAgent(organizationId, args.agent_name, args.question);
+        return consultSpecialist(agent, organizationId, args);
       case 'appbarber_professionals':
       case 'appbarber_services':
       case 'appbarber_payment_types':
@@ -2270,30 +2234,6 @@ async function executeGenerateContent(args) {
     content: args.content,
     tone: args.tone || 'professional',
   });
-}
-
-async function executeCallAgent(organizationId, agentName, question) {
-  try {
-    const agentResult = await query(
-      `SELECT * FROM ai_agents WHERE organization_id = $1 AND name ILIKE $2 AND is_active = true LIMIT 1`,
-      [organizationId, `%${agentName}%`]
-    );
-    if (agentResult.rows.length === 0) return `Agente "${agentName}" não encontrado.`;
-
-    const specialist = agentResult.rows[0];
-    const aiConfig = await getAgentAIConfig(specialist, organizationId);
-
-    const systemPrompt = `${specialist.system_prompt || 'Você é um assistente.'}${await buildKnowledgePrompt(specialist.id, question)}`;
-
-    const result = await callAI(aiConfig, [
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: question },
-    ], { temperature: specialist.temperature || 0.7, maxTokens: specialist.max_tokens || 1000 });
-
-    return result.content || 'Sem resposta do especialista.';
-  } catch (error) {
-    return `Erro ao consultar agente: ${error.message}`;
-  }
 }
 
 // ==================== WORK SCHEDULE HELPERS ====================
