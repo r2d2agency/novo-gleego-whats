@@ -24,7 +24,7 @@ import { ptBR } from "date-fns/locale";
 import { useEffect } from "react";
 import { cn } from "@/lib/utils";
 import { ScheduledMessage } from "@/hooks/use-chat";
-import { useUpload } from "@/hooks/use-upload";
+import { useUpload, withFilename } from "@/hooks/use-upload";
 import { toast } from "sonner";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { api } from "@/lib/api";
@@ -132,7 +132,7 @@ export function ScheduleMessageDialog({
           setAttachments((prev) => [
             ...prev,
             {
-              url,
+              url: isImage ? url : withFilename(url, file.name),
               mimetype: file.type,
               type: isImage ? "image" : "document",
               preview,

@@ -129,7 +129,7 @@ interface ChatAreaProps {
   isAdmin?: boolean;
   userRole?: string;
   onSyncHistory?: (days: number) => Promise<void>;
-  onSendMessage: (content: string, type?: string, mediaUrl?: string, quotedMessageId?: string, mediaMimetype?: string, duration?: number) => Promise<void>;
+  onSendMessage: (content: string, type?: string, mediaUrl?: string, quotedMessageId?: string, mediaMimetype?: string, duration?: number, filename?: string) => Promise<void>;
   onForwardMessage?: (targetConversationId: string, message: ChatMessage) => Promise<void>;
   onLoadMore: () => void;
   hasMore: boolean;
@@ -663,7 +663,7 @@ export function ChatArea({
     const s = value.trim(); if (!s || s.length > 160) return false;
     // Check if it's a bracketed filename like [Documento: name.pdf] or [name.pdf]
     if (/^\[(?:Documento:\s*)?[^\]]+\.[a-z0-9]{2,6}\]$/i.test(s)) return true;
-    return /\.(pdf|doc|docx|xls|xlsx|ppt|pptx|txt|csv|zip|rar|7z|jpg|jpeg|png|gif|webp|mp3|ogg|wav|m4a|mp4|webm|mov)$/i.test(s);
+    return /\.(pdf|doc|docx|xls|xlsx|xlsm|ods|odt|ppt|pptx|xml|ofx|json|dwg|dxf|psd|ai|cdr|eps|svg|apk|txt|csv|zip|rar|7z|jpg|jpeg|png|gif|webp|mp3|ogg|wav|m4a|mp4|webm|mov)$/i.test(s);
   };
 
   const getDocumentDisplayName = (msg: ChatMessage, resolvedUrl?: string | null) => {
@@ -757,7 +757,7 @@ export function ChatArea({
             // Use the mimetype the backend actually saved (video/audio may get
             // re-encoded server-side for WhatsApp compatibility - e.g. .mov/.webm to
             // .mp4), not the original file's type, or the provider may reject it.
-            await onSendMessage(content, type, uploaded.url, undefined, uploaded.mimetype);
+            await onSendMessage(content, type, uploaded.url, undefined, uploaded.mimetype, undefined, type === 'document' ? file.name : undefined);
             successCount++;
           } catch (sendError) {
             const msg = sendError instanceof Error ? sendError.message : 'Erro desconhecido';

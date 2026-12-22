@@ -672,7 +672,8 @@ const Chat = () => {
     mediaUrl?: string,
     quotedMessageId?: string,
     mediaMimetype?: string,
-    duration?: number
+    duration?: number,
+    filename?: string
   ) => {
     if (!selectedConversation) return;
 
@@ -685,6 +686,7 @@ const Chat = () => {
         media_mimetype: mediaMimetype,
         quoted_message_id: quotedMessageId,
         duration,
+        filename,
       });
       
       setMessages(prev => dedupeMessages([...prev, newMessage]));

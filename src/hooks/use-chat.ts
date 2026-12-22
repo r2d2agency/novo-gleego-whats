@@ -423,6 +423,7 @@ export const useChat = () => {
     quoted_message_id?: string;
     is_forwarded?: boolean;
     duration?: number;
+    filename?: string;
   }): Promise<ChatMessage> => {
     const data = await api<ChatMessage>(`/api/chat/conversations/${conversationId}/messages`, {
       method: 'POST',

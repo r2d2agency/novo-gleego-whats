@@ -122,3 +122,7 @@ export function useUpload() {
     resetProgress,
   };
 }
+
+/** Guarda o nome original no link do arquivo, para o envio não usar o código do servidor */
+export const withFilename = (url: string, name: string) =>
+  `${url}${url.includes("?") ? "&" : "?"}filename=${encodeURIComponent(name)}`;

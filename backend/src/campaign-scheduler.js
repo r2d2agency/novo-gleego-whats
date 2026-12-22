@@ -125,7 +125,8 @@ async function sendWhatsAppMessage(connection, phone, messageItems, contact) {
           remoteJid,
           processedContent,
           item.type,
-          mediaUrl
+          mediaUrl,
+          item.fileName || null
         );
       }
 

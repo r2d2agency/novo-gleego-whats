@@ -881,7 +881,7 @@ router.post('/:connectionId/test', authenticate, async (req, res) => {
     if (mediaUrl) {
       // Determine message type based on mediaType
       const msgType = mediaType || 'document';
-      result = await whatsappProvider.sendMessage(connection, formattedPhone, message || fileName || '', msgType, mediaUrl);
+      result = await whatsappProvider.sendMessage(connection, formattedPhone, message || (msgType === 'document' ? '' : fileName) || '', msgType, mediaUrl, fileName || null);
     } else if (message) {
       // Send text message using unified provider
       result = await whatsappProvider.sendMessage(connection, formattedPhone, message, 'text', null);

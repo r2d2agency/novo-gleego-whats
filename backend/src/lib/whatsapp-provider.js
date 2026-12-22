@@ -209,6 +209,7 @@ import * as uazapiProvider from './uazapi-provider.js';
 import { saveUazapiMedia } from './uazapi-media.js';
 import { logError, logInfo, logWarn } from '../logger.js';
 import { sendInboxMessage, isInboxProvider } from './meta-inbox.js';
+import { resolveDocument } from './document-name.js';
 
 
 const globalWapiTokenCache = {
@@ -552,6 +553,16 @@ export async function sendMessage(connection, phone, content, messageType, media
     phone_preview: phone ? String(phone).substring(0, 15) : null,
   });
 
+  if (messageType === 'document' && mediaUrl) {
+    const doc = resolveDocument({ content, mediaUrl, filename });
+    mediaUrl = doc.url;
+    filename = doc.filename;
+    // A W-API não recebe legenda em documento e o direct não recebe nome:
+    // neles o texto segue como antes
+    if (provider === 'wapi') content = doc.caption || doc.filename;
+    else if (provider !== 'meta_inbox') content = doc.caption;
+  }
+
   if (provider === 'uazapi') {
     try {
       const result = await uazapiProvider.sendMessage(
@@ -593,7 +604,7 @@ export async function sendMessage(connection, phone, content, messageType, media
   }
 
   if (provider === 'meta') {
-    return sendMetaMessage(connection, phone, content, messageType, mediaUrl);
+    return sendMetaMessage(connection, phone, content, messageType, mediaUrl, filename);
   }
 
   if (provider === 'meta_inbox') {
@@ -683,6 +694,7 @@ export async function sendMessage(connection, phone, content, messageType, media
       if (content) {
         body.caption = content;
       }
+      if (messageType === 'document' && filename) body.fileName = filename;
     }
 
     const response = await fetch(`${connection.api_url}${endpoint}`, {
@@ -801,7 +813,7 @@ export async function sendPresenceComposing(connection, contactPhone) {
 /**
  * Send message via Meta Cloud API
  */
-async function sendMetaMessage(connection, phone, content, messageType, mediaUrl) {
+async function sendMetaMessage(connection, phone, content, messageType, mediaUrl, documentName = null) {
   try {
     const token = connection.meta_token;
     const phoneNumberId = connection.meta_phone_number_id;
@@ -871,7 +883,11 @@ async function sendMetaMessage(connection, phone, content, messageType, mediaUrl
         messaging_product: 'whatsapp',
         to: cleanPhone,
         type: 'document',
-        document: mediaId ? { id: mediaId, ...(content ? { filename: content } : {}) } : { link: mediaUrl, ...(content ? { filename: content } : {}) },
+        document: {
+          ...(mediaId ? { id: mediaId } : { link: mediaUrl }),
+          ...(documentName ? { filename: documentName } : {}),
+          ...(content ? { caption: content } : {}),
+        },
       };
     } else if (messageType === 'contact') {
       // Meta Cloud API: type 'contacts' (array)
