@@ -17,6 +17,7 @@ import {
   TaskBoard, TaskBoardColumn,
 } from "@/hooks/use-task-boards";
 import { TaskKanbanBoard } from "@/components/tasks/TaskKanbanBoard";
+import { TaskBoardPicker } from "@/components/tasks/TaskBoardPicker";
 import { TaskCardDetailDialog } from "@/components/tasks/TaskCardDetailDialog";
 import { ChecklistTemplateManager } from "@/components/tasks/ChecklistTemplateManager";
 import { ClientPortalDialog } from "@/components/tasks/ClientPortalDialog";
@@ -41,6 +42,8 @@ interface OrgMember {
   role: string;
   is_active?: boolean;
 }
+
+const LAST_BOARD_KEY = "tarefas:ultimo-quadro";
 
 export default function TarefasKanban() {
   const { user, modulesEnabled } = useAuth();
@@ -96,12 +99,18 @@ export default function TarefasKanban() {
     }
   }, [boardsLoading, boards]);
 
-  // Auto-select first board
+  // Abre no último quadro usado; sem ele, no primeiro
   useEffect(() => {
     if (boards?.length && !selectedBoardId) {
-      setSelectedBoardId(boards[0].id);
+      const last = localStorage.getItem(LAST_BOARD_KEY);
+      setSelectedBoardId((boards.find(b => b.id === last) || boards[0]).id);
     }
   }, [boards, selectedBoardId]);
+
+  const selectBoard = (id: string) => {
+    setSelectedBoardId(id);
+    localStorage.setItem(LAST_BOARD_KEY, id);
+  };
 
   const selectedBoard = boards?.find(b => b.id === selectedBoardId);
   const { data: columns, isLoading: colsLoading } = useTaskBoardColumns(selectedBoardId);
@@ -319,39 +328,20 @@ export default function TarefasKanban() {
           )}
         </div>
 
-        {/* Board Tabs */}
-        <div className="border-b px-4 flex items-center gap-2 overflow-x-auto">
+        {/* Quadro */}
+        <div className="border-b px-4 py-2 flex flex-wrap items-center gap-2">
           {myPosts.length > 0 && (
             <Button variant="outline" size="sm" className="h-7 shrink-0 gap-1.5 text-xs" onClick={() => setShowMyPosts(true)} title="Posts de Social Mídia com você">
               <Instagram className="h-3.5 w-3.5" />Minhas artes
               <Badge className="h-4 px-1.5 text-[10px]">{myPosts.length}</Badge>
             </Button>
           )}
-          <ScrollArea className="flex-1">
-            <div className="flex items-center gap-1 py-2">
-              {boards?.map(board => (
-                <Button
-                  key={board.id}
-                  variant={selectedBoardId === board.id ? "default" : "ghost"}
-                  size="sm"
-                  onClick={() => setSelectedBoardId(board.id)}
-                  className="whitespace-nowrap gap-2 shrink-0"
-                >
-                  {board.is_global ? <LayoutGrid className="h-3 w-3" /> : <Kanban className="h-3 w-3" />}
-                  {board.name}
-                  {!board.is_global && board.created_by !== user?.id && (
-                    <span className="text-[10px] opacity-70">({board.creator_name?.split(' ')[0]})</span>
-                  )}
-                  <Badge variant="secondary" className="text-xs ml-1">{board.card_count || 0}</Badge>
-                </Button>
-              ))}
-              <Button variant="ghost" size="sm" onClick={() => setShowNewBoard(true)} className="shrink-0">
-                <Plus className="h-4 w-4" />
-              </Button>
-            </div>
-          </ScrollArea>
+          <TaskBoardPicker
+            boards={boards || []} selectedId={selectedBoardId} currentUserId={user?.id}
+            onSelect={selectBoard} onCreate={() => setShowNewBoard(true)}
+          />
           {selectedBoard && (
-            <div className="flex items-center gap-1 ml-2">
+            <div className="flex items-center gap-1 sm:ml-auto">
               <Button
                 variant={selectedBoard.client_portal_enabled ? "secondary" : "ghost"} size="sm" className="h-7 gap-1.5 text-xs"
                 onClick={() => setShowClientPortal(true)}
