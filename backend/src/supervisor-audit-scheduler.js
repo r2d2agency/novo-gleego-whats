@@ -1,5 +1,6 @@
 import { query } from './db.js';
 import { logInfo, logError } from './logger.js';
+import { MONITORED_CONVERSATIONS_SQL } from './lib/supervisor-conversations.js';
 
 export async function executeDailyAudit(organizationId = null) {
   logInfo(`[Supervisor] Starting daily audit${organizationId ? ` for org ${organizationId}` : ''}...`);
@@ -52,22 +53,11 @@ export async function executeDailyAudit(organizationId = null) {
     // 2. Process Conversations (for tag-based monitoring even without CRM deals)
     let processedConversations = 0;
     if (monitoredTags.length > 0) {
-      const convs = await query(`
-        SELECT c.*, s.new_lead_sla_minutes, s.no_response_sla_days
-        FROM conversations c
-        JOIN supervisor_settings s ON s.organization_id = c.organization_id
-        WHERE c.organization_id = $1 
-          AND c.tags && $2
-          AND c.is_archived = false
-      `, [organizationId, monitoredTags]);
+      const convs = await query(MONITORED_CONVERSATIONS_SQL, [organizationId, monitoredTags]);
 
       processedConversations = convs.rows.length;
 
       for (const conv of convs.rows) {
-        // Skip if this conversation is already linked to a deal we just processed
-        const isLinkedToDeal = deals.rows.some(d => d.contact_phone === conv.contact_phone || d.jid === conv.remote_jid);
-        if (isLinkedToDeal) continue;
-
         const findings = analyzeConversationEngagement(conv, settings);
         
         for (const finding of findings) {

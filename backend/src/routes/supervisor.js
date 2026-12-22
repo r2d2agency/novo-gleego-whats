@@ -2,6 +2,7 @@ import express from 'express';
 import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
 import { logInfo, logError } from '../logger.js';
+import { MONITORED_CONVERSATIONS_SQL } from '../lib/supervisor-conversations.js';
 
 const router = express.Router();
 router.use(authenticate);
@@ -16,6 +17,21 @@ async function getUserOrg(userId) {
     [userId]
   );
   return result.rows[0];
+}
+
+// Prazos sempre numéricos: eles entram no texto do SQL
+function slaNumbers(source = {}) {
+  const num = (value, fallback) => {
+    const n = Number(value);
+    return value != null && value !== '' && Number.isFinite(n) && n >= 0 && n <= 100000 ? n : fallback;
+  };
+  return {
+    new_lead_sla_minutes: num(source.new_lead_sla_minutes, 30),
+    no_followup_sla_hours: num(source.no_followup_sla_hours, 24),
+    no_response_sla_days: num(source.no_response_sla_days, 2),
+    proposal_sla_hours: num(source.proposal_sla_hours, 4),
+    payment_sla_days: num(source.payment_sla_days, 3),
+  };
 }
 
 // Get Supervisor Stats
@@ -115,21 +131,14 @@ router.get('/semaphore', async (req, res) => {
       `SELECT * FROM supervisor_settings WHERE organization_id = $1`,
       [org.organization_id]
     );
-    const settings = (settingsResult.rows && settingsResult.rows[0]) || {
-      new_lead_sla_minutes: 30,
-      no_followup_sla_hours: 24,
-      no_response_sla_days: 2,
-      monitored_funnels: null
-    };
-
+    const saved = settingsResult.rows?.[0] || {};
+    const settings = slaNumbers(saved);
+    const queryParams = [org.organization_id, saved.monitored_tags || []];
 
     let monitoredFunnelsClause = '';
-    const semaphoreParams = [org.organization_id];
-    
-    // Check if settings.monitored_funnels is a non-empty array
-    if (settings.monitored_funnels && Array.isArray(settings.monitored_funnels) && settings.monitored_funnels.length > 0) {
-      monitoredFunnelsClause = ` AND funnel_id = ANY($2)`;
-      semaphoreParams.push(settings.monitored_funnels);
+    if (Array.isArray(saved.monitored_funnels) && saved.monitored_funnels.length > 0) {
+      queryParams.push(saved.monitored_funnels);
+      monitoredFunnelsClause = ` AND funnel_id = ANY($3)`;
     }
 
     const semaphoreQuery = `
@@ -161,39 +170,14 @@ router.get('/semaphore', async (req, res) => {
             WHEN COALESCE(last_seller_message_at, created_at) < NOW() - INTERVAL '24 hours' THEN 'YELLOW'
             ELSE 'GREEN'
           END as semaphore_color
-        FROM conversations
-        WHERE organization_id = $1 
-          AND is_archived = false 
-          AND tags && $2
-          AND NOT EXISTS (
-            SELECT 1 FROM crm_deals d 
-            WHERE d.organization_id = $1 
-              AND (d.contact_phone = conversations.contact_phone OR d.remote_jid = conversations.remote_jid)
-          )
-
+        FROM (${MONITORED_CONVERSATIONS_SQL}) tagged
       )
       SELECT * FROM monitored_deals
       UNION ALL
       SELECT * FROM monitored_convs
     `;
 
-    // Adjust params for tags if needed
-    const finalParams = [...semaphoreParams];
-    if (!finalParams[1] && settings.monitored_tags) {
-       // if monitoredFunnels wasn't added as $2, but we need tags
-       // but the query above uses $2 for tags. 
-       // Let's normalize params.
-    }
-    
-    // Simpler: just ensure tags are always there if monitored_tags exists
-    const monitoredTags = settings.monitored_tags || [];
-    const queryParams = [org.organization_id, monitoredTags];
-    if (monitoredFunnelsClause) queryParams.push(settings.monitored_funnels);
-
-    // Update query to use correct param indexes
-    const finalQuery = semaphoreQuery.replace(/\$2/g, monitoredFunnelsClause ? '$3' : '$2').replace(/tags && \$2/g, 'tags && $2');
-
-    const result = await query(finalQuery, queryParams);
+    const result = await query(semaphoreQuery, queryParams);
     
     const summary = {
       GREEN: Array.isArray(result.rows) ? result.rows.filter(r => r.semaphore_color === 'GREEN').length : 0,
@@ -217,13 +201,7 @@ router.post('/preview-settings', async (req, res) => {
     const org = await getUserOrg(req.userId);
     if (!org) return res.status(403).json({ error: 'No organization' });
 
-    const settings = {
-      new_lead_sla_minutes: req.body.new_lead_sla_minutes || 30,
-      no_followup_sla_hours: req.body.no_followup_sla_hours || 24,
-      no_response_sla_days: req.body.no_response_sla_days || 2,
-      proposal_sla_hours: req.body.proposal_sla_hours || 4,
-      payment_sla_days: req.body.payment_sla_days || 3
-    };
+    const settings = slaNumbers(req.body);
 
     const semaphoreQuery = `
       SELECT 

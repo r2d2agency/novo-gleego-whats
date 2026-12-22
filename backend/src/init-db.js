@@ -4385,6 +4385,12 @@ const migrationSteps = [
     CREATE INDEX IF NOT EXISTS idx_enrollments_prospect ON nurturing_enrollments (prospect_id) WHERE prospect_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_crm_prospect_activities_org_created ON crm_prospect_activities (organization_id, created_at DESC);
   `, critical: false },
+  // Alertas do Supervisor sobre conversas sem negociação. Sem chave estrangeira
+  // de propósito: criá-la travaria a tabela conversations na subida.
+  { name: 'Supervisor: alertas de conversas', sql: `
+    ALTER TABLE supervisor_audits ADD COLUMN IF NOT EXISTS conversation_id UUID;
+    ALTER TABLE supervisor_audits ALTER COLUMN deal_id DROP NOT NULL;
+  `, critical: false },
   { name: 'CRM Reativacao', sql: `
     ALTER TABLE crm_deals ADD COLUMN IF NOT EXISTS reactivate_at TIMESTAMP WITH TIME ZONE;
     ALTER TABLE crm_deals ADD COLUMN IF NOT EXISTS reactivated_at TIMESTAMP WITH TIME ZONE;

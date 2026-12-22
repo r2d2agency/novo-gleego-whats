@@ -139,7 +139,7 @@ async function calculateDealScore(dealId, organizationId, config) {
     const contactResult = await query(`
       SELECT cc.phone 
       FROM crm_deal_contacts dc
-      JOIN crm_contacts cc ON cc.id = dc.contact_id
+      JOIN contacts cc ON cc.id = dc.contact_id
       WHERE dc.deal_id = $1 AND dc.is_primary = true
       LIMIT 1
     `, [dealId]);
@@ -151,12 +151,13 @@ async function calculateDealScore(dealId, organizationId, config) {
       const msgStats = await query(`
         SELECT 
           COUNT(*) as total,
-          COUNT(CASE WHEN direction = 'incoming' THEN 1 END) as incoming,
-          MAX(CASE WHEN direction = 'incoming' THEN created_at END) as last_incoming
+          COUNT(CASE WHEN NOT cm.from_me THEN 1 END) as incoming,
+          MAX(CASE WHEN NOT cm.from_me THEN cm.timestamp END) as last_incoming
         FROM chat_messages cm
         JOIN conversations conv ON conv.id = cm.conversation_id
+        JOIN connections cn ON cn.id = conv.connection_id
         WHERE conv.contact_phone LIKE '%' || $1 || '%'
-          AND conv.organization_id = $2
+          AND cn.organization_id = $2
       `, [phone.replace(/\D/g, '').slice(-9), organizationId]);
 
       if (msgStats.rows[0]) {
