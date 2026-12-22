@@ -1013,7 +1013,24 @@ router.get('/:id/submissions', authenticate, async (req, res) => {
     const orgIds = await getUserOrgIds(req.userId);
     if (orgIds.length === 0) return res.status(403).json({ error: 'No organization' });
 
-    const { limit = 100, offset = 0 } = req.query;
+    // Com page: { rows, total }. Sem page: só a lista (formato antigo).
+    const { start, end } = req.query;
+    const isDate = (v) => /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(v))
+      && new Date(v).toISOString().slice(0, 10) === v;
+    if ((start && !isDate(start)) || (end && !isDate(end))) {
+      return res.status(400).json({ error: 'Data inválida' });
+    }
+    const paged = req.query.page !== undefined;
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || (paged ? 25 : 100), 1), 1000);
+    const offset = paged
+      ? (Math.max(parseInt(req.query.page, 10) || 1, 1) - 1) * limit
+      : Math.max(parseInt(req.query.offset, 10) || 0, 0);
+
+    // Dias inteiros no horário de Brasília
+    const where = `s.form_id = $1 AND s.organization_id = ANY($2)
+         AND ($3::date IS NULL OR s.created_at >= ($3::date)::timestamp AT TIME ZONE 'America/Sao_Paulo')
+         AND ($4::date IS NULL OR s.created_at < ($4::date + 1)::timestamp AT TIME ZONE 'America/Sao_Paulo')`;
+    const params = [req.params.id, orgIds, start || null, end || null];
 
     const result = await query(
       `SELECT s.*, p.name as prospect_name, p.converted_at as prospect_converted_at,
@@ -1024,13 +1041,15 @@ router.get('/:id/submissions', authenticate, async (req, res) => {
        LEFT JOIN crm_funnels f ON f.id = d.funnel_id
        LEFT JOIN crm_stages st ON st.id = d.stage_id
        LEFT JOIN users u ON u.id = d.owner_id
-       WHERE s.form_id = $1 AND s.organization_id = ANY($2)
-       ORDER BY s.created_at DESC
-       LIMIT $3 OFFSET $4`,
-      [req.params.id, orgIds, limit, offset]
+       WHERE ${where}
+       ORDER BY s.created_at DESC, s.id
+       LIMIT $5 OFFSET $6`,
+      [...params, limit, offset]
     );
+    if (!paged) return res.json(result.rows);
 
-    res.json(result.rows);
+    const count = await query(`SELECT COUNT(*)::int AS total FROM external_form_submissions s WHERE ${where}`, params);
+    res.json({ rows: result.rows, total: count.rows[0].total });
   } catch (error) {
     logError('Error fetching submissions:', error);
     res.status(500).json({ error: error.message });

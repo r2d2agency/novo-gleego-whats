@@ -100,6 +100,9 @@ export interface FormSubmission {
   deal_owner_name?: string;
   routing_error?: string;
   referrals?: { name: string; phone: string }[];
+  utm_source?: string;
+  utm_medium?: string;
+  utm_campaign?: string;
   created_at: string;
 }
 
@@ -167,12 +170,15 @@ export function useExternalForms() {
     },
   });
 
-  const getSubmissions = async (formId: string): Promise<FormSubmission[]> => {
-    try {
-      return await api<FormSubmission[]>(`/api/external-forms/${formId}/submissions`);
-    } catch {
-      return [];
-    }
+  /** Uma página de leads; start/end (AAAA-MM-DD) são dias no horário de Brasília */
+  const getSubmissions = (
+    formId: string,
+    opts: { page: number; limit: number; start?: string; end?: string }
+  ) => {
+    const params = new URLSearchParams({ page: String(opts.page), limit: String(opts.limit) });
+    if (opts.start) params.set("start", opts.start);
+    if (opts.end) params.set("end", opts.end);
+    return api<{ rows: FormSubmission[]; total: number }>(`/api/external-forms/${formId}/submissions?${params}`);
   };
 
   return {

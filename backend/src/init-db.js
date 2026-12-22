@@ -4521,14 +4521,16 @@ const migrationSteps = [
 
 
 // Falhas que passam sozinhas: conflito/espera de trava com o tráfego ao vivo, ou rede
-const TRANSIENT_CODES = new Set(['40P01', '55P03', '40001', '57014', '57P01', '57P03', '53300', 'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT']);
+const TRANSIENT_CODES = new Set(['40P01', '55P03', '40001', '57014', '57P01', '57P03', '53300', 'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN']);
+export const isTransientCode = (code) => TRANSIENT_CODES.has(code);
 const isTransient = (e) => TRANSIENT_CODES.has(e?.code) || /timeout|terminated/i.test(e?.message || '');
 
 async function runStep(step) {
   for (let attempt = 1; ; attempt++) {
     try {
-      // lock_timeout: não fica preso esperando a trava de uma tabela em uso
-      return await pool.query(`SET LOCAL lock_timeout = '15s';\n${step.sql}`);
+      // lock_timeout: não fica preso esperando a trava de uma tabela em uso. Curto porque,
+      // enquanto espera, quem quer ler a mesma tabela também espera.
+      return await pool.query(`SET LOCAL lock_timeout = '4s';\n${step.sql}`);
     } catch (error) {
       if (attempt >= 4 || !isTransient(error)) throw error;
       console.warn(`  ↻ ${step.name}: ${error.message} — tentando de novo (${attempt}/3)`);

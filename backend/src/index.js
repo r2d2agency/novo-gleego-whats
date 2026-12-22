@@ -80,7 +80,7 @@ import supervisorRoutes from './routes/supervisor.js';
 import agentModesRoutes from './routes/agent-modes.js';
 import { startAgentModesScheduler } from './agent-modes-scheduler.js';
 
-import { initDatabase, initStatus } from './init-db.js';
+import { initDatabase, initStatus, isTransientCode } from './init-db.js';
 import { executeNotifications } from './scheduler.js';
 import { executeCampaignMessages } from './campaign-scheduler.js';
 import { executeScheduledMessages } from './scheduled-messages.js';
@@ -1288,7 +1288,16 @@ async function initDatabaseUntilReady() {
   }
 }
 
+// Passos que falharam por conflito ou rede: refaz mais tarde, com o sistema já no ar
+async function retryFailedSteps() {
+  for (let i = 0; i < 3 && initStatus.failed.some((f) => isTransientCode(f.code)); i++) {
+    await new Promise((r) => setTimeout(r, 5 * 60 * 1000));
+    await initDatabase();
+  }
+}
+
 initDatabaseUntilReady().then(() => {
+  retryFailedSteps().catch((err) => console.error('🛑 Error retrying database steps:', err));
   dbReady = true;
   console.log('✅ Database ready — starting schedulers');
   (() => {
