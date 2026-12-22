@@ -332,6 +332,16 @@
   background: transparent;
 }
 
+/* O Radix esconde a barra de rolagem dos selects; sem ela, lista longa parece cortada */
+[data-radix-select-viewport].select-viewport {
+  scrollbar-width: thin !important;
+}
+
+[data-radix-select-viewport].select-viewport::-webkit-scrollbar {
+  display: block !important;
+  width: 8px;
+}
+
 /* Leaflet map z-index fix - keep below sidebar/menu */
 .leaflet-container {
   z-index: 0 !important;
