@@ -18,7 +18,12 @@ import * as uazapiProvider from './uazapi-provider.js';
 import { buildAppBarberGuardrailResponse, detectAppBarberRequiredTool, getAppBarberToolResultStatus, inferAppBarberToolSource, isAppBarberToolResultFailure } from './appbarber-intent.js';
 import { normalizeBrazilDateTime } from './timezone.js';
 import { getAgentAIConfig } from './ai-config.js';
-import { getSpecialists, buildSpecialistsPrompt, buildSpecialistTool, consultSpecialist } from './specialist-agents.js';
+import {
+  getSpecialists, buildSpecialistsPrompt, buildSpecialistTools, consultSpecialist, passToAgent, buildReceivedPrompt, PASS_TOOL,
+} from './specialist-agents.js';
+import {
+  SAVE_DATA_TOOL, buildRequiredFieldsPrompt, buildSaveDataTool, saveCustomerData, blockIfMissing, canTransfer, describeCollectedData,
+} from './agent-required-fields.js';
 import { isRegularLinkInSchedule, isGlobalActivationInSchedule } from './agent-schedule.js';
 import { setLocalTypingStatus } from '../routes/evolution.js';
 
@@ -144,7 +149,7 @@ async function processMessageInternal({
     // 1.0 Uma sessão aberta pela conexão só continua enquanto a IA seguir ativada nessa conexão.
     // Sem isso, desativar a IA na conexão não parava as conversas em que ela já respondia.
     if (session && session.started_via !== 'manual') {
-      const linkState = await getAgentLinkState(session.agent_id, connection.id);
+      const linkState = await getAgentLinkState(session.origin_agent_id || session.agent_id, connection.id);
       if (linkState === 'off_schedule') {
         // Fora dos dias/horários configurados na conexão: não responde, mas a conversa
         // continua com a IA quando o horário voltar.
@@ -265,10 +270,18 @@ async function processMessageInternal({
       // Use the agent we already resolved (preserves _isGlobalAgent + injected system_prompt)
       agent = preloadedAgent;
     } else {
-      const agentResult = await query(
+      let agentResult = await query(
         `SELECT * FROM ai_agents WHERE id = $1 AND is_active = true`,
         [session.agent_id]
       );
+      if (agentResult.rows.length === 0 && session.origin_agent_id) {
+        // Quem recebeu a conversa foi desligado: ela volta para o agente que a começou
+        agentResult = await query(`SELECT * FROM ai_agents WHERE id = $1 AND is_active = true`, [session.origin_agent_id]);
+        if (agentResult.rows.length > 0) {
+          session.agent_id = session.origin_agent_id;
+          await query(`UPDATE ai_agent_sessions SET agent_id = $2 WHERE id = $1`, [session.id, session.agent_id]);
+        }
+      }
       if (agentResult.rows.length > 0) {
         agent = agentResult.rows[0];
       } else {
@@ -295,26 +308,10 @@ async function processMessageInternal({
       const lowerContent = messageContent.toLowerCase();
       const handoffTriggered = handoffKeywords.some(kw => lowerContent.includes(kw.toLowerCase()));
 
-      if (handoffTriggered) {
-        // Check required variables before handoff
-        const requiredVars = parseRequiredVariables(agent.required_variables);
-        if (requiredVars.length > 0) {
-          const session_vars = session.context_variables || {};
-          const missing = requiredVars.filter(v => !session_vars[v.name]);
-          if (missing.length > 0) {
-            // Don't handoff yet - let AI ask for missing variables
-            logInfo('ai_agent_processor.handoff_blocked_missing_vars', {
-              conversationId, missing: missing.map(v => v.name),
-            });
-            // Continue to AI processing - the prompt will instruct to collect variables
-          } else {
-            await handleHandoff(session, agent, connection, contactPhone);
-            return { handled: true, agentId: agent.id, response: agent.handoff_message };
-          }
-        } else {
-          await handleHandoff(session, agent, connection, contactPhone);
-          return { handled: true, agentId: agent.id, response: agent.handoff_message };
-        }
+      // Com dado obrigatório faltando, segue para a IA, que pede o que falta
+      if (handoffTriggered && await canTransfer(agent, session)) {
+        await handleHandoff(session, agent, connection, contactPhone);
+        return { handled: true, agentId: agent.id, response: agent.handoff_message };
       }
     }
 
@@ -436,7 +433,7 @@ async function processMessageInternal({
       });
     } else {
       // 9. Build system prompt with RAG knowledge base
-      const systemPrompt = await buildSystemPrompt(agent, organizationId, contactName, userMessageForAI || userMessageForHistory, history);
+      const systemPrompt = await buildSystemPrompt(agent, organizationId, contactName, userMessageForAI || userMessageForHistory, history, session);
 
       // 10. Build messages array
       const messages = [
@@ -525,6 +522,12 @@ async function processMessageInternal({
       }
     }
 
+    // 11.95 A IA passou o cliente para outro agente: é ele quem responde esta mensagem
+    if (session._passedTo) {
+      await updateAgentStats(agent.id, result.tokensUsed || 0, responseTime, toolCallsExecuted);
+      return await answerAsNextAgent({ session, connection, contactPhone, contactName, organizationId });
+    }
+
     // 12. Save assistant message
     await saveAgentMessage(session.id, 'assistant', responseText, result.tokensUsed || 0, toolCallsExecuted);
 
@@ -565,6 +568,54 @@ async function processMessageInternal({
     logError('ai_agent_processor.process_error', error);
     return { handled: false, error: error.message };
   }
+}
+
+/**
+ * Resposta do agente que recebeu a conversa. Ele pode passar adiante, mas só até
+ * 3 agentes por mensagem, para dois agentes não ficarem jogando o cliente um para o outro.
+ */
+async function answerAsNextAgent({ session, connection, contactPhone, contactName, organizationId }) {
+  const MAX_HOPS = 3;
+  for (let hop = 1; hop <= MAX_HOPS; hop++) {
+    const { agent, from, summary } = session._passedTo;
+    session._passedTo = null;
+    const startTime = Date.now();
+
+    const aiConfig = await getAgentAIConfig(agent, organizationId);
+    const history = await getSessionHistory(session.id, Math.max(parseInt(agent.context_window, 10) || 10, 20));
+    const lastUser = [...history].reverse().find((m) => m.role === 'user')?.content || '';
+    const systemPrompt = await buildSystemPrompt(agent, organizationId, contactName || session.contact_name, lastUser, history, session)
+      + buildReceivedPrompt({ from, summary });
+
+    const capabilities = parseArray(agent.capabilities, ['respond_messages']);
+    let tools = await buildToolsForAgent(agent, capabilities, organizationId);
+    if (hop === MAX_HOPS) tools = tools.filter((t) => t.function?.name !== PASS_TOOL);
+
+    const messages = [{ role: 'system', content: systemPrompt }, ...history];
+    const options = { temperature: parseFloat(agent.temperature) || 0.7, maxTokens: parseInt(agent.max_tokens, 10) || 1000 };
+    const executor = createToolExecutor(organizationId, agent.default_user_id || agent.created_by, agent, session, connection, contactPhone);
+    const result = tools.length > 0
+      ? await callAIWithTools(aiConfig, messages, { ...options, tools }, executor, 8)
+      : await callAI(aiConfig, messages, options);
+    const toolCalls = result.toolCallsExecuted || [];
+    const responseTime = Date.now() - startTime;
+    await updateAgentStats(agent.id, result.tokensUsed || 0, responseTime, toolCalls);
+
+    if (session._passedTo) continue;
+    if (toolCalls.some((t) => t.name === 'transfer_to_human')) {
+      const still = await query(`SELECT is_active FROM ai_agent_sessions WHERE id = $1`, [session.id]);
+      if (still.rows[0]?.is_active === false) {
+        return { handled: true, agentId: agent.id, response: agent.handoff_message, transferred: true };
+      }
+    }
+
+    const responseText = result.content || agent.fallback_message || 'Desculpe, não consegui processar sua mensagem.';
+    await saveAgentMessage(session.id, 'assistant', responseText, result.tokensUsed || 0, toolCalls);
+    await sendAgentMessage(connection, contactPhone, signAgentText(agent, responseText), session.id);
+    await updateSessionStats(session.id, result.tokensUsed || 0, responseTime);
+    return { handled: true, agentId: agent.id, response: responseText };
+  }
+  return { handled: false };
 }
 
 // ==================== SESSION MANAGEMENT ====================
@@ -631,7 +682,7 @@ export async function endConnectionAgentSessions(agentId, connectionId, reason =
         SET is_active = false, ended_at = NOW(), handoff_reason = COALESCE(s.handoff_reason, $3)
        FROM conversations c
       WHERE c.id = s.conversation_id AND c.connection_id = $2
-        AND s.agent_id = $1 AND s.is_active = true
+        AND (s.agent_id = $1 OR s.origin_agent_id = $1) AND s.is_active = true
         AND COALESCE(s.started_via, 'connection') <> 'manual'`,
     [agentId, connectionId, reason]
   );
@@ -916,6 +967,15 @@ async function handleHandoff(session, agent, connection, contactPhone, reason) {
     ).catch(err => logError('ai_agent_processor.handoff_assign_error', err));
   }
 
+  // O atendente vê, nas anotações internas da conversa, o que a IA já coletou
+  const collected = describeCollectedData(agent, session);
+  if (collected) {
+    await query(
+      `INSERT INTO conversation_notes (conversation_id, content) VALUES ($1, $2)`,
+      [session.conversation_id, `🤖 Dados coletados pela IA (${agent.name})\n${collected}`]
+    ).catch(err => logError('ai_agent_processor.collected_note_error', err));
+  }
+
   logInfo('ai_agent_processor.handoff', {
     sessionId: session.id,
     agentId: agent.id,
@@ -962,6 +1022,8 @@ async function notifyExternalHandoff(session, agent, connection, contactPhone, r
   let text = `🔔 *Transferência para atendente*\n\n👤 *Cliente:* ${info.contact_name || contactPhone}\n📱 *Telefone:* ${contactPhone}\n🤖 *Agente:* ${agent.name}`;
   if (destino) text += `\n➡️ *Para:* ${destino}`;
   if (motivo) text += `\n📝 *Motivo:* ${motivo}`;
+  const collected = describeCollectedData(agent, session);
+  if (collected) text += `\n\n📋 *Dados coletados:*\n${collected}`;
 
   if (agent.notify_external_summary !== false) {
     const msgs = await query(
@@ -1150,7 +1212,7 @@ async function sendSingleAgentMessage(connection, contactPhone, text, sessionId,
 
 // ==================== SYSTEM PROMPT ====================
 
-async function buildSystemPrompt(agent, organizationId, contactName, userMessage, history = []) {
+async function buildSystemPrompt(agent, organizationId, contactName, userMessage, history = [], session = null) {
   let prompt = agent.system_prompt || 'Você é um assistente virtual profissional e prestativo.';
 
   // O agente se apresenta com o nome configurado (agentes globais já recebem o nome personalizado)
@@ -1291,18 +1353,7 @@ NUNCA diga "não tem horário" sem ter (1) consultado o dia pedido e (2) tentado
     prompt += `\n\nSe o cliente pedir para falar com um humano ou atendente, responda educadamente que irá transferir.`;
   }
 
-  // Add required variables instructions
-  const requiredVars = parseRequiredVariables(agent.required_variables);
-  if (requiredVars.length > 0) {
-    const varList = requiredVars.map(v => `- "${v.name}": pergunta "${v.question}"`).join('\n');
-    prompt += `\n\nVARIÁVEIS OBRIGATÓRIAS - Você DEVE coletar estas informações durante a conversa de forma natural:
-${varList}
-- Colete uma informação por vez, de forma natural e amigável.
-- Quando o cliente fornecer uma informação, confirme e passe para a próxima.
-- Antes de qualquer transferência para humano, verifique se todas foram coletadas.
-- Se alguma estiver faltando, pergunte antes de transferir.
-- Armazene as respostas internamente para uso posterior.`;
-  }
+  prompt += buildRequiredFieldsPrompt(agent, session);
 
   return prompt;
 }
@@ -1368,7 +1419,10 @@ async function buildToolsForAgent(agent, capabilities, organizationId) {
    }
 
   const specialists = await getSpecialists(agent, organizationId);
-  if (specialists.length > 0) tools.push(buildSpecialistTool(specialists));
+  tools.push(...buildSpecialistTools(specialists));
+
+  const saveDataTool = buildSaveDataTool(agent);
+  if (saveDataTool) tools.push(saveDataTool);
 
   // Always allow transfer to human if requested by capabilities or if it's a core function
   if (capabilities.includes('respond_messages')) {
@@ -1486,7 +1540,7 @@ function buildScheduleMeetingsTool() {
   };
 }
 
-function buildTransferTool() {
+export function buildTransferTool() {
   return {
     type: 'function',
     function: {
@@ -1931,7 +1985,16 @@ async function executeAppBarberToolDirect(toolName, args, agent) {
 
 function createToolExecutor(organizationId, userId, agent, session, connection, contactPhone) {
   return async (toolName, args) => {
+    // Já passou o cliente nesta mensagem: nada mais a fazer
+    if (session?._passedTo) return 'O cliente já foi passado para outro agente. Não escreva mais nada.';
+    const blocked = await blockIfMissing(agent, session, toolName, args);
+    if (blocked) return blocked;
+
     switch (toolName) {
+      case SAVE_DATA_TOOL:
+        return saveCustomerData(agent, session, args);
+      case PASS_TOOL:
+        return passToAgent(agent, organizationId, session, args);
       case 'transfer_to_human':
         return executeTransferToHuman(session, agent, connection, contactPhone, args);
       case 'create_deal':
@@ -2452,7 +2515,7 @@ export async function triggerAgentFirstMessage(agentId, conversationId) {
 
     // Build system prompt with RAG
     const aiConfig = await getAgentAIConfig(agent, organizationId);
-    const systemPrompt = await buildSystemPrompt(agent, organizationId, session.contact_name, contextMessage);
+    const systemPrompt = await buildSystemPrompt(agent, organizationId, session.contact_name, contextMessage, history, session);
 
     // Build messages - add STRONG instruction to continue the conversation proactively
     // This must override any "ask for name" or "greet" instructions in the agent's base prompt
@@ -2486,7 +2549,7 @@ O histórico completo da conversa está abaixo. Você DEVE:
     const startTime = Date.now();
 
     if (tools.length > 0) {
-      const toolExecutor = createToolExecutor(organizationId, userId, agent);
+      const toolExecutor = createToolExecutor(organizationId, userId, agent, session, connection, session.contact_phone);
       result = await callAIWithTools(aiConfig, messages, {
         temperature: parseFloat(agent.temperature) || 0.7,
         maxTokens: parseInt(agent.max_tokens, 10) || 1000,
@@ -2501,6 +2564,15 @@ O histórico completo da conversa está abaixo. Você DEVE:
     }
 
     const responseTime = Date.now() - startTime;
+    if (session._passedTo) {
+      await updateAgentStats(agentId, result.tokensUsed || 0, responseTime, toolCallsExecuted);
+      return await answerAsNextAgent({ session, connection, contactPhone: session.contact_phone, contactName: session.contact_name, organizationId });
+    }
+    if (toolCallsExecuted.some(t => t.name === 'transfer_to_human') && !(await getActiveSession(conversationId))) {
+      await updateAgentStats(agentId, result.tokensUsed || 0, responseTime, toolCallsExecuted);
+      return { response: agent.handoff_message, transferred: true };
+    }
+
     const responseText = result.content || '';
 
     if (!responseText) {
@@ -3027,17 +3099,6 @@ function parseArray(value, defaultValue) {
     }
   }
   return defaultValue;
-}
-
-function parseRequiredVariables(value) {
-  if (Array.isArray(value)) return value.filter(v => v && v.name && v.question);
-  if (typeof value === 'string') {
-    try {
-      const parsed = JSON.parse(value);
-      return Array.isArray(parsed) ? parsed.filter(v => v && v.name && v.question) : [];
-    } catch { return []; }
-  }
-  return [];
 }
 
 // ==================== INACTIVITY TIMEOUT ====================

@@ -6,11 +6,34 @@ import { callAI, callAIWithTools } from '../lib/ai-caller.js';
 import { processKnowledgeSource, searchKnowledge, buildKnowledgePrompt } from '../lib/knowledge-processor.js';
 import { buildAppBarberGuardrailResponse, detectAppBarberRequiredTool, getAppBarberToolResultStatus, inferAppBarberToolSource, isAppBarberToolResultFailure } from '../lib/appbarber-intent.js';
 import { cleanAIKey, getAgentAIConfig } from '../lib/ai-config.js';
-import { getSpecialists, buildSpecialistsPrompt, buildSpecialistTool, consultSpecialist } from '../lib/specialist-agents.js';
-import { endConnectionAgentSessions } from '../lib/ai-agent-processor.js';
+import {
+  getSpecialists, buildSpecialistsPrompt, buildSpecialistTools, consultSpecialist, passToAgent, buildReceivedPrompt, PASS_TOOL,
+} from '../lib/specialist-agents.js';
+import {
+  SAVE_DATA_TOOL, buildRequiredFieldsPrompt, buildSaveDataTool, saveCustomerData, blockIfMissing, publicData,
+} from '../lib/agent-required-fields.js';
+import { endConnectionAgentSessions, buildTransferTool } from '../lib/ai-agent-processor.js';
 import { getAgentReport } from '../lib/ai-agent-report.js';
 
 const router = Router();
+
+// Campos da aba Handoff que valem para criar e editar
+const BEHAVIOR_FIELDS = ['takeover_timeout_seconds', 'required_variables', 'required_rules', 'inactivity_timeout_minutes', 'inactivity_message'];
+let behaviorColumnReady = false;
+async function ensureBehaviorColumns() {
+  if (behaviorColumnReady) return;
+  try {
+    await query(`ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS required_rules JSONB DEFAULT '{}'`);
+    behaviorColumnReady = true;
+  } catch (e) {
+    logError('ai_agents.ensure_behavior_columns', e);
+  }
+}
+const behaviorValue = (field, value) => {
+  if (['required_variables', 'required_rules'].includes(field)) return JSON.stringify(value ?? (field === 'required_variables' ? [] : {}));
+  if (field === 'inactivity_message') return value || null;
+  return Math.max(0, parseInt(value, 10) || 0);
+};
 
 // Garante a coluna da conexão da notificação (se a migração do início não rodou)
 let notifyColumnReady = false;
@@ -89,7 +112,12 @@ router.get('/', authenticate, async (req, res) => {
         u.name as created_by_name,
         (SELECT COUNT(*) FROM ai_knowledge_sources WHERE agent_id = a.id AND is_active = true) as knowledge_sources_count,
         (SELECT COUNT(*) FROM ai_agent_connections WHERE agent_id = a.id AND is_active = true) as connections_count,
-        (SELECT COUNT(*) FROM ai_agent_sessions WHERE agent_id = a.id AND is_active = true) as active_sessions
+        (SELECT COUNT(*) FROM ai_agent_sessions WHERE agent_id = a.id AND is_active = true) as active_sessions,
+        (SELECT COALESCE(json_agg(json_build_object('id', c.id, 'name', c.name) ORDER BY c.name), '[]'::json)
+           FROM ai_agent_connections ac JOIN connections c ON c.id = ac.connection_id
+          WHERE ac.agent_id = a.id AND ac.is_active = true) as connections,
+        (SELECT name FROM users WHERE id = a.default_user_id) as default_user_name,
+        (SELECT name FROM departments WHERE id = a.default_department_id) as default_department_name
       FROM ai_agents a
       LEFT JOIN users u ON a.created_by = u.id
       WHERE a.organization_id = $1
@@ -227,7 +255,8 @@ router.post('/', authenticate, async (req, res) => {
     `, [
       userCtx.organization_id, name, description, avatar_url,
       ai_provider, ai_model, cleanAIKey(ai_api_key) || null,
-       (system_prompt || 'Você é um assistente virtual prestativo e profissional.') + '\n\nREGRAS CRÍTICAS:\n1. NUNCA invente preços ou nomes de profissionais. Use APENAS as ferramentas appbarber_* para obter dados reais.\n2. Se não encontrar uma informação nas ferramentas, diga educadamente que não tem acesso a esse dado no momento.\n3. Sempre consulte a lista de profissionais com a ferramenta appbarber_professionals antes de sugerir um atendente.',
+       (system_prompt || 'Você é um assistente virtual prestativo e profissional.')
+         + (capabilities.includes('appbarber') ? '\n\nREGRAS CRÍTICAS:\n1. NUNCA invente preços ou nomes de profissionais. Use APENAS as ferramentas appbarber_* para obter dados reais.\n2. Se não encontrar uma informação nas ferramentas, diga educadamente que não tem acesso a esse dado no momento.\n3. Sempre consulte a lista de profissionais com a ferramenta appbarber_professionals antes de sugerir um atendente.' : ''),
       JSON.stringify(personality_traits), language,
       temperature, max_tokens, context_window,
       capabilities, greeting_message, fallback_message, handoff_message,
@@ -238,6 +267,17 @@ router.post('/', authenticate, async (req, res) => {
       appbarber_api_key || null, appbarber_establishment_code || null,
       userCtx.id, sign_messages === true
     ]);
+
+    // Campos obrigatórios, pausa ao assumir e inatividade
+    const behavior = BEHAVIOR_FIELDS.filter((field) => req.body[field] !== undefined);
+    if (behavior.length > 0) {
+      await ensureBehaviorColumns();
+      const upd = await query(
+        `UPDATE ai_agents SET ${behavior.map((field, i) => `${field} = $${i + 2}`).join(', ')} WHERE id = $1 RETURNING *`,
+        [result.rows[0].id, ...behavior.map((field) => behaviorValue(field, req.body[field]))]
+      );
+      if (upd.rows[0]) result.rows[0] = upd.rows[0];
+    }
 
     // Notificação externa (antes não era gravada ao criar o agente)
     await ensureNotifyColumn();
@@ -308,8 +348,9 @@ router.patch('/:id', authenticate, async (req, res) => {
       'notify_external_enabled', 'notify_external_phone', 'notify_external_summary',
       'notify_external_connection_id',
       'appbarber_api_key', 'appbarber_establishment_code',
-      'agent_mode', 'sign_messages'
+      'agent_mode', 'sign_messages', ...BEHAVIOR_FIELDS
     ];
+    await ensureBehaviorColumns();
 
     const updates = [];
     const values = [];
@@ -328,6 +369,7 @@ router.patch('/:id', authenticate, async (req, res) => {
         if (['default_user_id', 'default_department_id', 'auto_create_deal_funnel_id', 'auto_create_deal_stage_id'].includes(field) && (value === '' || value === null)) {
           value = null;
         }
+        if (BEHAVIOR_FIELDS.includes(field)) value = behaviorValue(field, value);
         if (field === 'ai_api_key') {
           value = cleanAIKey(value) || null;
         }
@@ -2047,7 +2089,9 @@ router.post('/:id/test', authenticate, async (req, res) => {
     }
 
     const agent = agentResult.rows[0];
-    const { message, history = [] } = req.body;
+    const { message, history = [], collected_data, passed } = req.body;
+    // Sessão de mentira: guarda os dados coletados só durante o teste
+    const session = { context_variables: collected_data && typeof collected_data === 'object' ? { ...collected_data } : {} };
 
     if (!message) {
       return res.status(400).json({ error: 'Mensagem é obrigatória' });
@@ -2067,6 +2111,8 @@ router.post('/:id/test', authenticate, async (req, res) => {
     systemPrompt += knowledgeContext;
     const specialists = await getSpecialists(agent, userCtx.organization_id);
     systemPrompt += buildSpecialistsPrompt(specialists);
+    systemPrompt += buildRequiredFieldsPrompt(agent, session);
+    if (passed?.from) systemPrompt += buildReceivedPrompt({ from: passed.from, summary: passed.summary });
  
      // Add explicit rules for AppBarber integration to prevent hallucinations
      if (agent.capabilities.includes('appbarber')) {
@@ -2092,7 +2138,10 @@ router.post('/:id/test', authenticate, async (req, res) => {
     let tools = [];
 
     // Agentes especialistas
-    if (specialists.length > 0) tools.push(buildSpecialistTool(specialists));
+    tools.push(...buildSpecialistTools(specialists));
+    const saveDataTool = buildSaveDataTool(agent);
+    if (saveDataTool) tools.push(saveDataTool);
+    if (capabilities.includes('respond_messages')) tools.push(buildTransferTool());
 
     // CREATE_DEALS tool
     if (capabilities.includes('create_deals')) {
@@ -2165,7 +2214,16 @@ router.post('/:id/test', authenticate, async (req, res) => {
     if (tools.length > 0) {
       // Use tool-calling flow
       const toolExecutor = async (toolName, args) => {
+        const blocked = await blockIfMissing(agent, session, toolName, args);
+        if (blocked) return blocked;
         switch (toolName) {
+          case SAVE_DATA_TOOL:
+            return await saveCustomerData(agent, session, args);
+          case PASS_TOOL:
+            return await passToAgent(agent, userCtx.organization_id, session, args);
+          case 'transfer_to_human':
+            session.transferred = true;
+            return 'Transferência feita. Despeça-se em uma frase.';
           case 'consult_specialist_agent':
             return await consultSpecialist(agent, userCtx.organization_id, args);
           case 'create_deal':
@@ -2237,6 +2295,12 @@ router.post('/:id/test', authenticate, async (req, res) => {
 
      res.json({
         response: finalResponse,
+        collected_data: session.context_variables,
+        collected: publicData(session),
+        transferred: session.transferred === true,
+        passed_to: session._passedTo
+          ? { id: session._passedTo.agent.id, name: session._passedTo.agent.name, from: agent.name, summary: session._passedTo.summary }
+          : null,
        tokens_used: result.tokensUsed || 0,
        model_used: result.model || aiConfig.model,
        sources_used: Array.from(new Set([

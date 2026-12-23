@@ -2664,6 +2664,8 @@ CREATE INDEX IF NOT EXISTS idx_ai_agent_sessions_active ON ai_agent_sessions(is_
 -- Como a sessão começou: 'connection' (IA ativada na conexão) ou 'manual' (ligada na conversa).
 -- Sessões da conexão terminam quando a IA é desativada na conexão.
 ALTER TABLE ai_agent_sessions ADD COLUMN IF NOT EXISTS started_via VARCHAR(20);
+-- Agente que começou a conversa, quando ela foi passada para outro agente.
+ALTER TABLE ai_agent_sessions ADD COLUMN IF NOT EXISTS origin_agent_id UUID;
 -- Conversa transferida pela IA para um humano: a IA fica em silêncio nela até o atendimento
 -- ser finalizado ou a IA ser religada à mão na conversa.
 ALTER TABLE conversations ADD COLUMN IF NOT EXISTS ai_handoff_hold BOOLEAN DEFAULT false;
@@ -2709,6 +2711,10 @@ DO $$ BEGIN
 EXCEPTION WHEN duplicate_column THEN null; END $$;
 DO $$ BEGIN
   ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS required_variables JSONB DEFAULT '[]';
+EXCEPTION WHEN duplicate_column THEN null; END $$;
+-- Regras dos campos obrigatórios ({"max_attempts": 3})
+DO $$ BEGIN
+  ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS required_rules JSONB DEFAULT '{}';
 EXCEPTION WHEN duplicate_column THEN null; END $$;
 DO $$ BEGIN
   ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS inactivity_timeout_minutes INTEGER DEFAULT 0;

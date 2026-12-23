@@ -75,6 +75,9 @@ export function AgentTestChatDialog({ open, onOpenChange, agent }: AgentTestChat
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [tokenCount, setTokenCount] = useState(0);
+  // Quem está atendendo no teste: muda quando um agente passa o cliente para outro
+  const [current, setCurrent] = useState<{ id: string; name: string } | null>(null);
+  const [collectedData, setCollectedData] = useState<Record<string, unknown>>({});
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -88,10 +91,19 @@ export function AgentTestChatDialog({ open, onOpenChange, agent }: AgentTestChat
         timestamp: new Date(),
       }]);
       setTokenCount(0);
+      setCurrent({ id: agent.id, name: agent.name });
+      setCollectedData({});
       // Focus input after a short delay
       setTimeout(() => inputRef.current?.focus(), 100);
     }
   }, [open, agent]);
+
+  const addSystemMessage = (content: string) => setMessages(prev => [...prev, {
+    id: `system-${Date.now()}-${Math.random()}`,
+    role: 'system',
+    content,
+    timestamp: new Date(),
+  }]);
 
   useEffect(() => {
     // Scroll to bottom when new message arrives
@@ -115,85 +127,117 @@ export function AgentTestChatDialog({ open, onOpenChange, agent }: AgentTestChat
     setLoading(true);
 
     try {
-      const startTime = Date.now();
-      
-      // Call the test endpoint
-      const response = await api<{
-        response: string;
-        tokens_used: number;
-        sources_used?: string[];
-        model_used?: string;
-        tool_calls?: ToolCallInfo[];
-        reasoning?: string | null;
-        model_output?: string | null;
-        guardrail?: DebugGuardrailInfo | null;
-        trace?: DebugTraceInfo | null;
-      }>(`/api/ai-agents/${agent.id}/test`, {
-        method: 'POST',
-        body: {
-          message: userMessage.content,
-          history: messages
-            .filter(m => m.role !== 'system')
-            .map(m => ({ role: m.role, content: m.content })),
-        },
-        auth: true,
-      });
+      let attendant = current || { id: agent.id, name: agent.name };
+      let collected = collectedData;
+      let passed: { from: string; summary: string } | undefined;
 
-      const processingTime = Date.now() - startTime;
+      // Se um agente passar o cliente, o próximo responde a mesma mensagem (até 3 passagens)
+      for (let hop = 0; hop < 4; hop++) {
+        const startTime = Date.now();
+        const response = await api<{
+          collected_data?: Record<string, unknown>;
+          transferred?: boolean;
+          passed_to?: { id: string; name: string; from: string; summary: string } | null;
+          response: string;
+          tokens_used: number;
+          sources_used?: string[];
+          model_used?: string;
+          tool_calls?: ToolCallInfo[];
+          reasoning?: string | null;
+          model_output?: string | null;
+          guardrail?: DebugGuardrailInfo | null;
+          trace?: DebugTraceInfo | null;
+        }>(`/api/ai-agents/${attendant.id}/test`, {
+          method: 'POST',
+          body: {
+            message: userMessage.content,
+            collected_data: collected,
+            passed,
+            history: messages
+              .filter(m => m.role !== 'system')
+              .map(m => ({ role: m.role, content: m.content })),
+          },
+          auth: true,
+        });
 
-      // Show tool call info
-      if (response.tool_calls && response.tool_calls.length > 0) {
-        for (const tc of response.tool_calls) {
-          const toolLabels: Record<string, string> = {
-            consult_specialist_agent: `🤖 Consultou agente "${tc.arguments?.agent_name}": "${tc.arguments?.question}"`,
-            create_deal: `📊 Criou negócio: "${tc.arguments?.title}" (R$ ${tc.arguments?.value || 0})`,
-            manage_tasks: tc.arguments?.action === 'create' 
-              ? `📋 Criou tarefa: "${tc.arguments?.title}"` 
-              : `📋 Listou tarefas pendentes`,
-            qualify_lead: `🎯 Qualificou lead: ${tc.arguments?.qualification} (score: ${tc.arguments?.score})`,
-            summarize_conversation: `📝 Resumiu conversa (sentimento: ${tc.arguments?.customer_sentiment})`,
-            analyze_file: `📎 Analisou arquivo: ${tc.arguments?.file_description} (${tc.arguments?.analysis_type})`,
-            schedule_meeting: `📅 Agendou reunião: "${tc.arguments?.title}" em ${tc.arguments?.date}`,
-            google_calendar_event: tc.arguments?.action === 'create'
-              ? `📆 Criou evento no Calendar: "${tc.arguments?.title}"`
-              : tc.arguments?.action === 'find_available_slots'
-              ? `📆 Buscou horários disponíveis (${tc.arguments?.preferred_period || 'qualquer período'})`
-              : `📆 Listou eventos do Calendar`,
-             suggest_actions: `💡 Sugeriu ações (${tc.arguments?.urgency}): ${tc.arguments?.context_summary}`,
-             generate_content: `✍️ Gerou conteúdo: ${tc.arguments?.content_type} - "${tc.arguments?.title}"`,
-              appbarber_professionals: `👨‍🔧 Consultou a lista real de profissionais no AppBarber`,
-             appbarber_services: `💈 Consultou serviços e preços da barbearia`,
-             appbarber_payment_types: `💳 Consultou os tipos de pagamento aceitos`,
-             appbarber_availability: `📅 Consultou horários disponíveis para ${tc.arguments?.start_date}`,
-             appbarber_appointment: `✅ Criou agendamento para ${tc.arguments?.customer_name}`,
-             appbarber_history: `📜 Consultou histórico de agendamentos`,
-           };
-          setMessages(prev => [...prev, {
-            id: `tool-${Date.now()}-${tc.tool}`,
-            role: 'system',
-            content: toolLabels[tc.tool] || `🔧 ${tc.tool}`,
-            timestamp: new Date(),
-          }]);
+        const processingTime = Date.now() - startTime;
+
+        // Show tool call info
+        if (response.tool_calls && response.tool_calls.length > 0) {
+          for (const tc of response.tool_calls) {
+            // Transferência aparece uma vez só, no aviso de quem assumiu
+            if (tc.tool.startsWith('transfer_to_') && !tc.response_preview.startsWith('BLOQUEADO')) continue;
+            if (tc.response_preview.startsWith('BLOQUEADO')) {
+              addSystemMessage('⛔ Ainda não pode seguir: falta dado obrigatório');
+              continue;
+            }
+            const toolLabels: Record<string, string> = {
+              save_customer_data: tc.response_preview.startsWith('NÃO SALVO')
+                ? `⚠️ ${tc.arguments?.field} recusado: "${tc.arguments?.value}"`
+                : `✅ Anotou ${tc.arguments?.field}: ${tc.arguments?.value}`,
+              consult_specialist_agent: `🤖 Consultou agente "${tc.arguments?.agent_name}": "${tc.arguments?.question}"`,
+              create_deal: `📊 Criou negócio: "${tc.arguments?.title}" (R$ ${tc.arguments?.value || 0})`,
+              manage_tasks: tc.arguments?.action === 'create' 
+                ? `📋 Criou tarefa: "${tc.arguments?.title}"` 
+                : `📋 Listou tarefas pendentes`,
+              qualify_lead: `🎯 Qualificou lead: ${tc.arguments?.qualification} (score: ${tc.arguments?.score})`,
+              summarize_conversation: `📝 Resumiu conversa (sentimento: ${tc.arguments?.customer_sentiment})`,
+              analyze_file: `📎 Analisou arquivo: ${tc.arguments?.file_description} (${tc.arguments?.analysis_type})`,
+              schedule_meeting: `📅 Agendou reunião: "${tc.arguments?.title}" em ${tc.arguments?.date}`,
+              google_calendar_event: tc.arguments?.action === 'create'
+                ? `📆 Criou evento no Calendar: "${tc.arguments?.title}"`
+                : tc.arguments?.action === 'find_available_slots'
+                ? `📆 Buscou horários disponíveis (${tc.arguments?.preferred_period || 'qualquer período'})`
+                : `📆 Listou eventos do Calendar`,
+               suggest_actions: `💡 Sugeriu ações (${tc.arguments?.urgency}): ${tc.arguments?.context_summary}`,
+               generate_content: `✍️ Gerou conteúdo: ${tc.arguments?.content_type} - "${tc.arguments?.title}"`,
+                appbarber_professionals: `👨‍🔧 Consultou a lista real de profissionais no AppBarber`,
+               appbarber_services: `💈 Consultou serviços e preços da barbearia`,
+               appbarber_payment_types: `💳 Consultou os tipos de pagamento aceitos`,
+               appbarber_availability: `📅 Consultou horários disponíveis para ${tc.arguments?.start_date}`,
+               appbarber_appointment: `✅ Criou agendamento para ${tc.arguments?.customer_name}`,
+               appbarber_history: `📜 Consultou histórico de agendamentos`,
+             };
+            setMessages(prev => [...prev, {
+              id: `tool-${Date.now()}-${tc.tool}`,
+              role: 'system',
+              content: toolLabels[tc.tool] || `🔧 ${tc.tool}`,
+              timestamp: new Date(),
+            }]);
+          }
         }
+
+        collected = response.collected_data || collected;
+        setCollectedData(collected);
+        if (response.passed_to && hop < 3) {
+          setTokenCount(prev => prev + (response.tokens_used || 0));
+          addSystemMessage(`➡️ ${attendant.name} passou o cliente para ${response.passed_to.name}`);
+          attendant = { id: response.passed_to.id, name: response.passed_to.name };
+          passed = { from: response.passed_to.from, summary: response.passed_to.summary };
+          setCurrent(attendant);
+          continue;
+        }
+
+        const assistantMessage: TestMessage = {
+          id: `assistant-${Date.now()}`,
+          role: 'assistant',
+          content: response.response,
+          timestamp: new Date(),
+           tokens: response.tokens_used,
+           sources_used: response.sources_used,
+           processing_time_ms: processingTime,
+           tool_calls: response.tool_calls,
+            reasoning: response.reasoning || undefined,
+            model_output: response.model_output,
+            guardrail: response.guardrail,
+            trace: response.trace,
+         };
+
+        setMessages(prev => [...prev, assistantMessage]);
+        setTokenCount(prev => prev + (response.tokens_used || 0));
+        if (response.transferred) addSystemMessage('👤 Aqui a conversa iria para um atendente humano, com os dados coletados.');
+        break;
       }
-
-      const assistantMessage: TestMessage = {
-        id: `assistant-${Date.now()}`,
-        role: 'assistant',
-        content: response.response,
-        timestamp: new Date(),
-         tokens: response.tokens_used,
-         sources_used: response.sources_used,
-         processing_time_ms: processingTime,
-         tool_calls: response.tool_calls,
-          reasoning: response.reasoning || undefined,
-          model_output: response.model_output,
-          guardrail: response.guardrail,
-          trace: response.trace,
-       };
-
-      setMessages(prev => [...prev, assistantMessage]);
-      setTokenCount(prev => prev + (response.tokens_used || 0));
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : 'Erro ao processar mensagem';
       
@@ -237,6 +281,8 @@ export function AgentTestChatDialog({ open, onOpenChange, agent }: AgentTestChat
       timestamp: new Date(),
     }]);
     setTokenCount(0);
+    setCurrent(agent ? { id: agent.id, name: agent.name } : null);
+    setCollectedData({});
   };
 
   if (!agent) return null;
@@ -255,6 +301,9 @@ export function AgentTestChatDialog({ open, onOpenChange, agent }: AgentTestChat
                 <Badge variant="secondary" className="text-xs">
                   {agent.ai_provider === 'openai' ? 'OpenAI' : agent.ai_provider === 'gemini' ? 'Gemini' : 'OpenRouter'} • {agent.ai_model}
                 </Badge>
+                {current && current.id !== agent.id && (
+                  <span className="text-xs text-primary">Com {current.name}</span>
+                )}
                 <span className="text-xs flex items-center gap-1">
                   <Brain className="h-3 w-3" />
                   {tokenCount.toLocaleString()} tokens

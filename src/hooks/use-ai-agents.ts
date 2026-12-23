@@ -76,7 +76,23 @@ export type AgentCapability =
   | 'transcribe_audio'
   | 'appbarber';
 
+export interface RequiredField {
+  name: string;
+  question: string;
+  type?: 'text' | 'phone' | 'email' | 'document' | 'number' | 'date' | 'options';
+  options?: string[];
+  /** Exigido antes de transferir, ou já antes de criar negociação e agendar */
+  before?: 'transfer' | 'advance';
+}
+
+export interface RequiredRules {
+  /** Tentativas até liberar sem o dado. 0 = nunca libera */
+  max_attempts?: number;
+}
+
 export interface CallAgentRule {
+  /** consult: pergunta ao colega. transfer: passa o cliente. both: os dois */
+  mode?: 'consult' | 'transfer' | 'both';
   agent_id: string;
   agent_name?: string;
   trigger: 'auto' | 'keyword' | 'topic';
@@ -114,7 +130,8 @@ export interface AIAgent {
   handoff_keywords: string[];
   auto_handoff_after_failures: number;
   takeover_timeout_seconds: number;
-  required_variables: Array<{ name: string; question: string }>;
+  required_variables: RequiredField[];
+  required_rules?: RequiredRules;
   inactivity_timeout_minutes: number;
   inactivity_message: string;
   default_department_id: string | null;
@@ -136,6 +153,9 @@ export interface AIAgent {
   // Computed
   knowledge_sources_count?: number;
   connections_count?: number;
+  connections?: Array<{ id: string; name: string }>;
+  default_user_name?: string | null;
+  default_department_name?: string | null;
   active_sessions?: number;
 }
 

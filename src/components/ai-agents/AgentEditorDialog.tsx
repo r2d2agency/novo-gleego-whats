@@ -27,11 +27,12 @@ import {
   Sparkles, X, Plus, Save, Loader2, Phone, BellRing, CalendarDays, Scissors,
   RefreshCw, Trash2, Package, CheckCircle2, XCircle, ShieldCheck, Users, CreditCard
 } from 'lucide-react';
-import { useAIAgents, AIAgent, AgentCapability, AIModels, CallAgentConfig, CallAgentRule, AppBarberService, AppBarberProfessional, AppBarberPaymentType } from '@/hooks/use-ai-agents';
+import { useAIAgents, AIAgent, AgentCapability, AIModels, CallAgentConfig, CallAgentRule, AppBarberService, AppBarberProfessional, AppBarberPaymentType, RequiredField, RequiredRules } from '@/hooks/use-ai-agents';
 import { useAuth } from '@/contexts/AuthContext';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/api';
 import { toast } from 'sonner';
+import { RequiredFieldsEditor } from './RequiredFieldsEditor';
 
 interface AgentEditorDialogProps {
   open: boolean;
@@ -53,7 +54,7 @@ const ALL_CAPABILITIES: { id: AgentCapability; label: string; description: strin
   { id: 'generate_content', label: 'Gerar Conteúdo', description: 'Cria rascunhos de emails e mensagens' },
   { id: 'summarize_history', label: 'Resumir Histórico', description: 'Resume interações anteriores com o cliente' },
   { id: 'qualify_leads', label: 'Qualificar Leads', description: 'Scoring automático baseado em dados' },
-  { id: 'call_agent', label: 'Consultar Agentes Especialistas', description: 'Pergunta a outros agentes, que você escolhe, antes de responder ao cliente' },
+  { id: 'call_agent', label: 'Trabalhar com Outros Agentes', description: 'Consulta os agentes que você escolher ou passa o cliente para eles' },
   { id: 'appbarber', label: 'AppBarber (Agendamento)', description: 'Integra com AppBarber para consultar serviços, horários e agendar clientes' },
 ];
 
@@ -142,7 +143,8 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
     handoff_keywords: ['humano', 'atendente', 'pessoa'] as string[],
     auto_handoff_after_failures: 3,
     takeover_timeout_seconds: 300,
-    required_variables: [] as Array<{ name: string; question: string }>,
+    required_variables: [] as RequiredField[],
+    required_rules: { max_attempts: 3 } as RequiredRules,
     inactivity_timeout_minutes: 0,
     inactivity_message: 'Como não recebi sua resposta, vou encerrar nosso atendimento por aqui. Se precisar, é só me chamar novamente! 😊',
     call_agent_config: { allow_all: true, allowed_agent_ids: [], rules: [] } as CallAgentConfig,
@@ -165,7 +167,8 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
     if (open) {
       loadModels();
       loadAvailableAgents();
-      if (agent && agent.id) {
+      // Sem id é uma cópia: abre com tudo preenchido e salva como novo
+      if (agent) {
         const parsedConfig = typeof agent.call_agent_config === 'string'
           ? JSON.parse(agent.call_agent_config || '{}')
           : (agent.call_agent_config || {});
@@ -190,6 +193,7 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
           auto_handoff_after_failures: normalizeNumber(agent.auto_handoff_after_failures, 3),
           takeover_timeout_seconds: normalizeNumber((agent as any).takeover_timeout_seconds, 300),
           required_variables: Array.isArray((agent as any).required_variables) ? (agent as any).required_variables : [],
+          required_rules: { max_attempts: 3, ...(agent.required_rules || {}) },
           inactivity_timeout_minutes: normalizeNumber((agent as any).inactivity_timeout_minutes, 0),
           inactivity_message: (agent as any).inactivity_message || 'Como não recebi sua resposta, vou encerrar nosso atendimento por aqui. Se precisar, é só me chamar novamente! 😊',
           call_agent_config: { ...defaultCallAgentConfig, ...parsedConfig },
@@ -205,8 +209,8 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
         });
       } else {
         setFormData({
-          name: agent?.name || '',
-          description: agent?.description || '',
+          name: '',
+          description: '',
           avatar_url: '',
           ai_provider: 'openai',
           ai_model: 'gpt-4o-mini',
@@ -225,6 +229,7 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
           auto_handoff_after_failures: 3,
           takeover_timeout_seconds: 300,
           required_variables: [],
+          required_rules: { max_attempts: 3 },
           inactivity_timeout_minutes: 0,
           inactivity_message: 'Como não recebi sua resposta, vou encerrar nosso atendimento por aqui. Se precisar, é só me chamar novamente! 😊',
           call_agent_config: defaultCallAgentConfig,
@@ -293,6 +298,7 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
     try {
       const payload = {
         ...formData,
+        required_variables: formData.required_variables.filter(f => f.name.trim()),
         ai_api_key: formData.ai_api_key || undefined, // Não enviar se vazio
       };
 
@@ -665,13 +671,13 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
                   <div className="mt-4 space-y-3 border-t pt-4">
                     <div className="flex items-center gap-2">
                       <Brain className="h-4 w-4 text-primary" />
-                      <h4 className="font-medium text-sm">Agentes que ele pode consultar</h4>
+                      <h4 className="font-medium text-sm">Agentes com quem ele trabalha</h4>
                     </div>
 
                     <div className="flex items-center justify-between p-3 rounded-lg border">
                       <div>
-                        <p className="font-medium text-sm">Permitir todos os agentes</p>
-                        <p className="text-xs text-muted-foreground">Inclui os que você criar depois. Desligue para escolher um por um</p>
+                        <p className="font-medium text-sm">Consultar todos os agentes</p>
+                        <p className="text-xs text-muted-foreground">Inclui os que você criar depois. Desligue para escolher um por um e poder passar o cliente</p>
                       </div>
                       <Switch
                         checked={formData.call_agent_config.allow_all ?? true}
@@ -684,7 +690,7 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
 
                     {!formData.call_agent_config.allow_all && (
                       <div className="space-y-2">
-                        <p className="text-xs text-muted-foreground">Ligue os especialistas e diga quando consultar cada um. O cliente continua falando só com este agente.</p>
+                        <p className="text-xs text-muted-foreground">Ligue os agentes, escolha o que fazer com cada um e diga quando.</p>
                         {availableAgents.length === 0 ? (
                           <p className="text-xs text-muted-foreground italic p-3 border rounded-lg">
                             Nenhum outro agente criado. Crie um agente para cada assunto, por exemplo Financeiro ou Suporte, e volte aqui.
@@ -700,7 +706,7 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
                                     <p className="font-medium text-sm">
                                       {ag.name}
                                       {ag.is_active === false && (
-                                        <span className="ml-2 text-xs font-normal text-destructive">Desligado: ative para poder ser consultado</span>
+                                        <span className="ml-2 text-xs font-normal text-destructive">Desligado: ative para ele participar</span>
                                       )}
                                     </p>
                                     <p className="text-xs text-muted-foreground truncate">{ag.description || 'Sem descrição'}</p>
@@ -713,16 +719,24 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
                                 {isSelected && (
                                   <div className="pt-2 border-t space-y-2">
                                     <div>
-                                      <Label className="text-xs">Quando consultar este agente?</Label>
+                                      <Label className="text-xs">O que fazer</Label>
+                                      <Select value={rule?.mode || 'consult'} onValueChange={(v) => updateAgentRule(ag.id, 'mode', v)}>
+                                        <SelectTrigger className="mt-1 h-9 text-xs" aria-label={`O que fazer com ${ag.name}`}><SelectValue /></SelectTrigger>
+                                        <SelectContent>
+                                          <SelectItem value="consult">Consultar: ele pergunta e continua atendendo</SelectItem>
+                                          <SelectItem value="transfer">Passar o cliente: o outro assume a conversa</SelectItem>
+                                          <SelectItem value="both">Os dois, conforme o caso</SelectItem>
+                                        </SelectContent>
+                                      </Select>
+                                    </div>
+                                    <div>
+                                      <Label className="text-xs">Quando?</Label>
                                       <Input
                                         placeholder="Ex: Quando o cliente perguntar sobre questões jurídicas, contratos..."
                                         value={rule?.topic_description || ''}
                                         onChange={(e) => updateAgentRule(ag.id, 'topic_description', e.target.value)}
                                         className="mt-1 text-xs h-8"
                                       />
-                                      <p className="text-xs text-muted-foreground mt-1">
-                                        Descreva em quais situações a IA deve consultar este agente
-                                      </p>
                                     </div>
                                   </div>
                                 )}
@@ -731,7 +745,7 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
                           })
                         )}
                         {availableAgents.length > 0 && !availableAgents.some(a => (formData.call_agent_config.allowed_agent_ids || []).includes(a.id)) && (
-                          <p className="text-xs text-destructive">Nenhum especialista ligado: este agente não vai consultar ninguém.</p>
+                          <p className="text-xs text-destructive">Nenhum agente ligado: este agente vai trabalhar sozinho.</p>
                         )}
                       </div>
                     )}
@@ -857,74 +871,12 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
                     </div>
                   </div>
 
-                  {/* Required Variables */}
-                  <div className="border-t pt-4 space-y-4">
-                    <div className="flex items-center gap-2">
-                      <MessageSquare className="h-4 w-4 text-primary" />
-                      <h4 className="font-medium text-sm">Variáveis Obrigatórias</h4>
-                    </div>
-                    <p className="text-xs text-muted-foreground">
-                      Configure quais informações a IA deve coletar obrigatoriamente antes de transferir. Se alguma estiver faltando, a IA perguntará ao cliente antes de transferir.
-                    </p>
-
-                    {formData.required_variables.map((variable, index) => (
-                      <div key={index} className="flex gap-2 items-start p-3 rounded-lg border">
-                        <div className="flex-1 space-y-2">
-                          <Input
-                            placeholder="Nome da variável"
-                            value={variable.name}
-                            onChange={(e) => {
-                              const updated = [...formData.required_variables];
-                              updated[index] = { ...updated[index], name: e.target.value };
-                              setFormData(prev => ({ ...prev, required_variables: updated }));
-                            }}
-                            className="h-8 text-sm"
-                          />
-                          <Input
-                            placeholder="Pergunta para coletar (ex: Qual o seu nome?)"
-                            value={variable.question}
-                            onChange={(e) => {
-                              const updated = [...formData.required_variables];
-                              updated[index] = { ...updated[index], question: e.target.value };
-                              setFormData(prev => ({ ...prev, required_variables: updated }));
-                            }}
-                            className="h-8 text-sm"
-                          />
-                        </div>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="h-8 w-8 shrink-0"
-                          onClick={() => {
-                            setFormData(prev => ({
-                              ...prev,
-                              required_variables: prev.required_variables.filter((_, i) => i !== index),
-                            }));
-                          }}
-                        >
-                          <X className="h-4 w-4" />
-                        </Button>
-                      </div>
-                    ))}
-
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => {
-                        setFormData(prev => ({
-                          ...prev,
-                          required_variables: [...prev.required_variables, { name: '', question: '' }],
-                        }));
-                      }}
-                    >
-                      <Plus className="h-4 w-4 mr-2" />
-                      Adicionar Variável
-                    </Button>
-
-                    <p className="text-xs text-muted-foreground italic">
-                      💡 A IA vai coletar essas informações naturalmente durante a conversa. Antes de transferir, ela verificará se todas foram preenchidas e perguntará as que faltam.
-                    </p>
-                  </div>
+                  <RequiredFieldsEditor
+                    fields={formData.required_variables}
+                    rules={formData.required_rules}
+                    onFieldsChange={(required_variables) => setFormData(prev => ({ ...prev, required_variables }))}
+                    onRulesChange={(required_rules) => setFormData(prev => ({ ...prev, required_rules }))}
+                  />
 
                   {/* Inactivity Timeout */}
                   <div className="border-t pt-4 space-y-4">

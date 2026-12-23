@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { lazy, Suspense, useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { MainLayout } from '@/components/layout/MainLayout';
 import { Button } from '@/components/ui/button';
@@ -9,7 +9,8 @@ import { Input } from '@/components/ui/input';
 import { 
   Bot, Plus, Search, Settings, Database, Zap, 
   MessageSquare, BarChart3, Trash2, Copy, MoreVertical,
-  Brain, Globe, FileText, Sparkles, Loader2, Play, Activity
+  Brain, Globe, FileText, Sparkles, Loader2, Play, Activity,
+  LayoutGrid, Network, Users
 } from 'lucide-react';
 import { useAIAgents, AIAgent, AIAgentRealtimeLog } from '@/hooks/use-ai-agents';
 import { toast } from 'sonner';
@@ -17,6 +18,7 @@ import { AgentEditorDialog } from '@/components/ai-agents/AgentEditorDialog';
 import { AgentStatsDialog } from '@/components/ai-agents/AgentStatsDialog';
 import { KnowledgeBaseDialog } from '@/components/ai-agents/KnowledgeBaseDialog';
 import { AgentTestChatDialog } from '@/components/ai-agents/AgentTestChatDialog';
+import { AgentTemplatesDialog } from '@/components/ai-agents/AgentTemplatesDialog';
 import { API_URL, getAuthToken } from '@/lib/api';
 import { useAuth } from '@/contexts/AuthContext';
 import {
@@ -37,11 +39,15 @@ import {
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
 
+const AgentNetwork = lazy(() => import('@/components/ai-agents/AgentNetwork').then((m) => ({ default: m.AgentNetwork })));
+
 export default function AgentesIA() {
   const navigate = useNavigate();
   const { user, modulesEnabled, pagePermissions } = useAuth();
   const [agents, setAgents] = useState<AIAgent[]>([]);
   const [search, setSearch] = useState('');
+  const [view, setView] = useState<'list' | 'network'>('list');
+  const [templatesOpen, setTemplatesOpen] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
   const [selectedAgent, setSelectedAgent] = useState<AIAgent | null>(null);
   const [statsOpen, setStatsOpen] = useState(false);
@@ -186,7 +192,7 @@ export default function AgentesIA() {
       generate_content: 'Gerar Conteúdo',
       summarize_history: 'Resumir',
       qualify_leads: 'Qualificar',
-      call_agent: 'Especialistas',
+      call_agent: 'Outros agentes',
     };
     return labels[cap] || cap;
   };
@@ -252,6 +258,10 @@ export default function AgentesIA() {
             <Button variant="outline" onClick={() => { setStatsAgent(null); setStatsOpen(true); }}>
               <BarChart3 className="h-4 w-4 mr-2" />
               Relatório da IA
+            </Button>
+            <Button variant="outline" onClick={() => setTemplatesOpen(true)}>
+              <Users className="h-4 w-4 mr-2" />
+              Modelos
             </Button>
             <Button onClick={() => { setSelectedAgent(null); setEditorOpen(true); }}>
               <Plus className="h-4 w-4 mr-2" />
@@ -322,8 +332,19 @@ export default function AgentesIA() {
           </Card>
         </div>
 
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="inline-flex rounded-lg border p-1">
+            <Button size="sm" variant={view === 'list' ? 'secondary' : 'ghost'} aria-pressed={view === 'list'} onClick={() => setView('list')}>
+              <LayoutGrid className="h-4 w-4 mr-2" />
+              Lista
+            </Button>
+            <Button size="sm" variant={view === 'network' ? 'secondary' : 'ghost'} aria-pressed={view === 'network'} onClick={() => setView('network')}>
+              <Network className="h-4 w-4 mr-2" />
+              Rede
+            </Button>
+          </div>
         {/* Search */}
-        <div className="relative max-w-md">
+        {view === 'list' && <div className="relative flex-1 min-w-[200px] max-w-md">
           <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 h-4 w-4 text-muted-foreground" />
           <Input
             placeholder="Buscar agentes..."
@@ -331,7 +352,20 @@ export default function AgentesIA() {
             onChange={(e) => setSearch(e.target.value)}
             className="pl-10"
           />
+        </div>}
         </div>
+
+        {view === 'network' && (agents.length === 0 ? (
+          <p className="rounded-lg border border-dashed p-8 text-center text-sm text-muted-foreground">
+            Nenhum agente criado. Use <strong>Modelos</strong> para criar uma equipe já ligada.
+          </p>
+        ) : (
+          <Suspense fallback={<div className="flex justify-center py-12"><Loader2 className="h-8 w-8 animate-spin text-primary" /></div>}>
+            <AgentNetwork agents={agents} onSelect={(agent) => { setSelectedAgent(agent); setEditorOpen(true); }} />
+          </Suspense>
+        ))}
+
+        {view === 'list' && <>
 
         {/* Painel de logs em tempo real */}
         <Card>
@@ -548,9 +582,17 @@ export default function AgentesIA() {
             ))}
           </div>
         )}
+        </>}
       </div>
 
       {/* Dialogs */}
+      <AgentTemplatesDialog
+        open={templatesOpen}
+        onOpenChange={setTemplatesOpen}
+        agents={agents}
+        onCreated={() => { loadAgents(); setView('network'); }}
+      />
+
       <AgentEditorDialog
         open={editorOpen}
         onOpenChange={setEditorOpen}
