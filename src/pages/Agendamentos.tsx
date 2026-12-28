@@ -364,7 +364,9 @@ const Agendamentos = () => {
           <DialogHeader>
             <DialogTitle>Editar Agendamento</DialogTitle>
             <DialogDescription>
-              Altere a mensagem ou data do agendamento
+              {selectedMessage?.message_type === "template"
+                ? "É um template aprovado pela Meta: só a data pode mudar"
+                : "Altere a mensagem ou data do agendamento"}
             </DialogDescription>
           </DialogHeader>
           
@@ -373,6 +375,7 @@ const Agendamentos = () => {
               <label className="text-sm font-medium">Mensagem</label>
               <Textarea
                 value={editContent}
+                disabled={selectedMessage?.message_type === "template"}
                 onChange={(e) => setEditContent(e.target.value)}
                 rows={4}
                 className="mt-1"

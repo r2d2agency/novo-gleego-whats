@@ -1,49 +1,22 @@
 import { query } from './db.js';
 import * as whatsappProvider from './lib/whatsapp-provider.js';
-import { buildTemplateComponents } from './lib/meta-template-send.js';
+import { sendMetaTemplate } from './lib/meta-template-send.js';
+import { asJson, conversationNumber } from './lib/chat-template.js';
 
 async function sendScheduledMetaTemplate(msg) {
-  if (!msg.meta_token || !msg.meta_phone_number_id) {
-    return { error: 'Conexão Meta sem token ou phone number ID configurado' };
-  }
-  const cleanPhone = String(msg.contact_phone || msg.remote_jid || '').replace(/\D/g, '');
-  if (!cleanPhone) return { error: 'Telefone do contato não encontrado' };
-
-  let components = null;
-  let paramValues = {};
-  try { components = msg.template_components ? JSON.parse(msg.template_components) : null; } catch {}
-  try { paramValues = msg.template_params ? JSON.parse(msg.template_params) : {}; } catch {}
-
-  const builtComponents = buildTemplateComponents(components || [], paramValues, {
-    name: msg.contact_name,
-    phone: cleanPhone,
-  });
-  const body = {
-    messaging_product: 'whatsapp',
-    to: cleanPhone,
-    type: 'template',
-    template: {
-      name: msg.template_name,
-      language: { code: msg.template_language || 'pt_BR' },
-      ...(builtComponents.length ? { components: builtComponents } : {}),
-    },
-  };
+  const phone = conversationNumber(msg);
   try {
-    const response = await fetch(`https://graph.facebook.com/v21.0/${msg.meta_phone_number_id}/messages`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${msg.meta_token}` },
-      body: JSON.stringify(body),
+    const { metaMessageId } = await sendMetaTemplate({
+      metaToken: msg.meta_token,
+      metaPhoneNumberId: msg.meta_phone_number_id,
+      toPhone: phone,
+      templateName: msg.template_name,
+      language: msg.template_language,
+      components: asJson(msg.template_components, []),
+      paramValues: asJson(msg.template_params, {}),
+      contact: { name: msg.contact_name, phone },
     });
-    const result = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      const err = result?.error || {};
-      return { error: err.error_user_msg || err.message || `HTTP ${response.status}` };
-    }
-    return {
-      success: true,
-      messageId: result?.messages?.[0]?.id || `template_scheduled_${msg.id}`,
-      content: msg.content || msg.template_name,
-    };
+    return { success: true, messageId: metaMessageId };
   } catch (error) {
     return { error: error.message || 'Erro ao enviar template Meta' };
   }
@@ -134,6 +107,7 @@ export async function executeScheduledMessages() {
         conn.meta_token,
         conn.meta_phone_number_id,
         conv.contact_phone,
+        conv.contact_name,
         conn.status as connection_status
       FROM scheduled_messages sm
       JOIN conversations conv ON conv.id = sm.conversation_id
@@ -197,6 +171,9 @@ export async function executeScheduledMessages() {
         wapi_token: msg.wapi_token,
         uazapi_url: msg.uazapi_url,
         uazapi_token: msg.uazapi_token,
+        meta_token: msg.meta_token,
+        meta_phone_number_id: msg.meta_phone_number_id,
+        connection_id: msg.connection_id,
       };
 
       // Check if we need to send text separately from media

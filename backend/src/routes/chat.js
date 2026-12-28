@@ -3,7 +3,8 @@ import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
 import { getUserConnections, getUserOrganization } from '../lib/user-connections.js';
 import * as whatsappProvider from '../lib/whatsapp-provider.js';
-import { buildTemplateComponents, resolveParamValue } from '../lib/meta-template-send.js';
+import { getMetaConnection, getDealContact, sendTemplateAsUser, conversationNumber, badRequest } from '../lib/chat-template.js';
+import { ensureContactConversation, phoneVariants } from '../lib/crm-conversation.js';
 import { findPhoneDuplicates, mergePhoneDuplicates } from '../lib/merge-phone-duplicates.js';
 import { startAgentSession, stopAgentSession, getActiveAgentSession, pauseSessionForHumanReply, setHumanTakeover, triggerAgentFirstMessage } from '../lib/ai-agent-processor.js';
 import { filenameFromContent } from '../lib/uazapi-media.js';
@@ -1138,10 +1139,12 @@ router.get('/conversations/list-by-phone/:phone', authenticate, async (req, res)
          AND (
            regexp_replace(COALESCE(conv.contact_phone, ''), '\\D', '', 'g') LIKE '%' || $2 || '%'
            OR regexp_replace(COALESCE(conv.remote_jid, ''), '\\D', '', 'g') LIKE '%' || $2 || '%'
+           OR conv.contact_phone = ANY($3::text[])
+           OR split_part(conv.remote_jid, '@', 1) = ANY($3::text[])
          )
        ORDER BY conv.last_message_at DESC NULLS LAST
        LIMIT 100`,
-      [connectionIds, needle]
+      [connectionIds, needle, phoneVariants(digits)]
     );
     res.json(result.rows);
   } catch (error) {
@@ -2331,6 +2334,23 @@ router.post('/conversations/:id/messages', authenticate, async (req, res) => {
   }
 });
 
+// Recusa da Meta ou pedido inválido: devolve o motivo para a tela
+function templateErrorResponse(res, error, fallback) {
+  const meta = error.metaError;
+  if (!meta && !error.expose) {
+    console.error(fallback, error);
+    return res.status(500).json({ error: error.message || fallback });
+  }
+  if (meta) console.error('Meta template send error:', { status: error.status, metaError: meta });
+  // 401/403 da Meta não é sessão vencida do usuário
+  const status = meta && [401, 403].includes(error.status) ? 400 : error.status || 400;
+  return res.status(status).json({
+    error: error.message,
+    meta_error_code: meta?.code,
+    meta_error_subcode: meta?.error_subcode,
+  });
+}
+
 // Send Meta template message
 router.post('/conversations/:id/send-template', authenticate, async (req, res) => {
   try {
@@ -2339,127 +2359,87 @@ router.post('/conversations/:id/send-template', authenticate, async (req, res) =
       return res.status(403).json({ error: 'Sem permissão' });
     }
 
-    const { id } = req.params;
     const { template_name, language, components, param_values } = req.body;
     const connectionIds = await getUserConnections(req.userId);
+    const conversation = (await query(
+      `SELECT * FROM conversations WHERE id = $1 AND connection_id = ANY($2)`,
+      [req.params.id, connectionIds]
+    )).rows[0];
+    if (!conversation) return res.status(404).json({ error: 'Conversa não encontrada' });
 
-    const convResult = await query(
-      `SELECT conv.*, conn.meta_token, conn.meta_phone_number_id, conn.meta_waba_id, conn.provider, conn.status as connection_status
-       FROM conversations conv
-       JOIN connections conn ON conn.id = conv.connection_id
-       WHERE conv.id = $1 AND conv.connection_id = ANY($2)`,
-      [id, connectionIds]
-    );
+    const phone = conversationNumber(conversation);
+    if (!phone) return res.status(400).json({ error: 'Telefone do contato não encontrado' });
 
-    if (convResult.rows.length === 0) {
-      return res.status(404).json({ error: 'Conversa não encontrada' });
-    }
-
-    const conversation = convResult.rows[0];
-
-    if (conversation.provider !== 'meta') {
-      return res.status(400).json({ error: 'Templates só podem ser enviados em conexões Meta' });
-    }
-
-    if (!conversation.meta_token || !conversation.meta_phone_number_id) {
-      return res.status(400).json({ error: 'Token ou Phone Number ID não configurados' });
-    }
-
-    const cleanPhone = String(conversation.contact_phone || conversation.remote_jid || '').replace(/\D/g, '');
-    if (!cleanPhone) {
-      return res.status(400).json({ error: 'Telefone do contato não encontrado' });
-    }
-
-    // Build template components with parameter values using unified helper
-    
-    const templateComponents = buildTemplateComponents(components || [], param_values || {}, {
-      name: conversation.contact_name || '',
-      phone: cleanPhone,
+    const message = await sendTemplateAsUser({
+      connection: await getMetaConnection(conversation.connection_id, connectionIds),
+      conversationId: conversation.id,
+      phone,
+      contact: { name: conversation.contact_name || '', phone },
+      template: { name: template_name, language, components, params: param_values },
+      userId: req.userId,
+      claim: claimsOnSend(userOrg, conversation),
     });
-
-    // Send template via Meta API
-    const metaBody = {
-      messaging_product: 'whatsapp',
-      to: cleanPhone,
-      type: 'template',
-      template: {
-        name: template_name,
-        language: { code: language || 'pt_BR' },
-        ...(templateComponents.length > 0 ? { components: templateComponents } : {}),
-      },
-    };
-
-    console.log('[Template Send] Payload:', JSON.stringify(metaBody, null, 2));
-
-    const response = await fetch(
-      `https://graph.facebook.com/v21.0/${conversation.meta_phone_number_id}/messages`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${conversation.meta_token}`,
-        },
-        body: JSON.stringify(metaBody),
-      }
-    );
-
-    const result = await response.json().catch(() => ({}));
-
-    if (!response.ok) {
-      const metaErr = result?.error || {};
-      const errorMsg = metaErr.error_user_msg || metaErr.message || `HTTP ${response.status}`;
-      console.error('Meta template send error:', { status: response.status, metaBody, metaError: metaErr });
-      const isParamError = /param/i.test(errorMsg) || /variable/i.test(errorMsg) || response.status === 400;
-      return res.status(response.status).json({ 
-        error: errorMsg, 
-        meta_error_code: metaErr.code, 
-        meta_error_subcode: metaErr.error_subcode,
-        details: isParamError ? 'Verifique se todos os parâmetros {{1}}, {{2}}... foram preenchidos corretamente.' : undefined
-      });
-    }
-
-    const metaMessageId = result?.messages?.[0]?.id || `template_${Date.now()}`;
-
-    // Build readable content from template using unified helper
-    
-    const bodyComp = (components || []).find(c => (c.type || '').toUpperCase() === 'BODY');
-    let readableContent = bodyComp?.text || template_name;
-    const contactObj = { name: conversation.contact_name || '', phone: cleanPhone };
-    
-    if (param_values) {
-      Object.entries(param_values).forEach(([key, value]) => {
-        readableContent = readableContent.replace(key, resolveParamValue(value, contactObj));
-      });
-    }
-
-    // Save to DB
-    const messageResult = await query(
-      `INSERT INTO chat_messages 
-        (conversation_id, message_id, from_me, sender_id, content, message_type, status, timestamp)
-       VALUES ($1, $2, true, $3, $4, 'text', 'sent', NOW())
-       RETURNING *`,
-      [id, metaMessageId, req.userId, `📋 ${readableContent}`]
-    );
-
-    // Update conversation
-    await query(
-      `UPDATE conversations 
-       SET last_message_at = NOW(), updated_at = NOW(),
-           attendance_status = CASE WHEN attendance_status = 'waiting' THEN 'attending' ELSE attendance_status END,
-           accepted_by = CASE WHEN attendance_status = 'waiting' THEN $2::uuid ELSE accepted_by END,
-           accepted_at = CASE WHEN attendance_status = 'waiting' THEN NOW() ELSE accepted_at END,
-           assigned_to = CASE
-             WHEN attendance_status = 'waiting' THEN $2::uuid
-             WHEN $3::boolean THEN COALESCE(assigned_to, $2::uuid)
-             ELSE assigned_to END
-       WHERE id = $1`,
-      [id, req.userId, claimsOnSend(userOrg, conversation)]
-    );
-
-    res.status(201).json(messageResult.rows[0]);
+    res.status(201).json(message);
   } catch (error) {
-    console.error('Send template error:', error);
-    res.status(500).json({ error: error.message || 'Erro ao enviar template' });
+    templateErrorResponse(res, error, 'Erro ao enviar template');
+  }
+});
+
+// Envia (ou agenda) um template para o contato vinculado à negociação
+router.post('/deals/:dealId/template', authenticate, async (req, res) => {
+  try {
+    const userOrg = await getUserOrganization(req.userId);
+    if (!userOrg || isViewOnlyRole(userOrg.role)) {
+      return res.status(403).json({ error: 'Sem permissão' });
+    }
+
+    const { contact_id, connection_id, template_name, language, components, param_values, scheduled_at } = req.body;
+    if (!template_name) throw badRequest('Escolha um template');
+    const scheduledDate = scheduled_at ? new Date(scheduled_at) : null;
+    if (scheduledDate && !(scheduledDate > new Date())) throw badRequest('Data de agendamento deve ser no futuro');
+
+    const connection = await getMetaConnection(connection_id, await getUserConnections(req.userId));
+    const contact = await getDealContact(req.params.dealId, contact_id, userOrg.organization_id);
+    const addHistory = (action) => query(
+      `INSERT INTO crm_deal_history (deal_id, user_id, action, to_value) VALUES ($1, $2, $3, $4)`,
+      [contact.deal_id, req.userId, action, template_name]
+    ).catch((e) => console.error('Template history error:', e.message));
+
+    if (scheduledDate) {
+      const conversationId = await ensureContactConversation(connection.id, contact.phone, contact.name);
+      // Conversa recém-criada fica com quem agendou; sem dono ela sumiria da lista dele
+      await query(
+        `UPDATE conversations SET assigned_to = COALESCE(assigned_to, $2) WHERE id = $1 AND $3::boolean`,
+        [conversationId, req.userId, claimsOnSend(userOrg, {})]
+      );
+      const params = param_values || {};
+      const body = (components || []).find((c) => String(c.type || '').toUpperCase() === 'BODY')?.text || template_name;
+      const content = body.replace(/\{\{\s*(\w+)\s*\}\}/g, (key) => params[key] || key);
+      const scheduled = (await query(
+        `INSERT INTO scheduled_messages
+          (conversation_id, connection_id, sender_id, content, message_type, scheduled_at,
+           template_name, template_language, template_components, template_params)
+         VALUES ($1, $2, $3, $4, 'template', $5, $6, $7, $8, $9)
+         RETURNING *`,
+        [conversationId, connection.id, req.userId, content, scheduledDate, template_name,
+          language || 'pt_BR', JSON.stringify(components || []), JSON.stringify(params)]
+      )).rows[0];
+      await addHistory('whatsapp_scheduled');
+      return res.status(201).json(scheduled);
+    }
+
+    const message = await sendTemplateAsUser({
+      connection,
+      phone: contact.phone,
+      contact,
+      template: { name: template_name, language, components, params: param_values },
+      userId: req.userId,
+      claim: claimsOnSend(userOrg, {}),
+    });
+    await addHistory('template_sent');
+    res.status(201).json(message);
+  } catch (error) {
+    templateErrorResponse(res, error, 'Erro ao enviar template');
   }
 });
 
@@ -3718,9 +3698,10 @@ router.get('/scheduled-messages-by-phone', authenticate, async (req, res) => {
       LEFT JOIN conversations c ON c.id = sm.conversation_id
       WHERE sm.connection_id = ANY($1) 
         AND sm.status = 'pending'
-        AND (c.contact_phone LIKE '%' || $2 || '%' OR c.remote_jid LIKE '%' || $2 || '%')
+        AND (c.contact_phone LIKE '%' || $2 || '%' OR c.remote_jid LIKE '%' || $2 || '%'
+          OR c.contact_phone = ANY($3::text[]) OR split_part(c.remote_jid, '@', 1) = ANY($3::text[]))
       ORDER BY sm.scheduled_at ASC`,
-      [connectionIds, normalizedPhone]
+      [connectionIds, normalizedPhone, phoneVariants(normalizedPhone)]
     );
 
     res.json(result.rows);
@@ -3810,7 +3791,8 @@ router.patch('/scheduled/:messageId', authenticate, async (req, res) => {
     let paramIndex = 1;
 
     if (content !== undefined) {
-      updates.push(`content = $${paramIndex}`);
+      // O texto do template é o aprovado pela Meta: só a data pode mudar
+      updates.push(`content = CASE WHEN template_name IS NULL THEN $${paramIndex} ELSE content END`);
       values.push(content);
       paramIndex++;
     }

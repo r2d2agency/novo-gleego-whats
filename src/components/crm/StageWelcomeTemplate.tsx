@@ -5,48 +5,11 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { TemplateHeaderMediaField } from "@/components/campanhas/TemplateHeaderMediaField";
 import { WelcomeMetaTemplate } from "@/hooks/use-crm-automation";
 import { api } from "@/lib/api";
-
-interface TemplateComponent {
-  type?: string;
-  format?: string;
-  text?: string;
-  buttons?: Array<{ type?: string; text?: string; url?: string }>;
-}
-
-interface MetaTemplate {
-  id: string;
-  name: string;
-  language: string;
-  connection_name?: string;
-  components: TemplateComponent[] | null;
-}
-
-const findComponent = (components: TemplateComponent[], type: string) =>
-  components.find((c) => (c.type || "").toUpperCase() === type);
-
-/** Campos a preencher: variáveis do cabeçalho/corpo ({{1}} ou {{nome}}) e botões com link variável. */
-function getParams(components: TemplateComponent[]) {
-  const text = `${findComponent(components, "HEADER")?.text || ""} ${findComponent(components, "BODY")?.text || ""}`;
-  const params = [...new Set(text.match(/\{\{\s*\w+\s*\}\}/g) || [])].map((key) => ({ key, label: key }));
-  (findComponent(components, "BUTTONS")?.buttons || []).forEach((b, i) => {
-    if (b.type === "URL" && b.url?.includes("{{")) {
-      params.push({ key: `{{button_${i}}}`, label: `Link do botão "${b.text || i + 1}"` });
-    }
-  });
-  return params;
-}
-
-function getMediaFormat(components: TemplateComponent[]) {
-  const format = (findComponent(components, "HEADER")?.format || "").toUpperCase();
-  return format === "IMAGE" || format === "VIDEO" || format === "DOCUMENT" ? format : null;
-}
+import { MetaTemplate, TemplateComponent, findComponent, getMediaFormat, getTemplateParams, isTemplateIncomplete } from "@/lib/meta-template";
 
 export function isWelcomeTemplateIncomplete(template?: WelcomeMetaTemplate | null) {
   if (!template?.name) return false;
-  const components = (template.components || []) as TemplateComponent[];
-  const keys = getParams(components).map((p) => p.key);
-  if (getMediaFormat(components)) keys.push("{{header_media}}");
-  return keys.some((key) => !template.params?.[key]?.trim());
+  return isTemplateIncomplete((template.components || []) as TemplateComponent[], template.params);
 }
 
 interface Props {
@@ -61,7 +24,7 @@ export function StageWelcomeTemplate({ value, onChange }: Props) {
   });
 
   const components = (value?.components || []) as TemplateComponent[];
-  const params = getParams(components);
+  const params = getTemplateParams(components);
   const mediaFormat = getMediaFormat(components);
   const setParam = (key: string, v: string) =>
     value && onChange({ ...value, params: { ...value.params, [key]: v } });

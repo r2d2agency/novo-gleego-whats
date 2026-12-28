@@ -3,10 +3,12 @@ import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Badge } from '@/components/ui/badge';
-import { MessageSquare, Loader2, RefreshCw, ExternalLink } from 'lucide-react';
+import { MessageSquare, Loader2, RefreshCw, ExternalLink, ChevronDown, FileText } from 'lucide-react';
 import { toast } from 'sonner';
 import { useNavigate } from 'react-router-dom';
 import { api } from '@/lib/api';
+import { cn } from '@/lib/utils';
+import { ConversationRecentMessages } from './ConversationRecentMessages';
 
 interface DealConversation {
   id: string;
@@ -29,14 +31,16 @@ interface DealConversationLinkerProps {
   dealId: string;
   contactPhone?: string;
   onLinked?: () => void;
+  onSendTemplate: () => void;
 }
 
-export function DealConversationLinker({ dealId, contactPhone, onLinked }: DealConversationLinkerProps) {
+export function DealConversationLinker({ dealId, contactPhone, onLinked, onSendTemplate }: DealConversationLinkerProps) {
   const navigate = useNavigate();
   const [conversations, setConversations] = useState<DealConversation[]>([]);
   const [loading, setLoading] = useState(true);
   const [selected, setSelected] = useState<string[]>([]);
   const [linking, setLinking] = useState(false);
+  const [openId, setOpenId] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     if (!contactPhone) {
@@ -48,6 +52,7 @@ export function DealConversationLinker({ dealId, contactPhone, onLinked }: DealC
     try {
       const rows = await api<DealConversation[]>(`/api/chat/conversations/list-by-phone/${encodeURIComponent(contactPhone)}`);
       setConversations(rows || []);
+      setOpenId(rows?.[0]?.id || null); // a mais recente já abre
     } catch {
       setConversations([]);
     } finally {
@@ -107,14 +112,20 @@ export function DealConversationLinker({ dealId, contactPhone, onLinked }: DealC
 
   return (
     <Card className="p-4 space-y-3">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <h4 className="font-medium flex items-center gap-2">
           <MessageSquare className="h-4 w-4 text-primary" />
           Conversas deste contato
         </h4>
-        <Button variant="ghost" size="icon" onClick={load} aria-label="Atualizar conversas">
-          <RefreshCw className="h-4 w-4" />
-        </Button>
+        <div className="flex items-center gap-1">
+          <Button size="sm" onClick={onSendTemplate} disabled={!contactPhone}>
+            <FileText className="h-4 w-4 mr-2" />
+            Enviar template
+          </Button>
+          <Button variant="ghost" size="icon" onClick={load} aria-label="Atualizar conversas">
+            <RefreshCw className="h-4 w-4" />
+          </Button>
+        </div>
       </div>
       {loading ? (
         <div className="flex justify-center py-6"><Loader2 className="h-5 w-5 animate-spin text-primary" /></div>
@@ -124,7 +135,8 @@ export function DealConversationLinker({ dealId, contactPhone, onLinked }: DealC
         <>
           <div className="space-y-2">
             {conversations.map((conversation) => (
-              <label key={conversation.id} className="flex items-start gap-3 rounded-lg border p-3 cursor-pointer hover:bg-muted/40">
+              <div key={conversation.id} className="rounded-lg border">
+              <label className="flex items-start gap-3 p-3 cursor-pointer hover:bg-muted/40">
                 <Checkbox checked={selected.includes(conversation.id)} onCheckedChange={() => toggle(conversation.id)} />
                 <div className="flex-1 min-w-0">
                   <div className="flex flex-wrap items-center gap-2 text-sm">
@@ -139,12 +151,24 @@ export function DealConversationLinker({ dealId, contactPhone, onLinked }: DealC
                 <Button
                   variant="ghost"
                   size="icon"
+                  onClick={(event) => { event.preventDefault(); setOpenId(openId === conversation.id ? null : conversation.id); }}
+                  aria-expanded={openId === conversation.id}
+                  aria-label="Ver mensagens"
+                  title="Ver mensagens"
+                >
+                  <ChevronDown className={cn('h-4 w-4 transition-transform', openId === conversation.id && 'rotate-180')} />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon"
                   onClick={(event) => { event.preventDefault(); navigate(`/chat?conversation=${conversation.id}`); }}
                   aria-label="Abrir no chat"
                 >
                   <ExternalLink className="h-4 w-4" />
                 </Button>
               </label>
+              {openId === conversation.id && <ConversationRecentMessages conversationId={conversation.id} />}
+              </div>
             ))}
           </div>
           <Button onClick={handleLink} disabled={linking || selected.length === 0}>

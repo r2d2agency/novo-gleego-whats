@@ -207,7 +207,7 @@ export async function sendMetaTemplate({
   const bodyComp = (components || []).find(c => (c.type || '').toUpperCase() === 'BODY');
   let readable = bodyComp?.text || templateName;
   Object.entries(paramValues || {}).forEach(([k, v]) => {
-    readable = readable.replace(k, resolveParamValue(v, contact));
+    readable = readable.replaceAll(k, () => resolveParamValue(v, contact));
   });
 
   return { metaMessageId, readable, payload };

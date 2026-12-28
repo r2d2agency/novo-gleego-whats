@@ -407,6 +407,13 @@ export function ChatMessageBubble({
           </div>
         )}
 
+        {/* A Meta não deixa assinar template: o nome de quem enviou só aparece aqui, para a equipe */}
+        {msg.from_me && msg.sender_name && !msg.ai_agent_name && (msg.message_type === 'template' || msg.content?.startsWith('📋 ')) && (
+          <div className="text-xs font-semibold mb-1" title="Só a equipe vê este nome">
+            {msg.sender_name}
+          </div>
+        )}
+
         {/* Forwarded indicator */}
         {msg.is_forwarded && !msg.from_me && (
           <div className="flex items-center gap-1 text-[10px] text-muted-foreground italic mb-1">

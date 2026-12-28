@@ -19,6 +19,8 @@ import { generateProposalPdf } from "./ProposalPdf";
 import { ProposalEditorDialog } from "./ProposalEditorDialog";
 import { DealCallsSection } from "./DealCallsSection";
 import { DealConversationLinker } from "./DealConversationLinker";
+import { SendTemplateDialog } from "@/components/chat/SendTemplateDialog";
+import type { TemplateSelection } from "@/lib/meta-template";
 import { api } from "@/lib/api";
 import { Building2, User, Phone, Calendar as CalendarIcon, Clock, CheckCircle, Plus, Trash2, Paperclip, MessageSquare, ChevronRight, Edit2, Save, X, FileText, Image, Loader2, Upload, Search, UserPlus, Building, Mail, Video, Send, ClipboardList, RefreshCw, Flame, FileSignature, ThumbsUp, ThumbsDown, Pause, Play, Sparkles } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -109,6 +111,10 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
   const [whatsAppCalendarOpen, setWhatsAppCalendarOpen] = useState(false);
   const [isSchedulingWhatsApp, setIsSchedulingWhatsApp] = useState(false);
   const [scheduledWhatsAppMessages, setScheduledWhatsAppMessages] = useState<any[]>([]);
+  // Template da Meta: enviar agora ou escolher para o agendamento
+  const [templateDialog, setTemplateDialog] = useState<"send" | "schedule" | null>(null);
+  const [whatsAppTemplate, setWhatsAppTemplate] = useState<TemplateSelection | null>(null);
+  const [conversationsVersion, setConversationsVersion] = useState(0);
 
   // Company edit states
   const [isEditingCompany, setIsEditingCompany] = useState(false);
@@ -238,7 +244,7 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
   const recalculateScore = useRecalculateDealScore();
 
   // Projects
-  const { modulesEnabled } = useAuth();
+  const { modulesEnabled, user: authUser } = useAuth();
   const projectsEnabled = modulesEnabled.projects;
   const { data: dealProjects } = useProjectsByDeal(projectsEnabled ? (deal?.id || null) : null);
   const { create: createProject } = useProjectMutations();
@@ -263,6 +269,41 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
   useEffect(() => {
     setNewTaskAssignedTo(currentDeal?.owner_id || "");
   }, [currentDeal?.id, currentDeal?.owner_id]);
+
+  const templateContact = currentDeal?.contacts?.find(c => c.is_primary) || currentDeal?.contacts?.[0];
+
+  // O template escolhido é do contato deste card
+  useEffect(() => {
+    setWhatsAppTemplate(null);
+    setTemplateDialog(null);
+  }, [deal?.id, open]);
+
+  const openTemplateDialog = (mode: "send" | "schedule") => {
+    if (!templateContact?.phone) {
+      toast.error("Vincule um contato com telefone à negociação");
+      return;
+    }
+    setTemplateDialog(mode);
+  };
+
+  const postDealTemplate = ({ preview: _preview, ...template }: TemplateSelection, scheduledAt?: string) =>
+    api(`/api/chat/deals/${deal!.id}/template`, {
+      method: "POST",
+      body: { ...template, contact_id: templateContact?.id, scheduled_at: scheduledAt },
+    });
+
+  const handleTemplateSubmit = async (selection: TemplateSelection) => {
+    if (templateDialog === "schedule") {
+      setWhatsAppTemplate(selection);
+      return;
+    }
+    await postDealTemplate(selection);
+    toast.success("Template enviado!");
+    queryClient.invalidateQueries({ queryKey: ["crm-deal", deal!.id] });
+    queryClient.invalidateQueries({ queryKey: ["deal-conversation-messages"] });
+    setConversationsVersion((v) => v + 1);
+    setActiveTab("conversations");
+  };
 
   // Load scheduled messages for deal's primary contact
   const loadScheduledMessages = async () => {
@@ -788,8 +829,8 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
       <DialogContent className="max-w-4xl h-[95vh] max-h-[95vh] flex flex-col" aria-describedby={undefined}>
         <DialogHeader>
           <DialogTitle className="sr-only">Detalhes da Negociação</DialogTitle>
-          <div className="flex items-start justify-between">
-            <div className="flex-1 min-w-0">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="flex-1 min-w-[14rem]">
               {isEditingTitle ? (
                 <div className="flex items-center gap-2">
                   <Input
@@ -903,7 +944,7 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
                 )}
               </div>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center justify-end gap-2">
               {projectsEnabled && (
                 <Button variant="outline" size="sm" onClick={() => { setShowNewProject(true); setActiveTab("projects"); }} title="Solicitar Projeto">
                   <FolderKanban className="h-4 w-4 mr-2" />
@@ -927,6 +968,10 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
               <Button variant="outline" size="sm" onClick={handleOpenChat}>
                 <MessageSquare className="h-4 w-4 mr-2" />
                 Chat
+              </Button>
+              <Button variant="outline" size="sm" onClick={() => openTemplateDialog("send")} title="Enviar template aprovado de WhatsApp">
+                <FileText className="h-4 w-4 mr-2" />
+                Template
               </Button>
               <div className="flex items-center gap-1 border rounded-lg p-1 bg-muted/30">
                 {currentDeal?.status !== 'won' && (
@@ -1611,13 +1656,30 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
                       </h5>
                       
                       <div className="space-y-2">
-                        <Textarea
-                          placeholder="Digite a mensagem..."
-                          value={whatsAppContent}
-                          onChange={(e) => setWhatsAppContent(e.target.value)}
-                          rows={2}
-                          className="text-sm resize-none"
-                        />
+                        {whatsAppTemplate ? (
+                          <div className="rounded-md border bg-background p-2 text-sm">
+                            <div className="flex items-center gap-2">
+                              <FileText className="h-4 w-4 shrink-0 text-primary" />
+                              <span className="min-w-0 flex-1 truncate font-medium">{whatsAppTemplate.template_name}</span>
+                              <Button variant="ghost" size="icon" className="h-6 w-6" onClick={() => setWhatsAppTemplate(null)} aria-label="Remover template">
+                                <X className="h-3 w-3" />
+                              </Button>
+                            </div>
+                            <p className="mt-1 max-h-32 overflow-y-auto whitespace-pre-wrap break-words text-xs text-muted-foreground">{whatsAppTemplate.preview}</p>
+                          </div>
+                        ) : (
+                          <Textarea
+                            placeholder="Digite a mensagem..."
+                            value={whatsAppContent}
+                            onChange={(e) => setWhatsAppContent(e.target.value)}
+                            rows={2}
+                            className="text-sm resize-none"
+                          />
+                        )}
+                        <Button variant="outline" size="sm" className="w-full" onClick={() => openTemplateDialog("schedule")}>
+                          <FileText className="h-4 w-4 mr-2" />
+                          {whatsAppTemplate ? "Trocar template" : "Usar template aprovado"}
+                        </Button>
                         
                         <div className="flex gap-2 flex-wrap">
                           <Popover open={whatsAppCalendarOpen} onOpenChange={setWhatsAppCalendarOpen}>
@@ -1653,7 +1715,7 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
                         
                         <Button 
                           onClick={async () => {
-                            if (!whatsAppDate || !whatsAppContent.trim()) {
+                            if (!whatsAppDate || (!whatsAppTemplate && !whatsAppContent.trim())) {
                               toast.error("Preencha a mensagem e selecione uma data");
                               return;
                             }
@@ -1670,26 +1732,32 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
                               const scheduledDate = new Date(whatsAppDate);
                               scheduledDate.setHours(hours, minutes, 0, 0);
                               
-                              await api("/api/chat/schedule-message-by-phone", {
-                                method: "POST",
-                                body: {
-                                  phone: primaryContact.phone,
-                                  content: whatsAppContent,
-                                  scheduled_at: scheduledDate.toISOString(),
-                                },
-                              });
-                              
-                              // Log history
-                              await api(`/api/crm/deals/${deal.id}/history`, {
-                                method: "POST",
-                                body: {
-                                  action: 'whatsapp_scheduled',
-                                  to_value: whatsAppContent.length > 30 ? whatsAppContent.substring(0, 30) + "..." : whatsAppContent
-                                }
-                              }).catch(console.error);
+                              if (whatsAppTemplate) {
+                                await postDealTemplate(whatsAppTemplate, scheduledDate.toISOString());
+                                queryClient.invalidateQueries({ queryKey: ["crm-deal", deal.id] });
+                              } else {
+                                await api("/api/chat/schedule-message-by-phone", {
+                                  method: "POST",
+                                  body: {
+                                    phone: primaryContact.phone,
+                                    content: whatsAppContent,
+                                    scheduled_at: scheduledDate.toISOString(),
+                                  },
+                                });
+                                
+                                // Log history
+                                await api(`/api/crm/deals/${deal.id}/history`, {
+                                  method: "POST",
+                                  body: {
+                                    action: 'whatsapp_scheduled',
+                                    to_value: whatsAppContent.length > 30 ? whatsAppContent.substring(0, 30) + "..." : whatsAppContent
+                                  }
+                                }).catch(console.error);
+                              }
                               
                               toast.success("Mensagem agendada!");
                               setWhatsAppContent("");
+                              setWhatsAppTemplate(null);
                               setWhatsAppDate(undefined);
                               setWhatsAppTime("09:00");
                               
@@ -1701,7 +1769,7 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
                               setIsSchedulingWhatsApp(false);
                             }
                           }}
-                          disabled={!whatsAppDate || !whatsAppContent.trim() || isSchedulingWhatsApp || !currentDeal?.contacts?.length}
+                          disabled={!whatsAppDate || (!whatsAppTemplate && !whatsAppContent.trim()) || isSchedulingWhatsApp || !currentDeal?.contacts?.length}
                           className="w-full"
                           size="sm"
                         >
@@ -2037,6 +2105,8 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
 
             <TabsContent value="conversations" className="m-0">
               <DealConversationLinker
+                key={conversationsVersion}
+                onSendTemplate={() => openTemplateDialog("send")}
                 dealId={deal.id}
                 contactPhone={currentDeal?.contacts?.find(c => c.is_primary)?.phone || currentDeal?.contacts?.[0]?.phone}
                 onLinked={() => queryClient.invalidateQueries({ queryKey: ['crm-deal', deal.id] })}
@@ -2661,9 +2731,10 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
                           {item.action === 'contact_removed' && `desvinculou o contato: "${item.from_value}"`}
                           {item.action === 'appointment_scheduled' && `agendou compromisso: "${item.to_value}"`}
                           {item.action === 'whatsapp_scheduled' && `agendou WhatsApp: "${item.to_value}"`}
+                          {item.action === 'template_sent' && `enviou o template: "${item.to_value}"`}
                           {item.action === 'note' && "adicionou uma nota"}
                           {item.action === 'automation_copied' && `copiou o card para "${item.to_value}" (automação)`}
-                          {!['automation_copied', 'created', 'stage_changed', 'value_changed', 'status_changed', 'owner_changed', 'description_changed', 'title_changed', 'company_changed', 'task_created', 'task_completed', 'task_deleted', 'contact_added', 'contact_removed', 'appointment_scheduled', 'whatsapp_scheduled', 'note'].includes(item.action) && item.action}
+                          {!['automation_copied', 'created', 'stage_changed', 'value_changed', 'status_changed', 'owner_changed', 'description_changed', 'title_changed', 'company_changed', 'task_created', 'task_completed', 'task_deleted', 'contact_added', 'contact_removed', 'appointment_scheduled', 'whatsapp_scheduled', 'template_sent', 'note'].includes(item.action) && item.action}
                         </p>
                         {item.notes && (
                           <div className="bg-muted/50 p-2 rounded mt-2 text-sm whitespace-pre-wrap border-l-2 border-primary/30">
@@ -2720,6 +2791,19 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
       contactPhone={currentDeal?.contacts?.[0]?.phone}
       contactName={currentDeal?.contacts?.[0]?.name}
       dealId={deal?.id}
+    />
+
+    <SendTemplateDialog
+      open={!!templateDialog}
+      onOpenChange={(v) => { if (!v) setTemplateDialog(null); }}
+      recipient={templateContact ? `${templateContact.name || "contato"} · ${templateContact.phone}` : undefined}
+      suggestions={[
+        { label: "Nome do contato", value: templateContact?.name },
+        { label: "Empresa", value: currentDeal?.company_name },
+        { label: "Meu nome", value: authUser?.name },
+      ]}
+      submitLabel={templateDialog === "schedule" ? "Usar este template" : "Enviar agora"}
+      onSubmit={handleTemplateSubmit}
     />
 
     <RequestSignatureDialog

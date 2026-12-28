@@ -77,6 +77,7 @@ import { useSpeechRecognition } from "@/hooks/use-speech-recognition";
 import { useAuth } from "@/contexts/AuthContext";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
+import { chatEvents } from "@/lib/chat-events";
 import { QuickRepliesPanel } from "./QuickRepliesPanel";
 import { useQuickReplies, QuickReply } from "@/hooks/use-quick-replies";
 import { ConversationSummaryPanel, SummaryBadge } from "./ConversationSummaryPanel";
@@ -1811,13 +1812,15 @@ export function ChatArea({
           open={showTemplateDialog}
           onOpenChange={setShowTemplateDialog}
           connectionId={conversation.connection_id}
-          conversationId={conversation.id}
-          contactPhone={conversation.contact_phone || ""}
-          onTemplateSent={() => {
-            // Reload messages after template sent
-            if (conversation?.id) {
-              onLoadMore();
-            }
+          recipient={conversation.contact_name || conversation.contact_phone || undefined}
+          suggestions={[
+            { label: "Nome do contato", value: conversation.contact_name },
+            { label: "Meu nome", value: user?.name },
+          ]}
+          onSubmit={async ({ connection_id: _connection, preview: _preview, ...template }) => {
+            await api(`/api/chat/conversations/${conversation.id}/send-template`, { method: "POST", body: template });
+            toast.success("Template enviado com sucesso!");
+            chatEvents.emit("new_message", { conversationId: conversation.id });
           }}
         />
       )}
