@@ -132,6 +132,7 @@ export function CRMAlerts() {
     if (alert.metadata.source === 'form') {
       return alert.metadata.form_name || 'Formulário';
     }
+    if (alert.metadata.source === 'site') return 'Site';
     return 'CRM';
   };
 
