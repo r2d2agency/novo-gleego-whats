@@ -6,7 +6,7 @@ import { authenticate } from '../middleware/auth.js';
 import { logError } from '../logger.js';
 import { getUserOrg, canManage } from './task-boards.js';
 import {
-  ensureSocialSchema, loadPosts, socialCounts, saveMedia, validateMedia, stageNeedsMedia, logEvent, contentHash,
+  ensureSocialSchema, loadPosts, socialCounts, saveMedia, cleanPostMedia, validateMedia, stageNeedsMedia, logEvent, contentHash,
   storageUsage, purgePostMedia, autoCleanup, fileSize, postFields, MOVES, STAGES, STAGE_LABEL, socialModuleEnabled, cleanMarks,
 } from '../lib/social-posts.js';
 import { notifyBoardClient } from '../lib/task-client-events.js';
@@ -821,6 +821,7 @@ router.post('/boards/:boardId/send-to-client', async (req, res) => {
     if (!r.rows.length) return res.status(400).json({ error: 'Nenhum post pronto para enviar' });
     const who = await actorName(req.userId);
     for (const post of r.rows) {
+      await cleanPostMedia(post.id);
       const media = (await query(`SELECT url FROM social_post_media WHERE post_id = $1 ORDER BY position`, [post.id])).rows;
       await query(
         `UPDATE social_posts SET stage = 'client_review', status = 'pending', sent_to_client_at = NOW(), stage_changed_at = NOW(), updated_at = NOW() WHERE id = $1`,
@@ -978,6 +979,7 @@ router.get('/media/:mediaId/download', async (req, res) => {
     if (!row) return res.status(404).json({ error: 'Arquivo não encontrado' });
     const ctx = await boardFor(req, res, row.board_id);
     if (!ctx) return;
+    await cleanPostMedia(row.post_id);
     const name = path.basename(String(row.url).split(/[?#]/)[0]);
     const local = path.join(uploadsDir, name);
     const ext = path.extname(name) || '';

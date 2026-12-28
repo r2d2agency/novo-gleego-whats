@@ -92,6 +92,7 @@ import { executeCarteiraReactivation } from './lib/carteira-reactivation.js';
 import { executeTaskReminders } from './task-reminder-scheduler.js';
 import { runDueRules } from './lib/social-rules.js';
 import { runDuePublications } from './lib/social-publish.js';
+import { cleanPendingMedia } from './lib/social-posts.js';
 import { executeSecretaryFollowups } from './secretary-followup-scheduler.js';
 import { executeSecretaryDigest } from './secretary-digest-scheduler.js';
 import { executeWaitReplyTimeouts } from './wait-reply-scheduler.js';
@@ -1504,6 +1505,15 @@ initDatabaseUntilReady().then(() => {
       }
     }, {
       timezone: 'America/Sao_Paulo'
+    });
+
+    // Social Mídia: tira os metadados das artes que já estavam no sistema (agendadas primeiro)
+    cron.schedule('* * * * *', async () => {
+      try {
+        await cleanPendingMedia();
+      } catch (error) {
+        console.error('📅 [CRON] Error cleaning social media metadata:', error);
+      }
     });
 
     // Secretary follow-up - checks every 30 minutes

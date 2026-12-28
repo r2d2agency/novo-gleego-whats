@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { query } from '../db.js';
 import { logError } from '../logger.js';
+import { stripFileMetadata } from './media-metadata.js';
 
 /**
  * Social Mídia: produção e aprovação de posts (foto, carrossel, Reels) por cliente.
@@ -111,6 +112,8 @@ export function ensureSocialSchema() {
           position INT NOT NULL DEFAULT 0
         )`,
         `ALTER TABLE social_post_media ADD COLUMN IF NOT EXISTS size_bytes BIGINT DEFAULT 0`,
+        // null = ainda não passou pela limpeza; false = não deu para limpar
+        `ALTER TABLE social_post_media ADD COLUMN IF NOT EXISTS metadata_clean BOOLEAN`,
         `CREATE INDEX IF NOT EXISTS idx_social_post_media_post ON social_post_media(post_id)`,
         `CREATE TABLE IF NOT EXISTS social_post_versions (
           id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -408,13 +411,68 @@ export function fileSize(url) {
   }
 }
 
+/** Tira os metadados (registro de IA, câmera, local, datas) do arquivo da arte. O endereço não muda. */
+async function cleanMediaFile(url) {
+  const f = localFile(url);
+  if (!f || !fs.existsSync(f)) return false;
+  try {
+    return await stripFileMetadata(f);
+  } catch (e) {
+    logError('[social] clean metadata', e, { file: path.basename(f) });
+    return false;
+  }
+}
+
 export async function saveMedia(postId, media) {
+  const before = await query(`SELECT url FROM social_post_media WHERE post_id = $1 AND metadata_clean = true`, [postId]);
+  const cleaned = new Set(before.rows.map((r) => r.url));
+  const ready = [];
+  for (const m of media) ready.push({ ...m, clean: cleaned.has(m.url) || (await cleanMediaFile(m.url)) });
   await query(`DELETE FROM social_post_media WHERE post_id = $1`, [postId]);
-  for (const [i, m] of media.entries()) {
+  for (const [i, m] of ready.entries()) {
     await query(
-      `INSERT INTO social_post_media (post_id, url, mimetype, position, size_bytes) VALUES ($1, $2, $3, $4, $5)`,
-      [postId, m.url, m.mimetype || null, i, fileSize(m.url)]
+      `INSERT INTO social_post_media (post_id, url, mimetype, position, size_bytes, metadata_clean) VALUES ($1, $2, $3, $4, $5, $6)`,
+      [postId, m.url, m.mimetype || null, i, fileSize(m.url), m.clean]
     );
+  }
+}
+
+async function cleanRows(rows) {
+  for (const m of rows) {
+    const clean = await cleanMediaFile(m.url);
+    await query(
+      `UPDATE social_post_media SET metadata_clean = $2, size_bytes = CASE WHEN $2::boolean THEN $3 ELSE size_bytes END WHERE id = $1`,
+      [m.id, clean, fileSize(m.url)]
+    );
+  }
+}
+
+/** Garante a arte sem metadados antes de enviar ao cliente, baixar ou publicar */
+export async function cleanPostMedia(postId) {
+  await ensureSocialSchema();
+  const r = await query(`SELECT id, url FROM social_post_media WHERE post_id = $1 AND metadata_clean IS NOT TRUE`, [postId]);
+  await cleanRows(r.rows);
+}
+
+let cleaning = false;
+/** Posts que já existiam: limpa aos poucos, começando pelos que vão ser publicados antes */
+export async function cleanPendingMedia({ limit = 20 } = {}) {
+  if (cleaning) return 0;
+  cleaning = true;
+  try {
+    await ensureSocialSchema();
+    const r = await query(
+      `SELECT m.id, m.url FROM social_post_media m JOIN social_posts p ON p.id = m.post_id
+        WHERE m.metadata_clean IS NULL AND p.archived_at IS NULL
+        ORDER BY (p.stage = 'published') ASC, (p.stage IN ('scheduled', 'to_schedule')) DESC,
+                 COALESCE(p.scheduled_for, p.created_at) ASC
+        LIMIT $1`,
+      [limit]
+    );
+    await cleanRows(r.rows);
+    return r.rows.length;
+  } finally {
+    cleaning = false;
   }
 }
 

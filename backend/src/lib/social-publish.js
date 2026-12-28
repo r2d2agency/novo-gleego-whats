@@ -2,7 +2,7 @@
 // O post aprovado é marcado para publicar (agora ou numa data); o agendador
 // publica, guarda o link e move o card para "Publicado".
 import { query } from '../db.js';
-import { logEvent, ensureSocialSchema } from './social-posts.js';
+import { logEvent, ensureSocialSchema, cleanPostMedia } from './social-posts.js';
 
 const GRAPH = `https://graph.facebook.com/${process.env.META_GRAPH_VERSION || 'v21.0'}`;
 export const PUBLISH_TARGETS = ['instagram', 'facebook'];
@@ -160,6 +160,7 @@ export async function publishPost(postId) {
     return { status: 'cancelled' };
   }
   const board = (await query(`SELECT * FROM task_boards WHERE id = $1`, [post.board_id])).rows[0];
+  await cleanPostMedia(postId);
   const media = (await query(`SELECT url, mimetype FROM social_post_media WHERE post_id = $1 ORDER BY position`, [postId])).rows;
   const targets = (post.publish_targets || []).filter((t) => PUBLISH_TARGETS.includes(t));
   const result = { ...(post.publish_result || {}) };
