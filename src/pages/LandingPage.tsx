@@ -1,1309 +1,352 @@
-import { useState } from "react";
-import { ScrollReveal } from "@/hooks/use-scroll-animation";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
+import { Check, ChevronDown, Loader2, Menu, X } from "lucide-react";
 import { useBranding } from "@/hooks/use-branding";
 import { API_URL } from "@/lib/api";
-import { toast } from "sonner";
-import {
-  MessageSquare,
-  Users,
-  Zap,
-  Send,
-  BarChart3,
-  Clock,
-  Shield,
-  Headphones,
-  Bot,
-  CheckCircle2,
-  ArrowRight,
-  Menu,
-  X,
-  Loader2,
-  Building2,
-  Brain,
-  Target,
-  Calendar,
-  TrendingUp,
-  Star,
-  Sparkles,
-  FileText,
-  Globe,
-  Bell,
-  RefreshCw,
-  Scale,
-  Gavel,
-  Briefcase,
-  FolderOpen,
-  ClipboardList,
-  UserCheck,
-  AlertTriangle,
-  Lock,
-  Search,
-  Layers,
-  ArrowLeftRight,
-  Database,
-  MessageCircle,
-  Cpu,
-  Ghost,
-  Eye,
-  ShieldCheck,
-  Activity,
-  PenTool,
-  QrCode,
-  Mail,
-  MapPin,
-  GitBranch,
-  Mic,
-} from "lucide-react";
 import { cn } from "@/lib/utils";
-import heroImage from "@/assets/system-preview-crm-kanban.png";
-import gleegoLogo from "@/assets/gleego-logo.png";
-import previewFluxos from "@/assets/preview-fluxos.png.asset.json";
-import previewTele from "@/assets/preview-teleatendimento.png.asset.json";
-import previewAssinaturas from "@/assets/preview-assinaturas.png.asset.json";
+import gleegoMark from "@/assets/gleego-mark.webp";
+import { AI_SOLVES, FAQ, MODULES, PAINS, PLANS } from "@/components/landing/content";
+import {
+  AgentNetwork, AiChatScreen, CampaignScreen, ContractScreen, FlowScreen, HeroScreen, InboxScreen, KanbanScreen, LeadScreen, ReportScreen, WalletScreen,
+} from "@/components/landing/screens";
+import { SystemDemo } from "@/components/landing/SystemDemo";
+import "@/components/landing/landing.css";
 
-const featureCategories = [
-  {
-    category: "WhatsApp Organizado",
-    icon: MessageSquare,
-    color: "text-blue-500",
-    bgColor: "bg-blue-500/10",
-    features: [
-      {
-        icon: MessageSquare,
-        title: "Chat Centralizado",
-        description: "Todas as conversas de clientes em um único painel, sem perder nenhuma mensagem.",
-      },
-      {
-        icon: Users,
-        title: "Multi-Atendentes",
-        description: "Cada vendedor ou atendente cuida dos seus clientes com filas organizadas e transferências.",
-      },
-      {
-        icon: Bell,
-        title: "Notificações Inteligentes",
-        description: "Receba alertas quando clientes enviam mensagens, pedidos ou novas solicitações.",
-      },
-      {
-        icon: Building2,
-        title: "Setores e Departamentos",
-        description: "Separe atendimento por área: comercial, suporte, financeiro, pós-venda.",
-      },
-    ],
-  },
-  {
-    category: "Organização Interna",
-    icon: FolderOpen,
-    color: "text-amber-500",
-    bgColor: "bg-amber-500/10",
-    features: [
-      {
-        icon: FolderOpen,
-        title: "Kanban de Negociações",
-        description: "Organize negociações e oportunidades em quadros visuais por etapa do funil.",
-      },
-      {
-        icon: ClipboardList,
-        title: "Tarefas da Equipe",
-        description: "Atribua e acompanhe tarefas entre vendedores, gestores e equipe de suporte.",
-      },
-      {
-        icon: Bot,
-        title: "Secretária IA nos Grupos",
-        description: "IA inteligente monitora grupos do WhatsApp, identifica solicitações, cria tarefas automaticamente e envia alertas para os responsáveis.",
-      },
-      {
-        icon: Users,
-        title: "Gestão de Grupos",
-        description: "Grupos internos por projeto ou área para comunicação rápida da equipe.",
-      },
-      {
-        icon: Lock,
-        title: "Permissões por Cargo",
-        description: "Controle quem vê o quê: diretores, gerentes, vendedores e atendentes.",
-      },
-    ],
-  },
-  {
-    category: "Lembretes & Agenda",
-    icon: Clock,
-    color: "text-emerald-500",
-    bgColor: "bg-emerald-500/10",
-    features: [
-      {
-        icon: Bell,
-        title: "Lembretes Automáticos",
-        description: "Crie lembretes para reuniões, follow-ups e retornos a clientes.",
-      },
-      {
-        icon: Clock,
-        title: "Mensagens Agendadas",
-        description: "Programe mensagens para clientes em datas e horários específicos.",
-      },
-      {
-        icon: Calendar,
-        title: "Agenda da Empresa",
-        description: "Visualize compromissos de toda a equipe em um calendário integrado.",
-      },
-      {
-        icon: RefreshCw,
-        title: "Follow-up Automático",
-        description: "Sequências de acompanhamento para leads que não responderam.",
-      },
-    ],
-  },
-  {
-    category: "IA Comercial",
-    icon: Brain,
-    color: "text-violet-500",
-    bgColor: "bg-violet-500/10",
-    features: [
-      {
-        icon: Brain,
-        title: "Assistente de Vendas",
-        description: "IA que ajuda a criar propostas, scripts de vendas e respostas comerciais.",
-      },
-      {
-        icon: ArrowLeftRight,
-        title: "Transferir para IA",
-        description: "Transfira o atendimento de um cliente diretamente para um agente de IA especializado.",
-      },
-      {
-        icon: MessageCircle,
-        title: "Consulta IA no Chat",
-        description: "Peça ajuda à IA durante o atendimento: análise da conversa, sugestões de resposta e fechamento.",
-      },
-      {
-        icon: Database,
-        title: "Base de Conhecimento",
-        description: "Alimente a IA com catálogos, manuais e documentos da empresa para respostas precisas (RAG).",
-      },
-      {
-        icon: Bot,
-        title: "Chatbot para Clientes",
-        description: "Atenda clientes 24h com triagem automática e coleta de informações.",
-      },
-      {
-        icon: FileText,
-        title: "Resumos de Conversas",
-        description: "IA resume conversas longas com clientes destacando os pontos importantes.",
-      },
-      {
-        icon: Cpu,
-        title: "Múltiplos Agentes IA",
-        description: "Crie agentes especializados: qualificação, fechamento, suporte técnico, cada um com seu conhecimento.",
-      },
-      {
-        icon: Sparkles,
-        title: "Insights Comerciais",
-        description: "Análise inteligente de conversas para identificar oportunidades e melhorar o atendimento.",
-      },
-    ],
-  },
-  {
-    category: "Automação",
-    icon: Zap,
-    color: "text-rose-500",
-    bgColor: "bg-rose-500/10",
-    features: [
-      {
-        icon: Bot,
-        title: "Fluxos de Atendimento",
-        description: "Crie menus automáticos para triagem: tipo de produto, urgência e departamento.",
-      },
-      {
-        icon: Send,
-        title: "Disparos em Massa",
-        description: "Envie promoções, novidades e comunicados para toda sua base de clientes.",
-      },
-      {
-        icon: UserCheck,
-        title: "Distribuição Automática",
-        description: "Novos leads são distribuídos automaticamente entre os vendedores.",
-      },
-      {
-        icon: Target,
-        title: "Tags e Segmentação",
-        description: "Classifique clientes por interesse, etapa do funil e prioridade.",
-      },
-    ],
-  },
-  {
-    category: "Relatórios",
-    icon: BarChart3,
-    color: "text-cyan-500",
-    bgColor: "bg-cyan-500/10",
-    features: [
-      {
-        icon: BarChart3,
-        title: "Dashboard Gerencial",
-        description: "Visão geral de vendas, atendimentos e performance da equipe comercial.",
-      },
-      {
-        icon: TrendingUp,
-        title: "Métricas de Atendimento",
-        description: "Tempo de resposta, volume de conversas e taxa de conversão.",
-      },
-      {
-        icon: Search,
-        title: "Busca de Conversas",
-        description: "Encontre qualquer conversa, cliente ou mensagem em segundos.",
-      },
-      {
-        icon: Globe,
-        title: "Formulários de Captação",
-        description: "Capte novos leads com formulários online integrados ao WhatsApp.",
-      },
-    ],
-  },
-  {
-    category: "Modo Fantasma",
-    icon: Ghost,
-    color: "text-slate-400",
-    bgColor: "bg-slate-500/10",
-    features: [
-      {
-        icon: Ghost,
-        title: "IA de Monitoramento",
-        description: "Inteligência artificial que analisa a qualidade das conversas automaticamente, sem interferir no fluxo de atendimento.",
-      },
-      {
-        icon: Eye,
-        title: "Auditoria de Qualidade",
-        description: "Avalie a qualidade do atendimento com IA: tom, agilidade, assertividade e postura.",
-      },
-      {
-        icon: ShieldCheck,
-        title: "Análise de Risco e Conduta",
-        description: "Detecte comportamentos inadequados, promessas indevidas ou riscos de compliance.",
-      },
-      {
-        icon: Activity,
-        title: "Métricas Operacionais",
-        description: "Tempo médio de resposta, taxa de resolução, horários de pico e ranking de desempenho.",
-      },
-    ],
-  },
-  {
-    category: "Assinatura Digital",
-    icon: PenTool,
-    color: "text-teal-500",
-    bgColor: "bg-teal-500/10",
-    features: [
-      {
-        icon: PenTool,
-        title: "Assinatura Eletrônica",
-        description: "Envie documentos PDF para assinatura com validade jurídica (MP 2.200-2/2001 e Lei 14.063/2020).",
-      },
-      {
-        icon: QrCode,
-        title: "Verificação por QR Code",
-        description: "Cada documento assinado possui um QR Code de verificação de autenticidade acessível publicamente.",
-      },
-      {
-        icon: Mail,
-        title: "Verificação por E-mail (OTP)",
-        description: "Identidade do signatário validada por código de verificação enviado ao e-mail cadastrado.",
-      },
-      {
-        icon: MapPin,
-        title: "Geolocalização Obrigatória",
-        description: "Registro de localização do signatário para garantir rastreabilidade e segurança jurídica.",
-      },
-      {
-        icon: ShieldCheck,
-        title: "Trilha de Auditoria Completa",
-        description: "IP, geolocalização, User-Agent e timestamps registrados para cada ação no documento.",
-      },
-      {
-        icon: MessageSquare,
-        title: "Envio via WhatsApp",
-        description: "Envie o link de assinatura diretamente pelo WhatsApp do contato, integrado ao Chat e CRM.",
-      },
-    ],
-  },
+const FONT_URL = "https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@700&display=swap";
+const WRAP = "mx-auto w-full max-w-[1180px] px-5 sm:px-8";
+
+const JOURNEY = [
+  { when: "Segunda, 21h45", tab: "Chega pelo site", title: "O formulário vira negociação sozinho", text: "Marina preenche o formulário do site. O lead entra no funil certo, já com um vendedor do rodízio. Vale também para anúncios do Facebook e do Instagram.", Screen: LeadScreen },
+  { when: "Segunda, 21h47", tab: "A IA atende", title: "A IA responde enquanto a loja está fechada", text: "Ela consulta o material da empresa, tira a dúvida e pede os dados obrigatórios. Depois passa a conversa para o Rafael, com tudo anotado.", Screen: AiChatScreen },
+  { when: "Terça, 8h30", tab: "SDR trabalha a carteira", title: "O dia já começa em ordem", text: "Quem respondeu vem primeiro. Depois os atrasados e os de hoje. Cada ligação registrada pede um próximo passo, e o contato pronto vira negociação.", Screen: WalletScreen },
+  { when: "Terça, 10h", tab: "Vira negociação", title: "O card mostra a história inteira", text: "Conversas, ligações, tarefas, arquivos e propostas ficam no mesmo card. O vendedor manda WhatsApp dali, até com template aprovado.", Screen: KanbanScreen },
+  { when: "Quarta, 15h", tab: "Assina o contrato", title: "Da proposta à assinatura, pelo celular", text: "Marina aprova a proposta por um link e assina o contrato sem imprimir nada. O card vai para ganho.", Screen: ContractScreen },
+  { when: "Seis meses depois", tab: "Compra de novo", title: "O cliente antigo volta para a conversa", text: "Uma campanha chama quem já comprou, pela API oficial da Meta. Quem responde cai no chat, com a equipe ou com a IA.", Screen: CampaignScreen },
 ];
 
-const pricingPlans = [
-  {
-    name: "Starter",
-    description: "Para pequenas empresas e empreendedores",
-    price: "R$ 480",
-    period: "/mês",
-    popular: false,
-    cta: "Começar Agora",
-    features: [
-      { text: "1 conexão WhatsApp", included: true },
-      { text: "4 usuários", included: true },
-      { text: "Chat centralizado", included: true },
-      { text: "CRM com Kanban", included: true },
-      { text: "Lembretes e agendamentos", included: true },
-      { text: "Chatbot de triagem", included: true },
-      { text: "IA à parte (OpenAI/Gemini)", included: true },
-      { text: "Assinatura de documentos (30/mês)", included: true },
-      { text: "Transferir para IA", included: false },
-      { text: "Base de conhecimento IA", included: false },
-    ],
-    color: "border-border",
-  },
-  {
-    name: "Business",
-    description: "Para empresas com equipe comercial estruturada",
-    price: "Sob consulta",
-    period: "",
-    popular: true,
-    cta: "Falar com Consultor",
-    features: [
-      { text: "3 conexões WhatsApp", included: true },
-      { text: "8 usuários", included: true },
-      { text: "Tudo do Starter +", included: true },
-      { text: "Departamentos e setores", included: true },
-      { text: "Distribuição de leads", included: true },
-      { text: "Gestão de grupos internos", included: true },
-      { text: "Secretária IA nos grupos", included: true },
-      { text: "Disparos em massa", included: true },
-      { text: "Consulta IA no chat", included: true },
-      { text: "Assinatura de documentos (30/mês)", included: true },
-      { text: "Transferir para IA", included: false },
-      { text: "Base de conhecimento IA", included: false },
-    ],
-    color: "border-primary ring-2 ring-primary/20",
-  },
-  {
-    name: "Premium",
-    description: "Para empresas que querem IA e automação total",
-    price: "Sob consulta",
-    period: "",
-    popular: false,
-    cta: "Falar com Consultor",
-    features: [
-      { text: "6 conexões WhatsApp", included: true },
-      { text: "20 usuários", included: true },
-      { text: "Tudo do Business +", included: true },
-      { text: "IA comercial ilimitada", included: true },
-      { text: "Transferir para IA", included: true },
-      { text: "Base de conhecimento IA (RAG)", included: true },
-      { text: "Múltiplos agentes especializados", included: true },
-      { text: "Assistente de vendas IA", included: true },
-      { text: "Resumos de conversas por IA", included: true },
-      { text: "Assinatura de documentos ilimitada", included: true },
-      { text: "Análise fantasma de conversas", included: true },
-      { text: "Relatórios gerenciais", included: true },
-      { text: "Suporte prioritário", included: true },
-    ],
-    color: "border-border",
-  },
-  {
-    name: "Enterprise",
-    description: "Para grandes empresas e operações complexas",
-    price: "Sob consulta",
-    period: "",
-    popular: false,
-    cta: "Falar com Consultor",
-    features: [
-      { text: "WhatsApps ilimitados", included: true },
-      { text: "Usuários ilimitados", included: true },
-      { text: "Tudo do Premium +", included: true },
-      { text: "Assinatura de documentos ilimitada", included: true },
-      { text: "Análise fantasma de conversas", included: true },
-      { text: "Onboarding dedicado", included: true },
-      { text: "SLA garantido", included: true },
-      { text: "Suporte 24/7", included: true },
-      { text: "Multi-filiais", included: true },
-    ],
-    color: "border-border bg-gradient-to-br from-background to-muted/50",
-  },
-];
-
-const stats = [
-  { value: "100%", label: "Focado em resultados" },
-  { value: "99.9%", label: "Uptime garantido" },
-  { value: "24/7", label: "IA atendendo seus clientes" },
-  { value: "<3s", label: "Tempo de resposta" },
-];
-
-const testimonials = [
-  {
-    name: "Ricardo Almeida",
-    role: "Diretor Comercial - Tech Solutions",
-    text: "Organizamos todo o WhatsApp da empresa. Cada vendedor atende seus leads sem confusão e a IA ajuda no fechamento.",
-  },
-  {
-    name: "Camila Santos",
-    role: "CEO - Santos Distribuidora",
-    text: "Os lembretes automáticos e o chatbot de triagem mudaram nossa operação. Nunca mais perdemos um follow-up.",
-  },
-  {
-    name: "Fernando Costa",
-    role: "Gerente de Vendas - Costa Importações",
-    text: "A distribuição automática de leads entre 15 vendedores e o CRM integrado ao WhatsApp ficou impecável.",
-  },
-];
-
-export default function LandingPage() {
-  const { branding } = useBranding();
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [activeCategory, setActiveCategory] = useState("WhatsApp Organizado");
-
-  const [showPreRegister, setShowPreRegister] = useState(false);
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [formData, setFormData] = useState({
-    name: "",
-    email: "",
-    whatsapp: "",
-  });
-
-  const handlePreRegister = async (e: React.FormEvent) => {
+function Journey() {
+  const [active, setActive] = useState(0);
+  const tabs = useRef<(HTMLButtonElement | null)[]>([]);
+  const go = (i: number) => {
+    setActive(i);
+    const el = tabs.current[i];
+    // Rola só a faixa de etapas (no celular), sem mexer na página
+    el?.parentElement?.scrollTo({ left: el.offsetLeft - 20, behavior: "smooth" });
+  };
+  const onKey = (e: React.KeyboardEvent) => {
+    const step = ["ArrowRight", "ArrowDown"].includes(e.key) ? 1 : ["ArrowLeft", "ArrowUp"].includes(e.key) ? -1 : 0;
+    if (!step) return;
     e.preventDefault();
+    const next = (active + step + JOURNEY.length) % JOURNEY.length;
+    go(next);
+    tabs.current[next]?.focus({ preventScroll: true });
+  };
+  const { Screen, title, text } = JOURNEY[active];
+  return (
+    <div className="mt-10 grid gap-8 lg:grid-cols-[300px_1fr] lg:gap-14">
+      <div role="tablist" aria-label="Etapas da Marina" onKeyDown={onKey} className="relative -mx-5 flex overflow-x-auto px-5 pb-2 sm:-mx-8 sm:px-8 lg:mx-0 lg:flex-col lg:overflow-visible lg:p-0">
+        {JOURNEY.map((s, i) => (
+          <button
+            key={s.tab} ref={(el) => { tabs.current[i] = el; }} type="button" role="tab" id={`etapa-${i}`} aria-controls="etapa-tela"
+            aria-selected={i === active} tabIndex={i === active ? 0 : -1} onClick={() => go(i)}
+            className={cn("min-h-[68px] shrink-0 border-b-4 px-4 py-2.5 text-left leading-tight transition-colors lg:border-b-0 lg:border-l-4 lg:px-5",
+              i === active ? "border-[var(--lp-blue)] bg-white" : i < active ? "border-[#8ea6ee] hover:bg-white/70" : "border-[var(--lp-line)] hover:bg-white/70")}
+          >
+            <span className="text-sm">{s.when}</span><br />
+            <span className="font-bold text-[var(--lp-ink)]">{s.tab}</span>
+          </button>
+        ))}
+      </div>
+      <div role="tabpanel" id="etapa-tela" aria-labelledby={`etapa-${active}`} className="min-w-0 lg:min-h-[500px]">
+        <div key={active} className="lp-arrive">
+          <h3 className="!text-2xl">{title}</h3>
+          <p className="mb-6 mt-2 max-w-[62ch]">{text}</p>
+          <Screen />
+        </div>
+        {active < JOURNEY.length - 1 && (
+          <button type="button" onClick={() => go(active + 1)} className="mt-6 min-h-[48px] font-bold text-[var(--lp-blue)] underline underline-offset-4">
+            Depois: {JOURNEY[active + 1].tab.toLowerCase()}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
 
-    if (!formData.name.trim() || !formData.email.trim() || !formData.whatsapp.trim()) {
-      toast.error("Por favor, preencha todos os campos");
-      return;
-    }
+function TrialForm() {
+  const [data, setData] = useState({ name: "", email: "", whatsapp: "" });
+  const [status, setStatus] = useState<"idle" | "sending" | "done">("idle");
+  const [error, setError] = useState("");
+  const set = (k: keyof typeof data) => (e: React.ChangeEvent<HTMLInputElement>) => setData((p) => ({ ...p, [k]: e.target.value }));
 
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!emailRegex.test(formData.email)) {
-      toast.error("Por favor, insira um email válido");
-      return;
-    }
-
-    const phone = formData.whatsapp.replace(/\D/g, "");
-    if (phone.length < 10) {
-      toast.error("Por favor, insira um WhatsApp válido");
-      return;
-    }
-
-    setIsSubmitting(true);
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const phone = data.whatsapp.replace(/\D/g, "");
+    if (!data.name.trim()) return setError("Escreva seu nome.");
+    if (phone.length < 10) return setError("Confira o WhatsApp. Ele precisa ter o DDD.");
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(data.email.trim())) return setError("Confira o e-mail.");
+    setError("");
+    setStatus("sending");
     try {
-      const response = await fetch(`${API_URL}/api/public/pre-register`, {
+      const res = await fetch(`${API_URL}/api/public/pre-register`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: formData.name.trim(),
-          email: formData.email.trim(),
-          whatsapp: phone,
-        }),
+        body: JSON.stringify({ name: data.name.trim(), email: data.email.trim(), whatsapp: phone }),
       });
-
-      if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.error || "Erro ao enviar cadastro");
-      }
-
-      toast.success("Cadastro recebido! Entraremos em contato em breve.");
-      setShowPreRegister(false);
-      setFormData({ name: "", email: "", whatsapp: "" });
-    } catch (error: any) {
-      toast.error(error.message || "Erro ao enviar cadastro");
-    } finally {
-      setIsSubmitting(false);
+      if (!res.ok) throw new Error((await res.json().catch(() => null))?.error || "Não foi possível enviar. Tente de novo.");
+      setStatus("done");
+    } catch (err) {
+      setError(err instanceof TypeError ? "Sem conexão. Confira a internet e tente de novo." : (err as Error).message);
+      setStatus("idle");
     }
   };
 
-  const activeFeatures = featureCategories.find(c => c.category === activeCategory)?.features || [];
+  if (status === "done") {
+    return (
+      <div role="status" className="rounded-2xl bg-white p-8">
+        <Check className="h-10 w-10 text-[var(--lp-green)]" />
+        <h3 className="mt-3 !text-2xl !text-[var(--lp-ink)]">Recebemos seu pedido</h3>
+        <p className="mt-2 text-[var(--lp-text)]">A nossa equipe vai chamar você no WhatsApp para liberar o acesso.</p>
+      </div>
+    );
+  }
+  const field = "mt-1 h-[52px] w-full rounded-lg border border-[#93a0c2] bg-white px-4 text-[17px] font-normal text-[var(--lp-ink)] placeholder:text-[#6b7694]";
+  return (
+    <form onSubmit={submit} noValidate className="rounded-2xl bg-white p-6 text-[var(--lp-ink)] sm:p-8">
+      <label className="block font-semibold">Nome<input className={field} name="name" autoComplete="name" value={data.name} onChange={set("name")} /></label>
+      <label className="mt-4 block font-semibold">WhatsApp com DDD<input className={field} name="tel" type="tel" autoComplete="tel" inputMode="tel" placeholder="(11) 99999-9999" value={data.whatsapp} onChange={set("whatsapp")} /></label>
+      <label className="mt-4 block font-semibold">E-mail<input className={field} name="email" type="email" autoComplete="email" value={data.email} onChange={set("email")} /></label>
+      {error && <p role="alert" className="mt-3 font-semibold text-[#b3261e]">{error}</p>}
+      <button type="submit" disabled={status === "sending"} className="lp-btn mt-6 w-full">
+        {status === "sending" ? <><Loader2 className="h-5 w-5 animate-spin" /> Enviando</> : "Pedir meu teste grátis"}
+      </button>
+      <p className="mt-4 text-sm text-[var(--lp-text)]">Usamos seus dados só para falar sobre o teste. Veja a <Link to="/politica-privacidade" className="underline">política de privacidade</Link>.</p>
+    </form>
+  );
+}
+
+export default function LandingPage() {
+  const { branding } = useBranding();
+  const name = branding.company_name || "Glee-go Whats";
+  const logo = branding.logo_topbar || gleegoMark;
+  const [menu, setMenu] = useState(false);
+  const [sticky, setSticky] = useState(false);
+  const heroCta = useRef<HTMLDivElement>(null);
+  const trial = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    if (document.querySelector(`link[href="${FONT_URL}"]`)) return;
+    const l = document.createElement("link");
+    l.rel = "stylesheet";
+    l.href = FONT_URL;
+    document.head.appendChild(l);
+  }, []);
+
+  // Celular: botão fixo aparece quando o da primeira tela sai e some no formulário
+  useEffect(() => {
+    const update = () => {
+      const passed = (heroCta.current?.getBoundingClientRect().bottom ?? 1) < 0;
+      const atForm = (trial.current?.getBoundingClientRect().top ?? Infinity) < window.innerHeight;
+      setSticky(passed && !atForm);
+    };
+    update();
+    window.addEventListener("scroll", update, { passive: true });
+    return () => window.removeEventListener("scroll", update);
+  }, []);
+
+  const nav = [["#jornada", "Como funciona"], ["#ia", "IA no atendimento"], ["#whatsapp", "API oficial"], ["#modulos", "Funções"], ["#planos", "Planos"]];
 
   return (
-    <div className="min-h-screen bg-background">
-      {/* Navigation */}
-      <nav className="fixed top-0 left-0 right-0 z-50 bg-background/80 backdrop-blur-lg border-b">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-          <div className="flex items-center justify-between h-16">
-            {/* Left - Nav Links */}
-            <div className="hidden md:flex items-center gap-6 flex-1">
-              <a href="#funcionalidades" className="text-sm text-muted-foreground hover:text-foreground transition">
-                Funcionalidades
-              </a>
-              <a href="#precos" className="text-sm text-muted-foreground hover:text-foreground transition">
-                Planos
-              </a>
-              <a href="#depoimentos" className="text-sm text-muted-foreground hover:text-foreground transition">
-                Depoimentos
-              </a>
-            </div>
-
-            {/* Center - Logo */}
-            <div className="flex items-center justify-center gap-2">
-              <img src={branding.logo_topbar || gleegoLogo} alt={branding.company_name || "Glee-go Whats"} className="h-10 w-10 object-contain" />
-              <span className="font-bold text-lg">{branding.company_name || "Glee-go Whats"}</span>
-            </div>
-
-            {/* Right - Buttons */}
-            <div className="hidden md:flex items-center gap-4 flex-1 justify-end">
-              <Link to="/login">
-                <Button variant="ghost" size="sm">Entrar</Button>
-              </Link>
-              <Button size="sm" className="gap-2" onClick={() => setShowPreRegister(true)}>
-                Testar Grátis
-                <ArrowRight className="h-4 w-4" />
-              </Button>
-            </div>
-
-            <button className="md:hidden p-2" onClick={() => setMobileMenuOpen(!mobileMenuOpen)}>
-              {mobileMenuOpen ? <X className="h-6 w-6" /> : <Menu className="h-6 w-6" />}
-            </button>
+    <div className="lp min-h-screen">
+      <header className="fixed inset-x-0 top-0 z-40 border-b border-[var(--lp-line)] bg-white">
+        <div className={cn(WRAP, "flex h-[68px] items-center justify-between gap-4")}>
+          <a href="#inicio" className="flex items-center gap-2.5 text-lg font-bold text-[var(--lp-ink)]">
+            <img src={logo} alt="" width={36} height={42} className="h-[42px] w-auto object-contain" />{name}
+          </a>
+          <nav aria-label="Principal" className="hidden gap-6 text-[15px] font-medium lg:flex">
+            {nav.map(([h, l]) => <a key={h} href={h} className="hover:text-[var(--lp-blue)]">{l}</a>)}
+          </nav>
+          <div className="flex items-center gap-1">
+            <Link to="/login" className="flex min-h-[48px] items-center px-3 font-semibold text-[var(--lp-blue)]">Entrar</Link>
+            <button type="button" className="grid h-12 w-12 place-items-center lg:hidden" aria-expanded={menu} aria-label={menu ? "Fechar menu" : "Abrir menu"} onClick={() => setMenu(!menu)}>{menu ? <X /> : <Menu />}</button>
           </div>
-
-          {mobileMenuOpen && (
-            <div className="md:hidden py-4 border-t">
-              <div className="flex flex-col gap-4">
-                <a href="#funcionalidades" className="text-sm text-muted-foreground hover:text-foreground" onClick={() => setMobileMenuOpen(false)}>Funcionalidades</a>
-                <a href="#precos" className="text-sm text-muted-foreground hover:text-foreground" onClick={() => setMobileMenuOpen(false)}>Planos</a>
-                <a href="#depoimentos" className="text-sm text-muted-foreground hover:text-foreground" onClick={() => setMobileMenuOpen(false)}>Depoimentos</a>
-                <div className="flex gap-2 pt-2">
-                  <Link to="/login" className="flex-1">
-                    <Button variant="outline" className="w-full">Entrar</Button>
-                  </Link>
-                  <Button className="flex-1" onClick={() => { setMobileMenuOpen(false); setShowPreRegister(true); }}>Testar Grátis</Button>
-                </div>
-              </div>
-            </div>
-          )}
         </div>
-      </nav>
+        {menu && (
+          <nav aria-label="Menu" className="border-t border-[var(--lp-line)] px-5 py-2 lg:hidden">
+            {nav.map(([h, l]) => <a key={h} href={h} onClick={() => setMenu(false)} className="flex min-h-[48px] items-center font-medium">{l}</a>)}
+          </nav>
+        )}
+      </header>
 
-      {/* Hero Section */}
-      <section className="pt-32 pb-20 px-4 sm:px-6 lg:px-8">
-        <div className="max-w-7xl mx-auto">
-          <div className="text-center max-w-4xl mx-auto">
-            <Badge className="mb-6 px-4 py-1.5" variant="secondary">
-              <Building2 className="h-3 w-3 mr-1" />
-              Plataforma completa para empresas
-            </Badge>
-
-            <h1 className="text-4xl sm:text-5xl lg:text-6xl font-bold tracking-tight mb-6">
-              Organize seu{" "}
-              <span className="bg-gradient-to-r from-[hsl(217,75%,55%)] via-[hsl(152,55%,48%)] to-[hsl(24,92%,55%)] bg-clip-text text-transparent">WhatsApp comercial</span>{" "}
-              com CRM e IA{" "}
-              <span className="bg-gradient-to-r from-[hsl(24,92%,55%)] via-[hsl(340,70%,55%)] to-[hsl(217,75%,55%)] bg-clip-text text-transparent">inteligente</span>
-            </h1>
-
-            <p className="text-lg sm:text-xl text-muted-foreground mb-8 max-w-2xl mx-auto">
-              Centralize conversas, gerencie seu funil de vendas, transfira atendimentos para agentes de IA,
-              organize sua equipe comercial e use inteligência artificial com base de conhecimento da sua empresa.
-            </p>
-
-            <div className="flex flex-col sm:flex-row gap-4 justify-center">
-              <Button
-                size="lg"
-                className="gap-2 px-8 h-12 text-base w-full sm:w-auto"
-                onClick={() => setShowPreRegister(true)}
-              >
-                Testar 7 Dias Grátis
-                <ArrowRight className="h-5 w-5" />
-              </Button>
-              <a href="#funcionalidades">
-                <Button
-                  size="lg"
-                  variant="outline"
-                  className="gap-2 px-8 h-12 text-base w-full sm:w-auto"
-                >
-                  Conhecer Funcionalidades
-                </Button>
-              </a>
+      <main className="pt-[69px]">
+        <section id="inicio" className="on-dark bg-[var(--lp-blue)]">
+          <div className={cn(WRAP, "grid items-center gap-12 py-12 sm:py-20 lg:grid-cols-[1.1fr_1fr]")}>
+            <div>
+              <h1>O cliente chamou às 21h47. Quem respondeu?</h1>
+              <p className="mt-5 max-w-[48ch] text-lg sm:text-xl">
+                O {name} junta o WhatsApp da equipe, a IA que atende e o CRM que acompanha a venda. Do primeiro oi até o contrato assinado.
+              </p>
+              <div ref={heroCta} className="mt-8 flex flex-col gap-4 sm:flex-row">
+                <a href="#teste" className="lp-btn">Testar grátis por 7 dias</a>
+                <a href="#jornada" className="lp-btn-line">Ver o sistema por dentro</a>
+              </div>
+              <p className="mt-5">Sem cartão de crédito. A nossa equipe ajuda a configurar.</p>
             </div>
-
-            <p className="text-sm text-muted-foreground mt-4">
-              Sem cartão de crédito • Para qualquer segmento • Suporte especializado
-            </p>
+            <HeroScreen />
           </div>
+        </section>
 
-          {/* Stats */}
-          <div className="mt-12 grid grid-cols-2 md:grid-cols-4 gap-4 max-w-3xl mx-auto">
-            {stats.map((stat, index) => (
-              <div key={index} className="text-center p-4">
-                <div className="text-2xl md:text-3xl font-bold text-primary">{stat.value}</div>
-                <div className="text-xs md:text-sm text-muted-foreground">{stat.label}</div>
+        <section className={cn(WRAP, "py-16 sm:py-24")}>
+          <h2 className="max-w-[18ch]">Alguma destas já aconteceu aí?</h2>
+          <div className="mt-10 border-t-2 border-[var(--lp-ink)]">
+            {PAINS.map(([pain, fix]) => (
+              <div key={pain} className="grid gap-2 border-b border-[var(--lp-line)] py-6 md:grid-cols-2 md:gap-12">
+                <h3>{pain}</h3>
+                <p className="flex gap-3"><Check className="mt-1 h-5 w-5 shrink-0 text-[var(--lp-green)]" aria-hidden /><span>{fix}</span></p>
               </div>
             ))}
           </div>
+        </section>
 
-          {/* Hero Image */}
-          <div className="mt-16 relative">
-            <div className="absolute inset-0 bg-gradient-to-t from-background via-transparent to-transparent z-10 pointer-events-none" />
-            <div className="rounded-xl border shadow-2xl bg-card overflow-hidden">
-              <div className="flex items-center gap-2 px-4 py-3 border-b bg-muted/30">
-                <div className="flex gap-1.5">
-                  <div className="w-3 h-3 rounded-full bg-red-500" />
-                  <div className="w-3 h-3 rounded-full bg-yellow-500" />
-                  <div className="w-3 h-3 rounded-full bg-green-500" />
-                </div>
-                <div className="flex-1 text-center text-xs text-muted-foreground">
-                  {branding.company_name || "Glee-go Whats"} — Gestão Comercial Inteligente
-                </div>
+        <section id="jornada" className="bg-[var(--lp-paper)] py-16 sm:py-24">
+          <div className={WRAP}>
+            <h2 className="max-w-[20ch]">Siga a Marina, do site até a segunda compra</h2>
+            <p className="mt-4 max-w-[62ch]">Ela quer instalar dois aparelhos de ar-condicionado. Toque nas etapas e veja o que a equipe enxerga em cada uma.</p>
+            <Journey />
+            <p className="mt-6 text-sm">Telas ilustrativas, com pessoas e empresas fictícias.</p>
+          </div>
+        </section>
+
+        <section id="ia" className="on-dark bg-[var(--lp-ink)] py-16 sm:py-24">
+          <div className={WRAP}>
+            <div className="grid gap-12 lg:grid-cols-2 lg:gap-20">
+              <div>
+                <h2>Uma equipe de IA, cada uma na sua função</h2>
+                <p className="mt-5 max-w-[56ch] text-[#ccd5f0]">Um robô só para tudo costuma se perder. Aqui, cada agente cuida de um assunto e passa o cliente para o próximo, com o histórico e os dados já coletados.</p>
+                <p className="mt-4 max-w-[56ch] text-[#ccd5f0]">Os seis modelos já nascem ligados entre si. Você revisa os textos, testa a conversa e só então ativa.</p>
               </div>
-              <img src={heroImage} alt="Plataforma de gestão comercial com WhatsApp e CRM integrado" className="w-full h-auto" />
+              <AgentNetwork />
+            </div>
+            <div className="mt-16 grid gap-x-12 gap-y-8 border-t border-white/25 pt-12 md:grid-cols-2 lg:grid-cols-3">
+              {AI_SOLVES.map(([t, d]) => <div key={t}><h3>{t}</h3><p className="mt-2 text-[#ccd5f0]">{d}</p></div>)}
+            </div>
+            <p className="mt-12 max-w-[70ch] border-l-4 border-[var(--lp-orange)] pl-5">Você continua no comando. A equipe vê quando é a IA que está falando e assume a conversa com um clique.</p>
+          </div>
+        </section>
+
+        <section id="whatsapp" className={cn(WRAP, "py-16 sm:py-24")}>
+          <div className="grid items-center gap-12 lg:grid-cols-2 lg:gap-16">
+            <div>
+              <h2>Integrado à API oficial da Meta</h2>
+              <p className="mt-5">A mesma conexão serve para atender e para disparar. O vendedor usa o template no chat, no card da negociação ou agendado, e a equipe sabe quem enviou.</p>
+              <p className="mt-4">Conecte vários números e coloque a equipe inteira para atender, cada um com o seu acesso.</p>
+            </div>
+            <InboxScreen />
+          </div>
+          <div className="mt-14 overflow-x-auto" tabIndex={0} aria-label="Comparação das conexões">
+            <table className="w-full min-w-[600px] border-collapse text-left">
+              <thead><tr className="border-b-2 border-[var(--lp-ink)] text-[var(--lp-ink)]"><th className="w-1/4 py-3 pr-4"><span className="sr-only">Critério</span></th><th className="py-3 pr-4">API oficial da Meta</th><th className="py-3">Conexão por QR Code</th></tr></thead>
+              <tbody>
+                {[["Melhor para", "Disparos e volume maior", "Começar rápido com o número atual"], ["Primeira mensagem", "Template aprovado pela Meta", "Texto livre"], ["Regra das 24 horas", "Texto livre só depois que o cliente escreve", "Não se aplica"], ["Cuidado", "Precisa de cadastro na Meta, que cobra pelos templates", "Não é oficial: disparo exagerado pode bloquear o número"]].map(([a, b, c]) => (
+                  <tr key={a} className="border-b border-[var(--lp-line)] align-top"><th className="py-4 pr-4 font-semibold text-[var(--lp-ink)]">{a}</th><td className="py-4 pr-4">{b}</td><td className="py-4">{c}</td></tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section className="bg-[#fff3e2] py-16 sm:py-24">
+          <div className={cn(WRAP, "grid gap-16 lg:grid-cols-2 lg:gap-14")}>
+            <div>
+              <h2 className="!text-[clamp(1.8rem,3.4vw,2.5rem)]">Fluxos para o que se repete</h2>
+              <p className="mb-7 mt-4">Desenhe o caminho de cada resposta: menu, pergunta, fila certa ou IA. Boleto vai para o financeiro, orçamento vai para vendas.</p>
+              <FlowScreen />
+            </div>
+            <div>
+              <h2 className="!text-[clamp(1.8rem,3.4vw,2.5rem)]">Números para o gestor cobrar com justiça</h2>
+              <p className="mb-7 mt-4">Veja quem ligou, quem atendeu e o que andou em cada funil. O relatório da IA mostra quantos atendimentos ela resolveu sozinha.</p>
+              <ReportScreen />
             </div>
           </div>
-        </div>
-      </section>
+        </section>
 
-      {/* Showcase de Recursos em Destaque */}
-      <ScrollReveal><section className="py-20 px-4 sm:px-6 lg:px-8 border-y bg-muted/10">
-        <div className="max-w-6xl mx-auto">
-          <div className="text-center mb-14">
-            <Badge variant="secondary" className="mb-4 px-3 py-1">
-              <Sparkles className="h-3 w-3 mr-1" />
-              Recursos em destaque
-            </Badge>
-            <h2 className="text-3xl sm:text-4xl font-bold mb-4">
-              Automação, IA e assinatura digital em{" "}
-              <span className="bg-gradient-to-r from-[hsl(24,92%,55%)] to-[hsl(340,70%,55%)] bg-clip-text text-transparent">
-                uma única plataforma
-              </span>
-            </h2>
-            <p className="text-muted-foreground max-w-2xl mx-auto">
-              Conheça três módulos que estão transformando a operação dos nossos clientes.
-            </p>
+        <section id="modulos" className={cn(WRAP, "py-16 sm:py-24")}>
+          <h2 className="max-w-[22ch]">O quadro de vendas e o WhatsApp na mesma tela</h2>
+          <p className="mb-10 mt-4 max-w-[66ch]">Experimente. Escolha um card, peça ajuda da IA para fechar ou deixe que ela assuma a conversa. Depois mude a etapa e veja o quadro acompanhar.</p>
+          <SystemDemo />
+          <p className="mt-5 text-sm">Demonstração com clientes fictícios e respostas prontas. No sistema, a IA lê a conversa de verdade.</p>
+
+          <h2 className="mt-20 !text-[clamp(1.8rem,3.4vw,2.5rem)]">E isto também vem no sistema</h2>
+          <p className="mt-4 max-w-[62ch]">Comece pelo que dói mais e ligue o resto quando precisar. O que está liberado depende do plano.</p>
+          <div className="mt-10 space-y-4">
+            {MODULES.map(({ area, icon: Icon, bg, fg, items }) => (
+              <div key={area} className="grid overflow-hidden rounded-xl border border-[var(--lp-line)] lg:grid-cols-[230px_1fr]">
+                <div className="flex items-center gap-3 p-5 lg:flex-col lg:items-start lg:justify-between lg:p-6" style={{ background: bg, color: fg }}>
+                  <Icon className="h-7 w-7 lg:h-9 lg:w-9" aria-hidden />
+                  <h3 className="!text-2xl" style={{ color: fg }}>{area}</h3>
+                </div>
+                <dl className="grid gap-x-10 gap-y-5 p-5 sm:grid-cols-2 lg:p-7">
+                  {items.map(([t, d]) => <div key={t}><dt className="font-bold text-[var(--lp-ink)]">{t}</dt><dd className="text-base">{d}</dd></div>)}
+                </dl>
+              </div>
+            ))}
           </div>
+        </section>
 
-          <div className="space-y-16">
-            {[
-              {
-                badge: "Fluxos & Chatbots",
-                icon: GitBranch,
-                title: "Construa fluxos de atendimento visuais",
-                desc: "Editor drag-and-drop com mensagens, menus, condições, ações, transferência humana e respostas com IA. Crie automações completas em minutos, sem código.",
-                bullets: [
-                  "Aguarda resposta com timeout configurável",
-                  "Integração nativa com Agentes de IA",
-                  "Transferência inteligente para atendente",
-                ],
-                img: previewFluxos.url,
-                alt: "Editor visual de fluxos de atendimento",
-                reverse: false,
-              },
-              {
-                badge: "Teleatendimento com IA",
-                icon: Mic,
-                title: "Transcrição, resumo e ata automáticos",
-                desc: "Grave reuniões e ligações, deixe a IA transcrever e gere automaticamente resumo executivo, ata formal, lista de pendências e tarefas com responsáveis.",
-                bullets: [
-                  "Transcrição com diarização (quem falou o quê)",
-                  "Resumo, ata, pendências e ações com 1 clique",
-                  "Auditoria completa de cada sessão",
-                ],
-                img: previewTele.url,
-                alt: "Análise de IA sobre reunião transcrita",
-                reverse: true,
-              },
-              {
-                badge: "Assinatura Digital",
-                icon: PenTool,
-                title: "Assinaturas de documentos com validade jurídica",
-                desc: "Envie contratos para assinatura eletrônica com validade jurídica (MP 2.200-2/2001), trilha de auditoria, geolocalização e verificação por hash SHA-256.",
-                bullets: [
-                  "Acompanhamento em Kanban global",
-                  "Múltiplos signatários por documento",
-                  "Página pública de verificação de autenticidade",
-                ],
-                img: previewAssinaturas.url,
-                alt: "Painel de assinaturas de documentos",
-                reverse: false,
-              },
-            ].map((item, i) => (
-              <div
-                key={i}
-                className={cn(
-                  "grid lg:grid-cols-2 gap-10 items-center",
-                  item.reverse && "lg:[&>*:first-child]:order-2"
-                )}
-              >
-                <div>
-                  <Badge variant="secondary" className="mb-4 px-3 py-1">
-                    <item.icon className="h-3 w-3 mr-1" />
-                    {item.badge}
-                  </Badge>
-                  <h3 className="text-2xl sm:text-3xl font-bold mb-4">{item.title}</h3>
-                  <p className="text-muted-foreground leading-relaxed mb-6">{item.desc}</p>
-                  <ul className="space-y-3">
-                    {item.bullets.map((b, j) => (
-                      <li key={j} className="flex items-start gap-3">
-                        <CheckCircle2 className="h-5 w-5 text-primary shrink-0 mt-0.5" />
-                        <span className="text-sm">{b}</span>
-                      </li>
-                    ))}
+        <section id="planos" className="bg-[var(--lp-paper)] py-16 sm:py-24">
+          <div className={WRAP}>
+            <h2>Planos</h2>
+            <p className="mt-4 max-w-[62ch]">O teste de 7 dias vale para qualquer um deles. Não sabe qual escolher? Conte quantas pessoas atendem e a gente indica.</p>
+            <div className="mt-10 grid border border-[var(--lp-line)] bg-white md:grid-cols-2 lg:grid-cols-4">
+              {PLANS.map((p) => (
+                <div key={p.name} className="flex flex-col border-b border-[var(--lp-line)] p-6 md:border-r">
+                  <h3 className="!text-2xl">{p.name}</h3>
+                  <p className="mt-1 text-base lg:min-h-[52px]">{p.desc}</p>
+                  <p className="mb-5 mt-4 text-[var(--lp-ink)]"><b className="text-2xl">{p.price}</b>{p.period && <span className="ml-1.5">{p.period}</span>}</p>
+                  <ul className="mb-7 space-y-2 text-base">
+                    {p.items.map((i) => <li key={i} className="flex gap-2"><Check className="mt-1 h-4 w-4 shrink-0 text-[var(--lp-green)]" aria-hidden />{i}</li>)}
                   </ul>
+                  <a href="#teste" className="lp-btn-line mt-auto text-[var(--lp-blue)]">{p.period ? "Testar o Starter" : "Pedir proposta"}</a>
                 </div>
-                <div className="rounded-xl border shadow-2xl bg-card overflow-hidden">
-                  <div className="flex items-center gap-2 px-4 py-3 border-b bg-muted/30">
-                    <div className="flex gap-1.5">
-                      <div className="w-3 h-3 rounded-full bg-red-500" />
-                      <div className="w-3 h-3 rounded-full bg-yellow-500" />
-                      <div className="w-3 h-3 rounded-full bg-green-500" />
-                    </div>
-                  </div>
-                  <img src={item.img} alt={item.alt} loading="lazy" className="w-full h-auto" />
-                </div>
-              </div>
-            ))}
+              ))}
+            </div>
           </div>
-        </div>
-      </section></ScrollReveal>
+        </section>
 
-      {/* Dores Section */}
-      <ScrollReveal><section className="py-20 px-4 sm:px-6 lg:px-8 border-y bg-muted/20">
-        <div className="max-w-6xl mx-auto">
-          <div className="text-center mb-14">
-            <Badge variant="secondary" className="mb-4 px-3 py-1 text-destructive bg-destructive/10 border-destructive/20">
-              <AlertTriangle className="h-3 w-3 mr-1" />
-              Você se identifica?
-            </Badge>
-            <h2 className="text-3xl sm:text-4xl font-bold mb-4">
-              As dores que <span className="text-destructive">travam</span> o crescimento da sua empresa
-            </h2>
-            <p className="text-muted-foreground max-w-2xl mx-auto">
-              Se sua equipe comercial sofre com algum desses problemas, você está perdendo dinheiro todos os dias.
-            </p>
-          </div>
-
-          <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-6">
-            {[
-              { icon: MessageSquare, title: "WhatsApp caótico", desc: "Conversas misturadas, clientes sem resposta, vendedores usando celular pessoal. Impossível saber quem atendeu quem." },
-              { icon: Clock, title: "Leads esfriando", desc: "Ninguém lembra de retornar. O cliente que pediu orçamento ontem já comprou do concorrente." },
-              { icon: FolderOpen, title: "Pipeline invisível", desc: "Ninguém sabe quantas negociações estão abertas, em que fase estão ou quando vão fechar." },
-              { icon: Users, title: "Equipe desalinhada", desc: "Dois vendedores atendem o mesmo lead. Outro lead fica sem resposta. Sem distribuição justa." },
-              { icon: Brain, title: "Sem padrão de atendimento", desc: "Cada vendedor responde de um jeito. Sem scripts, sem propostas padronizadas, sem controle de qualidade." },
-              { icon: Shield, title: "Zero visibilidade gerencial", desc: "Gestor não sabe o volume de conversas, tempo de resposta nem taxa de conversão da equipe." },
-            ].map((item, i) => (
-              <div key={i} className="group p-5 rounded-xl bg-background border border-destructive/20 hover:border-destructive/40 transition-all hover:shadow-lg">
-                <div className="w-11 h-11 rounded-lg bg-destructive/10 flex items-center justify-center mb-3">
-                  <item.icon className="h-5 w-5 text-destructive" />
-                </div>
-                <h4 className="font-semibold mb-2">{item.title}</h4>
-                <p className="text-sm text-muted-foreground leading-relaxed">{item.desc}</p>
-              </div>
-            ))}
-          </div>
-        </div>
-      </section></ScrollReveal>
-
-      {/* Gatilhos / Urgência Section */}
-      <ScrollReveal><section className="py-20 px-4 sm:px-6 lg:px-8">
-        <div className="max-w-5xl mx-auto">
-          <div className="text-center mb-14">
-            <Badge variant="secondary" className="mb-4 px-3 py-1">
-              <Zap className="h-3 w-3 mr-1" />
-              Por que agir agora?
-            </Badge>
-            <h2 className="text-3xl sm:text-4xl font-bold mb-4">
-              Cada dia sem organização é{" "}
-              <span className="bg-gradient-to-r from-[hsl(24,92%,55%)] to-[hsl(340,70%,55%)] bg-clip-text text-transparent">
-                dinheiro perdido
-              </span>
-            </h2>
-          </div>
-
-          <div className="grid md:grid-cols-2 gap-8">
-            {[
-              {
-                emoji: "💸",
-                trigger: "Você perde 30% dos leads por demora na resposta",
-                detail: "Pesquisas mostram que responder em até 5 minutos aumenta 21x a chance de conversão. Quanto tempo seu time demora?",
-              },
-              {
-                emoji: "📉",
-                trigger: "Seu concorrente já automatizou o atendimento",
-                detail: "Enquanto sua equipe responde manualmente, empresas do seu mercado já usam IA para qualificar e atender 24h.",
-              },
-              {
-                emoji: "🔥",
-                trigger: "Sua equipe trabalha mais, mas vende menos",
-                detail: "Sem processo, sem CRM e sem automação, seus vendedores gastam 60% do tempo em tarefas operacionais.",
-              },
-              {
-                emoji: "⏰",
-                trigger: "Crescer sem controle é receita para o caos",
-                detail: "Mais vendedores sem sistema = mais confusão. A hora de organizar é antes de escalar, não depois.",
-              },
-            ].map((item, i) => (
-              <div key={i} className="flex gap-4 p-6 rounded-xl border bg-card hover:shadow-md transition-shadow">
-                <span className="text-3xl shrink-0">{item.emoji}</span>
-                <div>
-                  <h4 className="font-bold text-lg mb-2">{item.trigger}</h4>
-                  <p className="text-sm text-muted-foreground leading-relaxed">{item.detail}</p>
-                </div>
-              </div>
-            ))}
-          </div>
-
-          <div className="text-center mt-10">
-            <Button size="lg" className="gap-2 px-8 h-12 text-base" onClick={() => setShowPreRegister(true)}>
-              Quero parar de perder vendas
-              <ArrowRight className="h-5 w-5" />
-            </Button>
-          </div>
-        </div>
-      </section></ScrollReveal>
-
-      {/* Como Resolvemos Section */}
-      <ScrollReveal><section className="py-20 px-4 sm:px-6 lg:px-8 border-y bg-muted/20">
-        <div className="max-w-6xl mx-auto">
-          <div className="text-center mb-14">
-            <Badge variant="secondary" className="mb-4 px-3 py-1 text-primary bg-primary/10 border-primary/20">
-              <CheckCircle2 className="h-3 w-3 mr-1" />
-              A solução
-            </Badge>
-            <h2 className="text-3xl sm:text-4xl font-bold mb-4">
-              Como o{" "}
-              <span className="bg-gradient-to-r from-[hsl(217,75%,55%)] via-[hsl(152,55%,48%)] to-[hsl(24,92%,55%)] bg-clip-text text-transparent">
-                Glee-go Whats
-              </span>{" "}
-              resolve cada problema
-            </h2>
-            <p className="text-muted-foreground max-w-2xl mx-auto">
-              Cada dor da sua operação tem uma funcionalidade específica para resolver. Veja o antes e depois:
-            </p>
-          </div>
-
-          <div className="space-y-6">
-            {[
-              {
-                pain: "WhatsApp caótico",
-                solution: "Chat centralizado com multi-atendentes",
-                desc: "Todas as conversas em um painel único. Cada vendedor vê apenas seus clientes, com filas organizadas e transferências entre departamentos.",
-                icon: MessageSquare,
-              },
-              {
-                pain: "Leads esfriando sem retorno",
-                solution: "Lembretes + Follow-up automático",
-                desc: "Crie lembretes para cada cliente. Configure sequências automáticas de acompanhamento para leads que não responderam. Nunca mais esqueça um follow-up.",
-                icon: Bell,
-              },
-              {
-                pain: "Pipeline invisível",
-                solution: "CRM Kanban integrado ao WhatsApp",
-                desc: "Veja todas as negociações em um quadro visual por etapa. Arraste cards entre colunas, adicione tarefas e acompanhe o valor total do funil em tempo real.",
-                icon: FolderOpen,
-              },
-              {
-                pain: "Equipe desalinhada",
-                solution: "Distribuição automática de leads",
-                desc: "Novos leads são distribuídos automaticamente entre vendedores por rodízio, área ou regra personalizada. Fim do conflito e dos leads perdidos.",
-                icon: UserCheck,
-              },
-              {
-                pain: "Sem padrão de atendimento",
-                solution: "IA comercial com base de conhecimento",
-                desc: "Alimente a IA com catálogos e manuais da empresa. Ela sugere respostas, cria propostas e ajuda no fechamento usando informações reais do seu negócio.",
-                icon: Brain,
-              },
-              {
-                pain: "Atendimento fora do horário",
-                solution: "Agentes IA atendem 24h por você",
-                desc: "Transfira conversas para agentes IA especializados que atendem, qualificam e agendam reuniões automaticamente — mesmo de madrugada.",
-                icon: Bot,
-              },
-            ].map((item, i) => (
-              <div key={i} className="flex flex-col md:flex-row items-start gap-4 p-6 rounded-xl border bg-card hover:shadow-md transition-shadow">
-                <div className="w-12 h-12 rounded-xl bg-primary/10 flex items-center justify-center shrink-0">
-                  <item.icon className="h-6 w-6 text-primary" />
-                </div>
-                <div className="flex-1">
-                  <div className="flex flex-wrap items-center gap-3 mb-2">
-                    <span className="text-sm font-medium text-destructive bg-destructive/10 px-2.5 py-0.5 rounded-full">
-                      ❌ {item.pain}
-                    </span>
-                    <ArrowRight className="h-4 w-4 text-muted-foreground hidden sm:block" />
-                    <span className="text-sm font-medium text-primary bg-primary/10 px-2.5 py-0.5 rounded-full">
-                      ✅ {item.solution}
-                    </span>
-                  </div>
-                  <p className="text-sm text-muted-foreground leading-relaxed">{item.desc}</p>
-                </div>
-              </div>
-            ))}
-          </div>
-
-          <div className="text-center mt-12">
-            <Button size="lg" variant="outline" className="gap-2 px-8 h-12 text-base" onClick={() => setShowPreRegister(true)}>
-              <Sparkles className="h-5 w-5" />
-              Quero essa solução para minha empresa
-            </Button>
-          </div>
-        </div>
-      </section></ScrollReveal>
-
-      {/* Features Section */}
-      <ScrollReveal><section id="funcionalidades" className="py-20 px-4 sm:px-6 lg:px-8">
-        <div className="max-w-7xl mx-auto">
-          <div className="text-center mb-12">
-            <Badge variant="outline" className="mb-4">+30 Funcionalidades</Badge>
-            <h2 className="text-3xl sm:text-4xl font-bold mb-4">
-              Tudo que sua empresa precisa no WhatsApp
-            </h2>
-            <p className="text-lg text-muted-foreground max-w-2xl mx-auto">
-              Da organização de conversas à IA com base de conhecimento, CRM integrado, transferência para agentes inteligentes e automação comercial.
-            </p>
-          </div>
-
-          <div className="flex flex-wrap justify-center gap-2 mb-10">
-            {featureCategories.map((cat) => (
-              <button
-                key={cat.category}
-                onClick={() => setActiveCategory(cat.category)}
-                className={cn(
-                  "flex items-center gap-2 px-4 py-2 rounded-full text-sm font-medium transition-all",
-                  activeCategory === cat.category
-                    ? `${cat.bgColor} ${cat.color} ring-2 ring-current/20`
-                    : "bg-muted border text-muted-foreground hover:text-foreground"
-                )}
-              >
-                <cat.icon className="h-4 w-4" />
-                {cat.category}
-              </button>
-            ))}
-          </div>
-
-          <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            {activeFeatures.map((feature, index) => (
-              <Card key={index} className="group hover:shadow-lg transition-all duration-300 hover:-translate-y-1 bg-background">
-                <CardContent className="p-5">
-                  <div className={cn(
-                    "w-10 h-10 rounded-lg flex items-center justify-center mb-3",
-                    featureCategories.find(c => c.category === activeCategory)?.bgColor
-                  )}>
-                    <feature.icon className={cn(
-                      "h-5 w-5",
-                      featureCategories.find(c => c.category === activeCategory)?.color
-                    )} />
-                  </div>
-                  <h3 className="font-semibold mb-1">{feature.title}</h3>
-                  <p className="text-muted-foreground text-sm">{feature.description}</p>
-                </CardContent>
-              </Card>
-            ))}
-          </div>
-
-          {/* Summary Grid */}
-          <div className="mt-16 grid md:grid-cols-3 gap-6">
-            {featureCategories.map((cat, index) => (
-              <div key={index} className="flex items-start gap-3 p-4 rounded-lg bg-muted/30 border">
-                <div className={cn("w-10 h-10 rounded-lg flex items-center justify-center flex-shrink-0", cat.bgColor)}>
-                  <cat.icon className={cn("h-5 w-5", cat.color)} />
-                </div>
-                <div>
-                  <h4 className="font-medium mb-1">{cat.category}</h4>
-                  <p className="text-sm text-muted-foreground">
-                    {cat.features.map(f => f.title).join(", ")}
-                  </p>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      </section></ScrollReveal>
-
-      {/* Testimonials */}
-      <ScrollReveal><section id="depoimentos" className="py-20 px-4 sm:px-6 lg:px-8 bg-muted/30">
-        <div className="max-w-5xl mx-auto">
-          <div className="text-center mb-12">
-            <Badge variant="outline" className="mb-4">Depoimentos</Badge>
-            <h2 className="text-3xl sm:text-4xl font-bold mb-4">
-              O que nossos clientes dizem
-            </h2>
-          </div>
-
-          <div className="grid md:grid-cols-3 gap-6">
-            {testimonials.map((t, i) => (
-              <Card key={i} className="bg-background">
-                <CardContent className="p-6">
-                  <div className="flex gap-1 mb-4">
-                    {[...Array(5)].map((_, j) => (
-                      <Star key={j} className="h-4 w-4 fill-amber-400 text-amber-400" />
-                    ))}
-                  </div>
-                  <p className="text-sm text-muted-foreground mb-4 italic">"{t.text}"</p>
-                  <div>
-                    <p className="font-semibold text-sm">{t.name}</p>
-                    <p className="text-xs text-muted-foreground">{t.role}</p>
-                  </div>
-                </CardContent>
-              </Card>
-            ))}
-          </div>
-        </div>
-      </section></ScrollReveal>
-
-      {/* Pricing */}
-      <ScrollReveal><section id="precos" className="py-20 px-4 sm:px-6 lg:px-8">
-        <div className="max-w-7xl mx-auto">
-          <div className="text-center mb-12">
-            <Badge variant="outline" className="mb-4">Planos</Badge>
-            <h2 className="text-3xl sm:text-4xl font-bold mb-4">
-              Planos pensados para sua empresa crescer
-            </h2>
-            <p className="text-lg text-muted-foreground max-w-2xl mx-auto">
-              Comece pequeno e escale conforme sua operação cresce. Teste grátis por 7 dias.
-            </p>
-          </div>
-
-          <div className="grid md:grid-cols-2 lg:grid-cols-4 gap-6">
-            {pricingPlans.map((plan, index) => (
-              <Card key={index} className={cn("relative flex flex-col", plan.color)}>
-                {plan.popular && (
-                  <div className="absolute -top-3 left-1/2 -translate-x-1/2">
-                    <Badge className="gap-1 px-3 py-1">
-                      <Star className="h-3 w-3 fill-current" />
-                      Mais Popular
-                    </Badge>
-                  </div>
-                )}
-                <CardHeader className="pb-4">
-                  <CardTitle className="text-xl">{plan.name}</CardTitle>
-                  <CardDescription className="min-h-[40px]">{plan.description}</CardDescription>
-                  <div className="pt-2">
-                    <span className="text-3xl font-bold">{plan.price}</span>
-                    <span className="text-muted-foreground">{plan.period}</span>
-                  </div>
-                </CardHeader>
-                <CardContent className="flex-1 flex flex-col">
-                  <ul className="space-y-2 mb-6 flex-1">
-                    {plan.features.map((feature, fIndex) => (
-                      <li key={fIndex} className="flex items-start gap-2 text-sm">
-                        {feature.included ? (
-                          <CheckCircle2 className="h-4 w-4 text-primary flex-shrink-0 mt-0.5" />
-                        ) : (
-                          <X className="h-4 w-4 text-muted-foreground/40 flex-shrink-0 mt-0.5" />
-                        )}
-                        <span className={feature.included ? "" : "text-muted-foreground/60"}>
-                          {feature.text}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                  <Button
-                    className="w-full"
-                    variant={plan.popular ? "default" : "outline"}
-                    onClick={() => setShowPreRegister(true)}
-                  >
-                    {plan.cta}
-                  </Button>
-                </CardContent>
-              </Card>
-            ))}
-          </div>
-        </div>
-      </section></ScrollReveal>
-
-      {/* Trust Section */}
-      <ScrollReveal><section className="py-20 px-4 sm:px-6 lg:px-8 bg-muted/30">
-        <div className="max-w-5xl mx-auto text-center">
-          <h2 className="text-2xl sm:text-3xl font-bold mb-12">
-            Por que empresas confiam na nossa plataforma?
-          </h2>
-          <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-6">
-            <Card className="p-6">
-              <Shield className="h-8 w-8 mx-auto text-primary mb-3" />
-              <h3 className="font-semibold mb-1">Segurança Total</h3>
-              <p className="text-sm text-muted-foreground">Criptografia ponta a ponta e conformidade com LGPD</p>
-            </Card>
-            <Card className="p-6">
-              <TrendingUp className="h-8 w-8 mx-auto text-primary mb-3" />
-              <h3 className="font-semibold mb-1">Foco em Resultados</h3>
-              <p className="text-sm text-muted-foreground">CRM e métricas para aumentar suas vendas e conversões</p>
-            </Card>
-            <Card className="p-6">
-              <Headphones className="h-8 w-8 mx-auto text-primary mb-3" />
-              <h3 className="font-semibold mb-1">Suporte Dedicado</h3>
-              <p className="text-sm text-muted-foreground">Equipe que entende as necessidades do seu negócio</p>
-            </Card>
-            <Card className="p-6">
-              <Zap className="h-8 w-8 mx-auto text-primary mb-3" />
-              <h3 className="font-semibold mb-1">Setup Personalizado</h3>
-              <p className="text-sm text-muted-foreground">Configuração sob medida para a realidade da sua empresa</p>
-            </Card>
-          </div>
-        </div>
-      </section></ScrollReveal>
-
-      {/* FAQ Section */}
-      <ScrollReveal><section id="faq" className="py-20 px-4 sm:px-6 lg:px-8">
-        <div className="max-w-3xl mx-auto">
-          <div className="text-center mb-12">
-            <Badge variant="outline" className="mb-4">FAQ</Badge>
-            <h2 className="text-3xl sm:text-4xl font-bold mb-4">
-              Perguntas frequentes
-            </h2>
-            <p className="text-muted-foreground">
-              Tire suas dúvidas antes de começar
-            </p>
-          </div>
-
-          <div className="space-y-3">
-            {[
-              {
-                q: "Preciso trocar meu número de WhatsApp?",
-                a: "Não. Você conecta o WhatsApp que já usa na empresa. A plataforma funciona em paralelo ao app do celular sem interferir.",
-              },
-              {
-                q: "Quantos atendentes podem usar ao mesmo tempo?",
-                a: "Depende do plano. No Starter são 2 usuários, Business até 8, Premium até 20 e no Enterprise é ilimitado. Todos acessam simultaneamente.",
-              },
-              {
-                q: "A IA responde sozinha para os clientes?",
-                a: "Sim, se você quiser. Você pode configurar agentes IA especializados que atendem automaticamente usando a base de conhecimento da sua empresa. Mas o controle é sempre seu — pode ativar/desativar a qualquer momento.",
-              },
-              {
-                q: "Meus dados e conversas ficam seguros?",
-                a: "Sim. Utilizamos criptografia, servidores seguros e somos compatíveis com a LGPD. Seus dados nunca são compartilhados com terceiros.",
-              },
-              {
-                q: "Funciona no celular?",
-                a: "Sim. A plataforma é responsiva e funciona em qualquer navegador, tanto no computador quanto no celular ou tablet.",
-              },
-              {
-                q: "Consigo enviar mensagens em massa?",
-                a: "Sim. Você pode criar campanhas de disparos em massa para toda sua base de contatos ou segmentos específicos com tags.",
-              },
-              {
-                q: "Como funciona o período de teste?",
-                a: "Você testa por 7 dias com todas as funcionalidades do plano escolhido, sem precisar de cartão de crédito. Nossa equipe ajuda na configuração.",
-              },
-              {
-                q: "Posso integrar com outros sistemas?",
-                a: "Sim. Oferecemos webhooks, API e integrações com ferramentas como Google Calendar, sistemas de cobrança e formulários externos.",
-              },
-            ].map((item, i) => (
-              <details key={i} className="group border rounded-xl bg-card">
-                <summary className="flex items-center justify-between cursor-pointer p-5 font-medium text-sm sm:text-base list-none">
-                  {item.q}
-                  <ArrowRight className="h-4 w-4 text-muted-foreground transition-transform group-open:rotate-90 shrink-0 ml-4" />
-                </summary>
-                <div className="px-5 pb-5 text-sm text-muted-foreground leading-relaxed border-t pt-4">
-                  {item.a}
-                </div>
+        <section className={cn(WRAP, "grid gap-8 py-16 sm:py-24 lg:grid-cols-[320px_1fr] lg:gap-16")}>
+          <h2>Antes de testar, o que costumam perguntar</h2>
+          <div className="border-t-2 border-[var(--lp-ink)]">
+            {FAQ.map(([q, a]) => (
+              <details key={q} className="group border-b border-[var(--lp-line)]">
+                <summary className="flex min-h-[64px] cursor-pointer list-none items-center justify-between gap-4 py-4 font-bold text-[var(--lp-ink)] [&::-webkit-details-marker]:hidden">{q}<ChevronDown className="h-5 w-5 shrink-0 transition-transform group-open:rotate-180" aria-hidden /></summary>
+                <p className="max-w-[68ch] pb-6">{a}</p>
               </details>
             ))}
           </div>
-        </div>
-      </section></ScrollReveal>
+        </section>
 
-      {/* Final CTA */}
-      <ScrollReveal><section className="py-20 px-4 sm:px-6 lg:px-8 bg-primary text-primary-foreground">
-        <div className="max-w-4xl mx-auto text-center">
-          <h2 className="text-3xl sm:text-4xl font-bold mb-4">
-            Pronto para escalar suas vendas?
-          </h2>
-          <p className="text-lg opacity-90 mb-8">
-            Comece agora e descubra como a IA e o CRM podem transformar o comercial da sua empresa.
-          </p>
-          <div className="flex flex-col sm:flex-row gap-4 justify-center">
-            <Button
-              size="lg"
-              variant="secondary"
-              className="gap-2 px-8 h-12 text-base w-full sm:w-auto"
-              onClick={() => setShowPreRegister(true)}
-            >
-              Começar Teste Grátis
-              <ArrowRight className="h-5 w-5" />
-            </Button>
-            <Link to="/login">
-              <Button size="lg" variant="ghost" className="gap-2 px-8 h-12 text-base w-full sm:w-auto border-2 border-white/40 text-white hover:bg-white/10 hover:text-white">
-                Já tenho conta
-              </Button>
-            </Link>
+        <section id="teste" ref={trial} className="on-dark bg-[var(--lp-blue)] py-16 sm:py-24">
+          <div className={cn(WRAP, "grid items-center gap-12 lg:grid-cols-2 lg:gap-20")}>
+            <div>
+              <h2>Hoje à noite alguém vai chamar a sua empresa</h2>
+              <p className="mt-5 max-w-[50ch] text-lg">Peça o teste. A nossa equipe entra em contato, entende como você atende hoje e ajuda a deixar o WhatsApp, o funil e a IA prontos.</p>
+              <p className="mt-4 text-lg">São 7 dias, sem cartão de crédito.</p>
+            </div>
+            <TrialForm />
           </div>
-        </div>
-      </section></ScrollReveal>
+        </section>
+      </main>
 
-      {/* Footer */}
-      <footer className="py-12 px-4 sm:px-6 lg:px-8 border-t">
-        <div className="max-w-7xl mx-auto">
-          <div className="flex flex-col sm:flex-row items-center justify-between gap-6">
-            <div className="flex items-center gap-3">
-              {branding.logo_topbar ? (
-                <img src={branding.logo_topbar} alt={branding.company_name || "Logo"} className="h-8 object-contain" />
-              ) : (
-                <>
-                  <img src={gleegoLogo} alt="Glee-go Whats" className="h-8 w-8 object-contain" />
-                  <span className="font-semibold text-lg">{branding.company_name || "Glee-go Whats"}</span>
-                </>
-              )}
-            </div>
-            <div className="flex items-center gap-6 text-sm text-muted-foreground">
-              <Link to="/politica-privacidade" className="hover:text-foreground transition">Política de Privacidade</Link>
-              <a href="#funcionalidades" className="hover:text-foreground transition">Funcionalidades</a>
-              <a href="#precos" className="hover:text-foreground transition">Planos</a>
-            </div>
-          </div>
-          <div className="mt-8 pt-8 border-t flex flex-col sm:flex-row items-center justify-between gap-4 text-sm text-muted-foreground">
-            <div className="flex items-center gap-2">
-              <Building2 className="h-4 w-4" />
-              <span>CNPJ: 04.609.030/0001-29</span>
-            </div>
-            <span>© {new Date().getFullYear()} {branding.company_name || "Glee-go Whats"}. Todos os direitos reservados.</span>
-          </div>
-        </div>
+      <footer className={cn(WRAP, "flex flex-col gap-4 py-10 pb-28 text-base sm:flex-row sm:items-center sm:justify-between lg:pb-10")}>
+        <div className="flex items-center gap-3"><img src={logo} alt="" width={30} height={35} className="h-9 w-auto object-contain" /><span>© {new Date().getFullYear()} {name}<br />CNPJ 04.609.030/0001-29</span></div>
+        <div className="flex gap-6"><Link to="/politica-privacidade" className="underline underline-offset-4">Política de privacidade</Link><Link to="/login" className="underline underline-offset-4">Entrar</Link></div>
       </footer>
 
-      {/* Pre-registration Dialog */}
-      <Dialog open={showPreRegister} onOpenChange={setShowPreRegister}>
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <Building2 className="h-5 w-5 text-primary" />
-              Teste Grátis por 7 Dias
-            </DialogTitle>
-            <DialogDescription>
-              Preencha seus dados e nossa equipe entrará em contato para ativar seu acesso.
-            </DialogDescription>
-          </DialogHeader>
-          <form onSubmit={handlePreRegister} className="space-y-4">
-            <div className="space-y-2">
-              <Label htmlFor="name">Nome completo</Label>
-              <Input
-                id="name"
-                placeholder="Dr(a). Nome Sobrenome"
-                value={formData.name}
-                onChange={(e) => setFormData(prev => ({ ...prev, name: e.target.value }))}
-                required
-              />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="email">E-mail profissional</Label>
-              <Input
-                id="email"
-                type="email"
-                placeholder="contato@escritorio.com.br"
-                value={formData.email}
-                onChange={(e) => setFormData(prev => ({ ...prev, email: e.target.value }))}
-                required
-              />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="whatsapp">WhatsApp</Label>
-              <Input
-                id="whatsapp"
-                placeholder="(11) 99999-9999"
-                value={formData.whatsapp}
-                onChange={(e) => setFormData(prev => ({ ...prev, whatsapp: e.target.value }))}
-                required
-              />
-            </div>
-            <DialogFooter className="pt-2">
-              <Button type="submit" className="w-full gap-2" disabled={isSubmitting}>
-                {isSubmitting ? (
-                  <>
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                    Enviando...
-                  </>
-                ) : (
-                  <>
-                    Solicitar Acesso
-                    <ArrowRight className="h-4 w-4" />
-                  </>
-                )}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
+      {sticky && (
+        <div className="lp-arrive fixed inset-x-0 bottom-0 z-40 border-t border-[var(--lp-line)] bg-white p-3 pb-[max(14px,env(safe-area-inset-bottom))] lg:hidden">
+          <a href="#teste" className="lp-btn w-full">Testar grátis por 7 dias</a>
+        </div>
+      )}
     </div>
   );
 }
