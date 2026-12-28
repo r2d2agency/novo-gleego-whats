@@ -99,6 +99,7 @@ import { checkInactivityTimeouts } from './lib/ai-agent-processor.js';
 import { requestContext } from './request-context.js';
 import { rescueUazapiMedia } from './lib/uazapi-media.js';
 import { log, logError } from './logger.js';
+import { moveOrgPhone } from './lib/contact-identity.js';
 
 // dotenv already loaded via 'dotenv/config' import at top
 
@@ -705,6 +706,26 @@ app.post('/api/meta/webhook', async (req, res) => {
             let content = '';
             let mediaUrl = null;
             let effectiveType = msgType;
+
+            // Aviso do WhatsApp de que o cliente trocou de número: o contato e as conversas
+            // passam para o novo, em vez de nascer um contato duplicado.
+            const changedTo = msgType === 'system' ? (message.system?.wa_id || message.system?.new_wa_id) : null;
+            if (changedTo && String(changedTo).replace(/\D/g, '') !== from) {
+              if (connection.organization_id) {
+                const moved = await moveOrgPhone(connection.organization_id, from, changedTo);
+                console.log('[Meta Webhook] Contato trocou de número:', JSON.stringify(moved));
+                await dbQuery(
+                  `INSERT INTO chat_messages (conversation_id, message_id, from_me, content, message_type, status, timestamp)
+                   SELECT id, $3, false, $4, 'system', 'received', NOW() FROM conversations
+                    WHERE connection_id = $1 AND contact_phone = ANY($2::text[])
+                    ORDER BY last_message_at DESC NULLS LAST LIMIT 1
+                   ON CONFLICT (message_id) WHERE message_id IS NOT NULL AND message_id NOT LIKE 'temp_%' DO NOTHING`,
+                  [connection.id, phoneVariants(changedTo), message.id || `meta_${Date.now()}`,
+                   `O cliente trocou de número: ${from} → ${changedTo}`]
+                );
+              }
+              continue;
+            }
 
             switch (msgType) {
               case 'text':

@@ -1,9 +1,10 @@
 import { useState, useEffect, useCallback, useRef } from "react";
-import { useLocation } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { MainLayout } from "@/components/layout/MainLayout";
 import { ConversationList } from "@/components/chat/ConversationList";
 import { ChatArea } from "@/components/chat/ChatArea";
 import { NewConversationDialog } from "@/components/chat/NewConversationDialog";
+import { ChooseConnectionDialog } from "@/components/chat/ChooseConnectionDialog";
 import { CRMSidePanel } from "@/components/chat/CRMSidePanel";
  import { useChat, Conversation, ChatMessage, ConversationTag, TeamMember, Connection } from "@/hooks/use-chat";
 import { toast } from "sonner";
@@ -111,6 +112,7 @@ function dedupeMessages(messages: ChatMessage[]): ChatMessage[] {
 
 const Chat = () => {
   const location = useLocation();
+  const navigate = useNavigate();
   const isMobile = useIsMobile();
   const { modulesEnabled } = useAuth();
   const {
@@ -591,27 +593,20 @@ const Chat = () => {
     }
   }, [getMessages, markAsRead, syncGroupName]);
 
-  // If we arrive from the Agenda (or any deep link): /chat?conversation=<id> or /chat?phone=<phone>
+  // /chat?phone=<phone>: a pessoa escolhe a conexão no ChooseConnectionDialog
+  const phoneParam = new URLSearchParams(location.search).get('phone');
+
+  // If we arrive from the Agenda (or any deep link): /chat?conversation=<id>
   useEffect(() => {
     const params = new URLSearchParams(location.search);
-    const conversationId = params.get('conversation');
-    const phone = params.get('phone');
-    
-    if (!conversationId && !phone) return;
+    const conversationId = params.get('conversation') || params.get('conversationId');
+
+    if (!conversationId) return;
 
     (async () => {
       try {
-        let conv: Conversation;
-        
-        if (conversationId) {
-          conv = await getConversation(conversationId);
-        } else if (phone) {
-          // Fetch conversation by phone number
-          conv = await api<Conversation>(`/api/chat/conversations/by-phone/${encodeURIComponent(phone)}`);
-        } else {
-          return;
-        }
-        
+        const conv: Conversation = await getConversation(conversationId);
+
         // Auto-switch attendance tab to match conversation's status
         const convStatus = (conv as any).attendance_status;
         const mappedStatus = convStatus === 'waiting' ? 'waiting' 
@@ -1241,6 +1236,12 @@ const Chat = () => {
           </ResizablePanelGroup>
         )}
       </div>
+
+      <ChooseConnectionDialog
+        phone={phoneParam}
+        onSelect={(id) => navigate(`/chat?conversation=${id}`, { replace: true })}
+        onCancel={() => (location.key === "default" ? navigate("/chat", { replace: true }) : navigate(-1))}
+      />
 
       {/* New Conversation Dialog */}
       <NewConversationDialog

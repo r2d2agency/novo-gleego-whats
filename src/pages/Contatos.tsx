@@ -99,6 +99,7 @@ const Contatos = () => {
   const [isValidatingNewContact, setIsValidatingNewContact] = useState(false);
   const [isLoadingContacts, setIsLoadingContacts] = useState(false);
   const [editingContact, setEditingContact] = useState<string | null>(null);
+  const [contactDraft, setContactDraft] = useState({ name: "", phone: "", moveConversations: true });
   const { data: availableConnections = [] } = useConnections();
   const [validatingContact, setValidatingContact] = useState<string | null>(null);
   const [activeConnectionId, setActiveConnectionId] = useState<string | null>(null);
@@ -326,14 +327,19 @@ const Contatos = () => {
     }
   };
 
-  const handleUpdateContact = async (id: string, name: string, phone: string) => {
+  const handleUpdateContact = async (id: string) => {
+    const name = contactDraft.name.trim();
+    if (!name || !contactDraft.phone.trim()) {
+      toast.error("Informe o nome e o telefone");
+      return;
+    }
     try {
-      await updateContact(id, { name, phone });
+      await updateContact(id, { name, phone: contactDraft.phone.trim(), move_conversations: contactDraft.moveConversations });
       toast.success("Contato atualizado!");
       setEditingContact(null);
       if (selectedList) loadContacts(selectedList);
     } catch (err) {
-      toast.error("Erro ao atualizar contato");
+      toast.error(err instanceof Error ? err.message : "Erro ao atualizar contato");
     }
   };
 
@@ -1099,8 +1105,9 @@ const Contatos = () => {
                         <TableCell>
                           {editingContact === contact.id ? (
                             <Input
-                              defaultValue={contact.name}
-                              onBlur={(e) => handleUpdateContact(contact.id, e.target.value, contact.phone)}
+                              value={contactDraft.name}
+                              onChange={(e) => setContactDraft((d) => ({ ...d, name: e.target.value }))}
+                              onKeyDown={(e) => { if (e.key === "Enter") handleUpdateContact(contact.id); }}
                               autoFocus
                             />
                           ) : (
@@ -1109,7 +1116,23 @@ const Contatos = () => {
                         </TableCell>
                         <TableCell>
                           {editingContact === contact.id ? (
-                            <Input defaultValue={contact.phone} id={`phone-${contact.id}`} />
+                            <div className="space-y-2">
+                              <Input
+                                value={contactDraft.phone}
+                                onChange={(e) => setContactDraft((d) => ({ ...d, phone: e.target.value }))}
+                                onKeyDown={(e) => { if (e.key === "Enter") handleUpdateContact(contact.id); }}
+                              />
+                              {contactDraft.phone.replace(/\D/g, "") !== contact.phone.replace(/\D/g, "") && (
+                                <label className="flex items-center gap-2 text-xs cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={contactDraft.moveConversations}
+                                    onChange={(e) => setContactDraft((d) => ({ ...d, moveConversations: e.target.checked }))}
+                                  />
+                                  O cliente trocou de número: levar as conversas
+                                </label>
+                              )}
+                            </div>
                           ) : (
                             <span className="font-mono text-sm">{contact.phone}</span>
                           )}
@@ -1146,10 +1169,16 @@ const Contatos = () => {
                             <Button
                               variant="ghost"
                               size="icon"
-                              onClick={() => setEditingContact(editingContact === contact.id ? null : contact.id)}
+                              onClick={() => {
+                                setContactDraft({ name: contact.name, phone: contact.phone, moveConversations: true });
+                                setEditingContact(editingContact === contact.id ? null : contact.id);
+                              }}
                             >
                               <Edit className="h-4 w-4" />
                             </Button>
+                            {editingContact === contact.id && (
+                              <Button size="sm" onClick={() => handleUpdateContact(contact.id)}>Salvar</Button>
+                            )}
                             <Button variant="ghost" size="icon" onClick={() => handleDeleteContact(contact.id)}>
                               <Trash2 className="h-4 w-4 text-destructive" />
                             </Button>

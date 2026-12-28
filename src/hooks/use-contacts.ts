@@ -138,7 +138,7 @@ export const useContacts = () => {
     }
   }, []);
 
-  const updateContact = useCallback(async (id: string, updates: { name?: string; phone?: string; is_whatsapp?: boolean }): Promise<Contact> => {
+  const updateContact = useCallback(async (id: string, updates: { name?: string; phone?: string; is_whatsapp?: boolean; move_conversations?: boolean }): Promise<Contact> => {
     setLoading(true);
     setError(null);
     try {

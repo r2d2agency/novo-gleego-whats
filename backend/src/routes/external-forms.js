@@ -2,6 +2,7 @@ import express from 'express';
 import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
 import { logInfo, logError } from '../logger.js';
+import { agendaPhone, findOrCreateOrgContact, samePhoneVariants } from '../lib/contact-identity.js';
 import { onDealStageChanged } from '../crm-automation-scheduler.js';
 import { emitLeadEvent } from '../lib/event-bus.js';
 import { executeFlow } from '../lib/flow-executor.js';
@@ -305,47 +306,8 @@ async function ensureDefaultCompanyId(organizationId, createdByUserId) {
 }
 
 async function findOrCreateCrmContact(organizationId, createdByUserId, name, phone, city, state) {
-  const existingContact = await query(
-    `SELECT c.id
-     FROM contacts c
-     JOIN contact_lists cl ON cl.id = c.list_id
-     JOIN organization_members om ON om.user_id = cl.user_id AND om.organization_id = $2
-     WHERE c.phone = $1
-     LIMIT 1`,
-    [phone, organizationId]
-  );
-
-  if (existingContact.rows.length > 0) {
-    return existingContact.rows[0].id;
-  }
-
-  const listOwnerId = createdByUserId || await getFirstOrgUserId(organizationId);
-  let crmListResult = await query(
-    `SELECT cl.id
-     FROM contact_lists cl
-     JOIN organization_members om ON om.user_id = cl.user_id AND om.organization_id = $1
-     WHERE cl.name = 'CRM Contacts'
-     LIMIT 1`,
-    [organizationId]
-  );
-
-  if (crmListResult.rows.length === 0) {
-    crmListResult = await query(
-      `INSERT INTO contact_lists (user_id, name)
-       VALUES ($1, 'CRM Contacts')
-       RETURNING id`,
-      [listOwnerId]
-    );
-  }
-
-  const newContact = await query(
-    `INSERT INTO contacts (list_id, name, phone, city, state)
-     VALUES ($1, $2, $3, $4, $5)
-     RETURNING id`,
-    [crmListResult.rows[0].id, name || phone, phone, city || null, state || null]
-  );
-
-  return newContact.rows[0].id;
+  const contact = await findOrCreateOrgContact(organizationId, createdByUserId, { name, phone, city: city || null, state: state || null });
+  return contact.id;
 }
 
 /** Responsável fixo escolhido no formulário, se ainda for membro ativo da organização. */
@@ -452,16 +414,18 @@ async function ensureConversationForConnection(connectionId, phone, name) {
      ON CONFLICT (connection_id, phone) DO UPDATE SET
        name = COALESCE(NULLIF(EXCLUDED.name, ''), chat_contacts.name),
        updated_at = NOW()`,
-    [connectionId, cleanPhone, name || cleanPhone]
+    [connectionId, await agendaPhone(connectionId, cleanPhone), name || cleanPhone]
   );
 
   const existingConversation = await query(
     `SELECT id
        FROM conversations
       WHERE connection_id = $1
-        AND remote_jid = $2
+        AND COALESCE(is_group, false) = false
+        AND (contact_phone = ANY($2::text[]) OR split_part(remote_jid, '@', 1) = ANY($2::text[]))
+      ORDER BY last_message_at DESC NULLS LAST
       LIMIT 1`,
-    [connectionId, remoteJid]
+    [connectionId, samePhoneVariants(cleanPhone)]
   );
 
   if (existingConversation.rows[0]?.id) {
@@ -1441,7 +1405,7 @@ router.post('/public/:slug/submit', async (req, res) => {
                ON CONFLICT (connection_id, phone) DO UPDATE SET
                  name = COALESCE(NULLIF(EXCLUDED.name, ''), chat_contacts.name),
                  updated_at = NOW()`,
-              [chatConnection.id, phone, name]
+              [chatConnection.id, await agendaPhone(chatConnection.id, phone), name]
             );
           }
           } catch (chatContactError) {

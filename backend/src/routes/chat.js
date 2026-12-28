@@ -5,6 +5,7 @@ import { getUserConnections, getUserOrganization } from '../lib/user-connections
 import * as whatsappProvider from '../lib/whatsapp-provider.js';
 import { getMetaConnection, getDealContact, sendTemplateAsUser, conversationNumber, badRequest } from '../lib/chat-template.js';
 import { ensureContactConversation, phoneVariants } from '../lib/crm-conversation.js';
+import { agendaPhone, findOrgContact, samePhoneVariants } from '../lib/contact-identity.js';
 import { findPhoneDuplicates, mergePhoneDuplicates } from '../lib/merge-phone-duplicates.js';
 import { startAgentSession, stopAgentSession, getActiveAgentSession, pauseSessionForHumanReply, setHumanTakeover, triggerAgentFirstMessage } from '../lib/ai-agent-processor.js';
 import { filenameFromContent } from '../lib/uazapi-media.js';
@@ -1153,6 +1154,43 @@ router.get('/conversations/list-by-phone/:phone', authenticate, async (req, res)
   }
 });
 
+// Conexões em que o usuário pode falar com este número, com a conversa que já existe em cada uma
+router.get('/phone-connections/:phone', authenticate, async (req, res) => {
+  try {
+    const variants = samePhoneVariants(req.params.phone);
+    if (!variants.length) return res.status(400).json({ error: 'Telefone inválido' });
+    const connectionIds = await getUserConnections(req.userId);
+    const org = await getUserOrganization(req.userId);
+    const [connections, contact] = await Promise.all([
+      query(
+        `SELECT c.id, c.name, c.provider, c.phone_number,
+                (c.status = 'connected' OR c.instance_id IS NOT NULL) AS active,
+                COALESCE((SELECT cm.is_default FROM connection_members cm
+                           WHERE cm.connection_id = c.id AND cm.user_id = $3 LIMIT 1), false) AS is_default,
+                conv.id AS conversation_id, conv.assigned_name, conv.last_message_at,
+                COALESCE(conv.has_messages, false) AS has_messages
+           FROM connections c
+           LEFT JOIN LATERAL (
+             SELECT v.id, v.last_message_at, u.name AS assigned_name,
+                    EXISTS (SELECT 1 FROM chat_messages m WHERE m.conversation_id = v.id) AS has_messages
+               FROM conversations v LEFT JOIN users u ON u.id = v.assigned_to
+              WHERE v.connection_id = c.id AND COALESCE(v.is_group, false) = false
+                AND (v.contact_phone = ANY($2::text[]) OR split_part(v.remote_jid, '@', 1) = ANY($2::text[]))
+              ORDER BY v.last_message_at DESC NULLS LAST LIMIT 1
+           ) conv ON true
+          WHERE c.id = ANY($1)
+          ORDER BY COALESCE(conv.has_messages, false) DESC, conv.last_message_at DESC NULLS LAST, is_default DESC, c.name`,
+        [connectionIds, variants, req.userId]
+      ),
+      org ? findOrgContact(org.organization_id, req.params.phone) : null,
+    ]);
+    res.json({ contact_name: contact?.name || null, connections: connections.rows });
+  } catch (error) {
+    console.error('Phone connections error:', error);
+    res.status(500).json({ error: 'Erro ao buscar as conexões' });
+  }
+});
+
 // Find conversation by phone number
 router.get('/conversations/by-phone/:phone', authenticate, async (req, res) => {
   try {
@@ -1190,30 +1228,31 @@ router.get('/conversations/by-phone/:phone', authenticate, async (req, res) => {
       JOIN connections conn ON conn.id = conv.connection_id
       LEFT JOIN users u ON u.id = conv.assigned_to
       WHERE conv.connection_id = ANY($1)
-        AND (
-          regexp_replace(COALESCE(conv.contact_phone, ''), '\\D', '', 'g') LIKE '%' || $2 || '%'
-          OR regexp_replace(COALESCE(conv.remote_jid, ''), '\\D', '', 'g') LIKE '%' || $2 || '%'
-        )
+        AND COALESCE(conv.is_group, false) = false
+        AND (conv.contact_phone = ANY($2::text[]) OR split_part(conv.remote_jid, '@', 1) = ANY($2::text[]))
       ORDER BY conv.last_message_at DESC NULLS LAST
       LIMIT 1`,
-      [connectionIds, needle]
+      [connectionIds, samePhoneVariants(normalizedPhone)]
     );
 
     if (result.rows.length > 0) {
       return res.json(result.rows[0]);
     }
 
-    // Auto-create conversation: find user's first active connection
+    // Cria a conversa só quando não há dúvida de qual conexão usar
     const activeConnResult = await query(
       `SELECT c.id FROM connections c
        WHERE c.id = ANY($1) AND (c.status = 'connected' OR c.instance_id IS NOT NULL)
-       ORDER BY c.updated_at DESC
-       LIMIT 1`,
+       LIMIT 2`,
       [connectionIds]
     );
 
     if (activeConnResult.rows.length === 0) {
       return res.status(404).json({ error: 'Nenhuma conexão ativa encontrada para criar a conversa' });
+    }
+
+    if (activeConnResult.rows.length > 1) {
+      return res.status(409).json({ error: 'Escolha por qual conexão quer falar com este contato' });
     }
 
     const activeConnectionId = activeConnResult.rows[0].id;
@@ -4283,7 +4322,7 @@ router.post('/contacts/by-phone', authenticate, async (req, res) => {
        ON CONFLICT (connection_id, phone)
        DO UPDATE SET name = $3, updated_at = NOW(), is_deleted = false
        RETURNING *`,
-      [connection_id, phone, name.trim(), req.userId]
+      [connection_id, await agendaPhone(connection_id, phone), name.trim(), req.userId]
     );
 
     // Also update contact_name in all conversations with this phone
@@ -4625,7 +4664,9 @@ router.post('/conversations', authenticate, async (req, res) => {
          remote_jid LIKE $4 OR
          contact_phone = $5 OR 
          contact_phone = $6 OR
-         contact_phone = $7
+         contact_phone = $7 OR
+         contact_phone = ANY($8::text[]) OR
+         split_part(remote_jid, '@', 1) = ANY($8::text[])
        )
        ORDER BY last_message_at DESC NULLS LAST
        LIMIT 1`,
@@ -4636,7 +4677,8 @@ router.post('/conversations', authenticate, async (req, res) => {
         `%${phoneWithoutCountry}@%`,
         phone, 
         phoneWithoutCountry,
-        contact_phone.replace(/\D/g, '') // original input cleaned
+        contact_phone.replace(/\D/g, ''), // original input cleaned
+        samePhoneVariants(phone)
       ]
     );
 

@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
 import { logInfo, logError } from '../logger.js';
+import { agendaPhone } from '../lib/contact-identity.js';
 
 const router = express.Router();
 
@@ -391,7 +392,7 @@ async function processLeadEvent(eventId, organizationId = null) {
            ON CONFLICT (connection_id, phone) DO UPDATE
              SET name = COALESCE(NULLIF(EXCLUDED.name, ''), chat_contacts.name),
                  updated_at = NOW()`,
-          [form.connection_id, phone, name]
+          [form.connection_id, await agendaPhone(form.connection_id, phone), name]
         );
       } catch (chatErr) { logError('lead-ads chat contact', chatErr); }
     }

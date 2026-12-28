@@ -23,7 +23,7 @@ export function phoneKey(raw) {
   return `br:${national}`;
 }
 
-async function conversationIdColumns() {
+export async function conversationIdColumns() {
   const r = await query(
     `SELECT table_name FROM information_schema.columns
       WHERE table_schema = 'public' AND column_name = 'conversation_id' AND table_name <> 'conversations'`
@@ -73,7 +73,7 @@ export async function findPhoneDuplicates(connectionIds) {
 }
 
 /** Junta um grupo numa transação. Retorna quantas mensagens foram movidas. */
-async function mergeGroup(group, tables) {
+export async function mergeGroup(group, tables) {
   const client = await pool.connect();
   let moved = 0;
   try {

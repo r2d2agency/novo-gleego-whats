@@ -18,6 +18,7 @@ import { useCRMCustomFields, CRMCustomField, useCRMCatalogItems, useDealItems, u
 import { generateProposalPdf } from "./ProposalPdf";
 import { ProposalEditorDialog } from "./ProposalEditorDialog";
 import { DealCallsSection } from "./DealCallsSection";
+import { EditDealContactDialog, type EditableDealContact } from "./EditDealContactDialog";
 import { DealConversationLinker } from "./DealConversationLinker";
 import { SendTemplateDialog } from "@/components/chat/SendTemplateDialog";
 import type { TemplateSelection } from "@/lib/meta-template";
@@ -131,6 +132,7 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
   const [showNewContactForm, setShowNewContactForm] = useState(false);
   const [newContactName, setNewContactName] = useState("");
   const [newContactPhone, setNewContactPhone] = useState("");
+  const [editingContact, setEditingContact] = useState<EditableDealContact | null>(null);
    const [creatingContact, setCreatingContact] = useState(false);
    const [lossDialogOpen, setLossDialogOpen] = useState(false);
   const [showSequenceDialog, setShowSequenceDialog] = useState(false);
@@ -355,44 +357,36 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
   }, [selectedCatalogItemId, catalogItems]);
 
   // Create new contact and link to deal
-  const handleCreateAndLinkContact = async () => {
-    if (!newContactName.trim() || !newContactPhone.trim()) return;
-    
-    let phone = newContactPhone.replace(/\D/g, '');
-    if (phone.length <= 11) phone = '55' + phone;
+  const resetNewContact = () => {
+    setNewContactName("");
+    setNewContactPhone("");
+    setShowNewContactForm(false);
+  };
+
+  const handleCreateAndLinkContact = async (anotherPerson = false) => {
+    const name = newContactName.trim();
+    const digits = newContactPhone.replace(/\D/g, "");
+    if (!name || !digits) return;
+
+    // Mesmo nome com outro número: provavelmente a pessoa trocou de número
+    const sameName = !anotherPerson && fullDeal?.contacts?.find((c: any) =>
+      c.name?.trim().toLowerCase() === name.toLowerCase() && c.phone?.replace(/\D/g, "").slice(-8) !== digits.slice(-8));
+    if (sameName) {
+      setEditingContact({ id: sameName.contact_id || sameName.id, name: sameName.name, phone: sameName.phone, newPhone: newContactPhone });
+      return;
+    }
 
     setCreatingContact(true);
     try {
-      // Get first available connection
-      const connections = await api<{ id: string }[]>('/api/connections');
-      if (!connections.length) {
-        toast.error("Nenhuma conexão disponível");
-        return;
-      }
-      
-      // Create contact in agenda
-      const contact = await api<{ id: string }>('/api/chat/contacts/by-phone', {
-        method: 'POST',
-        body: { phone, connection_id: connections[0].id, name: newContactName.trim() },
+      const linked = await api<{ reused?: boolean }>(`/api/crm/deals/${deal!.id}/contacts`, {
+        method: "POST",
+        body: { name, phone: newContactPhone, is_primary: !fullDeal?.contacts?.length },
       });
-      
-      // Link to deal
-      addContact.mutate({
-        dealId: deal!.id,
-        contactId: contact.id,
-        isPrimary: !fullDeal?.contacts?.length,
-      });
-      
-      // Refresh agenda contacts
-      const updated = await api<ChatContact[]>('/api/chat/contacts');
-      setAgendaContacts(updated);
-      
-      setNewContactName("");
-      setNewContactPhone("");
-      setShowNewContactForm(false);
-      toast.success("Contato criado e vinculado!");
+      queryClient.invalidateQueries({ queryKey: ["crm-deal"] });
+      resetNewContact();
+      toast.success(linked.reused ? "Este número já tinha contato: vinculei o que existia" : "Contato criado e vinculado!");
     } catch (err) {
-      toast.error("Erro ao criar contato");
+      toast.error(err instanceof Error ? err.message : "Erro ao criar contato");
     } finally {
       setCreatingContact(false);
     }
@@ -756,7 +750,7 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
         const primaryContact = currentDeal?.contacts?.find(c => c.is_primary) || currentDeal?.contacts?.[0];
         if (primaryContact?.phone) {
           onOpenChange(false);
-          navigate(`/chat?phone=${primaryContact.phone}`);
+          navigate(`/chat?phone=${encodeURIComponent(primaryContact.phone)}`);
         } else {
           toast.info("Nenhum contato vinculado para enviar WhatsApp");
         }
@@ -798,7 +792,7 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
     if (primaryContact?.phone) {
       // Navigate to chat with the contact
       onOpenChange(false);
-      navigate(`/chat?phone=${primaryContact.phone}`);
+      navigate(`/chat?phone=${encodeURIComponent(primaryContact.phone)}`);
     } else {
       toast.error("Nenhum contato vinculado");
     }
@@ -1960,7 +1954,7 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
                       />
                     </div>
                     <Button
-                      onClick={handleCreateAndLinkContact}
+                      onClick={() => handleCreateAndLinkContact()}
                       disabled={creatingContact || !newContactName.trim() || !newContactPhone.trim()}
                       className="w-full"
                       size="sm"
@@ -2066,7 +2060,7 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
                           size="sm"
                           onClick={() => {
                             onOpenChange(false);
-                            navigate(`/chat?phone=${contact.phone}`);
+                            navigate(`/chat?phone=${encodeURIComponent(contact.phone)}`);
                           }}
                         >
                           <MessageSquare className="h-4 w-4 mr-1" />
@@ -2075,10 +2069,22 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
                         <Button
                           variant="ghost"
                           size="icon"
+                          className="h-8 w-8 text-muted-foreground"
+                          title="Editar nome ou número"
+                          aria-label="Editar contato"
+                          onClick={() => setEditingContact({ id: contact.contact_id || contact.id, name: contact.name, phone: contact.phone })}
+                        >
+                          <Edit2 className="h-4 w-4" />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
                           className="h-8 w-8 text-muted-foreground hover:text-destructive"
                           onClick={() => {
-                            removeContact.mutate({ dealId: deal.id, contactId: contact.id });
-                            toast.success("Contato removido!");
+                            removeContact.mutate(
+                              { dealId: deal.id, contactId: contact.contact_id || contact.id },
+                              { onSuccess: () => toast.success("Contato removido!"), onError: () => toast.error("Erro ao remover contato") }
+                            );
                           }}
                         >
                           <Trash2 className="h-4 w-4" />
@@ -2728,13 +2734,14 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
                           {item.action === 'task_completed' && `concluiu a tarefa: "${item.to_value}"`}
                           {item.action === 'task_deleted' && `removeu a tarefa: "${item.from_value}"`}
                           {item.action === 'contact_added' && `vinculou o contato: "${item.to_value}"`}
+                          {item.action === 'contact_phone_changed' && `trocou o número do contato de ${item.from_value} para ${item.to_value}`}
                           {item.action === 'contact_removed' && `desvinculou o contato: "${item.from_value}"`}
                           {item.action === 'appointment_scheduled' && `agendou compromisso: "${item.to_value}"`}
                           {item.action === 'whatsapp_scheduled' && `agendou WhatsApp: "${item.to_value}"`}
                           {item.action === 'template_sent' && `enviou o template: "${item.to_value}"`}
                           {item.action === 'note' && "adicionou uma nota"}
                           {item.action === 'automation_copied' && `copiou o card para "${item.to_value}" (automação)`}
-                          {!['automation_copied', 'created', 'stage_changed', 'value_changed', 'status_changed', 'owner_changed', 'description_changed', 'title_changed', 'company_changed', 'task_created', 'task_completed', 'task_deleted', 'contact_added', 'contact_removed', 'appointment_scheduled', 'whatsapp_scheduled', 'template_sent', 'note'].includes(item.action) && item.action}
+                          {!['automation_copied', 'created', 'stage_changed', 'value_changed', 'status_changed', 'owner_changed', 'description_changed', 'title_changed', 'company_changed', 'task_created', 'task_completed', 'task_deleted', 'contact_added', 'contact_removed', 'contact_phone_changed', 'appointment_scheduled', 'whatsapp_scheduled', 'template_sent', 'note'].includes(item.action) && item.action}
                         </p>
                         {item.notes && (
                           <div className="bg-muted/50 p-2 rounded mt-2 text-sm whitespace-pre-wrap border-l-2 border-primary/30">
@@ -2793,6 +2800,13 @@ export function DealDetailDialog({ deal, open, onOpenChange }: DealDetailDialogP
       dealId={deal?.id}
     />
 
+    <EditDealContactDialog
+      dealId={deal.id}
+      contact={editingContact}
+      onClose={() => setEditingContact(null)}
+      onSaved={resetNewContact}
+      onCreateAnother={() => handleCreateAndLinkContact(true)}
+    />
     <SendTemplateDialog
       open={!!templateDialog}
       onOpenChange={(v) => { if (!v) setTemplateDialog(null); }}

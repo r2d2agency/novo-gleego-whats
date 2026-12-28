@@ -12,6 +12,7 @@ import { carryProspectToDeal, phoneKeySql, resolveCarteira } from '../lib/prospe
 
 import { ALL_CALLS_SQL, getProductivityReport, reportPeriod, dayStart, dayEnd } from '../lib/activity-report.js';
 import { linkContactsToCompanies } from '../lib/prospect-company-link.js';
+import { findOrCreateOrgContact, moveOrgPhone, normalizePhone, samePhoneVariants } from '../lib/contact-identity.js';
 
 const router = express.Router();
 const publicRouter = express.Router();
@@ -1346,45 +1347,11 @@ router.post('/deals', async (req, res) => {
     
     // If contact_phone is provided, find or create contact and link
     if (contact_phone) {
-      // Normalize phone
-      const normalizedPhone = contact_phone.replace(/\D/g, '');
-      
-      // Try to find existing contact via contact_lists (join via user membership in organization)
-      let contactResult = await query(
-        `SELECT c.id FROM contacts c 
-         JOIN contact_lists cl ON cl.id = c.list_id 
-         JOIN organization_members om ON om.user_id = cl.user_id AND om.organization_id = $2
-         WHERE c.phone LIKE $1 
-         LIMIT 1`,
-        [`%${normalizedPhone.slice(-9)}%`, org.organization_id]
-      );
-      
-      let contactId;
-      if (contactResult.rows.length > 0) {
-        contactId = contactResult.rows[0].id;
-      } else {
-        // Ensure CRM contacts list exists
-        let crmList = await query(
-          `SELECT id FROM contact_lists WHERE organization_id = $1 AND name = 'CRM Contacts' LIMIT 1`,
-          [org.organization_id]
-        );
-        
-        if (crmList.rows.length === 0) {
-          crmList = await query(
-            `INSERT INTO contact_lists (organization_id, user_id, name) VALUES ($1, $2, 'CRM Contacts') RETURNING id`,
-            [org.organization_id, req.userId]
-          );
-        }
-        
-        // Create new contact in CRM list
-        const newContact = await query(
-          `INSERT INTO contacts (list_id, name, phone) 
-           VALUES ($1, $2, $3) RETURNING id`,
-          [crmList.rows[0].id, contact_name || contact_phone, normalizedPhone]
-        );
-        contactId = newContact.rows[0].id;
-      }
-      
+      const { id: contactId } = await findOrCreateOrgContact(org.organization_id, req.userId, {
+        name: contact_name || contact_phone,
+        phone: contact_phone.replace(/\D/g, ''),
+      });
+
       // Link contact to deal
       await query(
         `INSERT INTO crm_deal_contacts (deal_id, contact_id, is_primary) 
@@ -1814,13 +1781,29 @@ router.post('/deals/bulk', async (req, res) => {
 
 // Add contact to deal
 router.post('/deals/:id/contacts', async (req, res) => {
-  let contact_id, role, is_primary, finalContactId;
+  let contact_id, role, is_primary, finalContactId, reused = false;
   try {
     const org = await getUserOrg(req.userId);
     if (!org) return res.status(403).json({ error: 'No organization' });
 
     ({ contact_id, role, is_primary } = req.body);
-    
+    const ownDeal = await query(
+      `SELECT 1 FROM crm_deals WHERE id = $1 AND organization_id = $2`,
+      [req.params.id, org.organization_id]
+    );
+    if (!ownDeal.rows.length) return res.status(404).json({ error: 'Negociação não encontrada' });
+
+    // Contato novo digitado no card: se o número já existe na organização, usa o que já está lá
+    if (!contact_id && req.body.phone) {
+      const phone = normalizePhone(req.body.phone);
+      const name = req.body.name?.toString().trim();
+      if (!phone) return res.status(400).json({ error: 'Telefone inválido. Informe o DDD e o número' });
+      if (!name) return res.status(400).json({ error: 'Informe o nome do contato' });
+      const contact = await findOrCreateOrgContact(org.organization_id, req.userId, { name, phone });
+      contact_id = contact.id;
+      reused = contact.reused;
+    }
+
     // Try to find in chat_contacts first (agenda)
     finalContactId = contact_id;
     const chatContact = await query(
@@ -1835,52 +1818,20 @@ router.post('/deals/:id/contacts', async (req, res) => {
       // Contact is from chat agenda, we need to create/find in contacts table
       const cc = chatContact.rows[0];
       
-      // Try to find existing contact by phone
-      const existingContact = await query(
-        `SELECT c.id FROM contacts c 
-         JOIN contact_lists cl ON cl.id = c.list_id 
-         JOIN organization_members om ON om.user_id = cl.user_id AND om.organization_id = $2
-         WHERE c.phone = $1 
-         LIMIT 1`,
-        [cc.phone, org.organization_id]
-      );
-      
-      if (existingContact.rows.length > 0) {
-        finalContactId = existingContact.rows[0].id;
-      } else {
-        // Create contact in a default CRM list
-        // First, ensure there's a CRM contacts list for this user
-        let crmList = await query(
-          `SELECT cl.id FROM contact_lists cl
-           JOIN organization_members om ON om.user_id = cl.user_id AND om.organization_id = $1
-           WHERE cl.name = 'CRM Contacts' LIMIT 1`,
-          [org.organization_id]
-        );
-        
-        if (crmList.rows.length === 0) {
-          crmList = await query(
-            `INSERT INTO contact_lists (user_id, name) VALUES ($1, 'CRM Contacts') RETURNING id`,
-            [req.userId]
-          );
-        }
-        
-        const newContact = await query(
-          `INSERT INTO contacts (list_id, name, phone) 
-           VALUES ($1, $2, $3) RETURNING id`,
-          [crmList.rows[0].id, cc.name || cc.phone, cc.phone]
-        );
-        finalContactId = newContact.rows[0].id;
-      }
+      const contact = await findOrCreateOrgContact(org.organization_id, req.userId, { name: cc.name, phone: cc.phone });
+      finalContactId = contact.id;
+      reused = contact.reused;
     } else {
       // Validate contact exists in contacts table
       const contactCheck = await query(
-        `SELECT c.id FROM contacts c 
-         JOIN contact_lists cl ON cl.id = c.list_id 
-         JOIN organization_members om ON om.user_id = cl.user_id AND om.organization_id = $2
-         WHERE c.id = $1`,
+        `SELECT c.id FROM contacts c
+         JOIN contact_lists cl ON cl.id = c.list_id
+         LEFT JOIN connections conn ON conn.id = cl.connection_id
+         WHERE c.id = $1
+           AND (cl.organization_id = $2 OR conn.organization_id = $2
+                OR cl.user_id IN (SELECT user_id FROM organization_members WHERE organization_id = $2))`,
         [contact_id, org.organization_id]
       );
-      
       if (contactCheck.rows.length === 0) {
         return res.status(404).json({ error: 'Contact not found' });
       }
@@ -1900,7 +1851,7 @@ router.post('/deals/:id/contacts', async (req, res) => {
        VALUES ($1, $2, 'contact_added', COALESCE((SELECT name FROM contacts WHERE id = $3), 'Contato'))`,
       [req.params.id, req.userId, finalContactId]
     ).catch((err) => logError('crm.contact_added_history', err));
-    res.json(result.rows[0]);
+    res.json({ ...result.rows[0], reused });
   } catch (error) {
      logError('crm.add_contact_to_deal', error, {
       dealId: req.params.id,
@@ -1918,6 +1869,49 @@ router.post('/deals/:id/contacts', async (req, res) => {
 });
 
 // Remove contact from deal
+// Editar o contato do card. Trocar o número muda o mesmo contato, em vez de criar outro;
+// com move_conversations, conversas, agenda e Carteira também vão para o número novo.
+router.patch('/deals/:dealId/contacts/:contactId', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+    const found = await query(
+      `SELECT c.id, c.name, c.phone FROM crm_deal_contacts dc
+         JOIN crm_deals d ON d.id = dc.deal_id
+         JOIN contacts c ON c.id = dc.contact_id
+        WHERE d.id = $1 AND d.organization_id = $2 AND c.id = $3`,
+      [req.params.dealId, org.organization_id, req.params.contactId]
+    );
+    const contact = found.rows[0];
+    if (!contact) return res.status(404).json({ error: 'Contato não encontrado nesta negociação' });
+
+    const name = req.body.name === undefined ? contact.name : req.body.name?.toString().trim();
+    if (!name) return res.status(400).json({ error: 'Informe o nome do contato' });
+    const phone = req.body.phone === undefined ? contact.phone : normalizePhone(req.body.phone);
+    if (!phone) return res.status(400).json({ error: 'Telefone inválido. Informe o DDD e o número' });
+
+    const sameNumber = samePhoneVariants(phone).includes(String(contact.phone).replace(/\D/g, ''));
+    let moved = null;
+    if (!sameNumber && req.body.move_conversations === true) {
+      moved = await moveOrgPhone(org.organization_id, contact.phone, phone, { userId: req.userId });
+    } else if (!sameNumber) {
+      await query(
+        `INSERT INTO crm_deal_history (deal_id, user_id, action, from_value, to_value)
+         VALUES ($1, $2, 'contact_phone_changed', $3, $4)`,
+        [req.params.dealId, req.userId, contact.phone, phone]
+      );
+    }
+    const updated = await query(
+      `UPDATE contacts SET name = $2, phone = $3, jid = CASE WHEN $4::boolean THEN jid ELSE NULL END WHERE id = $1 RETURNING id, name, phone`,
+      [contact.id, name, phone, sameNumber]
+    );
+    res.json({ ...updated.rows[0], moved });
+  } catch (error) {
+    logError('crm.update_deal_contact', error, { dealId: req.params.dealId, contactId: req.params.contactId });
+    res.status(500).json({ error: 'Não foi possível atualizar o contato' });
+  }
+});
+
 router.delete('/deals/:dealId/contacts/:contactId', async (req, res) => {
   try {
     const contactData = await query(`SELECT name FROM contacts WHERE id = $1`, [req.params.contactId]);
@@ -3831,38 +3825,8 @@ router.post('/prospects/:id/convert', async (req, res) => {
 
     // Create or find contact
     let contact_id = null;
-    const existingContact = await query(
-      `SELECT c.id FROM contacts c
-       JOIN contact_lists cl ON cl.id = c.list_id
-       JOIN organization_members om ON om.user_id = cl.user_id AND om.organization_id = $2
-       WHERE c.phone = $1
-       LIMIT 1`,
-      [prospect.phone, org.organization_id]
-    );
-
-    if (existingContact.rows.length > 0) {
-      contact_id = existingContact.rows[0].id;
-    } else {
-      // Create CRM contacts list if needed
-      let crmListResult = await query(
-        `SELECT cl.id FROM contact_lists cl
-         JOIN organization_members om ON om.user_id = cl.user_id AND om.organization_id = $1
-         WHERE cl.name = 'CRM Contacts' LIMIT 1`,
-        [org.organization_id]
-      );
-      if (crmListResult.rows.length === 0) {
-        crmListResult = await query(
-          `INSERT INTO contact_lists (user_id, name) VALUES ($1, 'CRM Contacts') RETURNING id`,
-          [req.userId]
-        );
-      }
-
-      const newContact = await query(
-        `INSERT INTO contacts (list_id, name, phone, city, state) VALUES ($1, $2, $3, $4, $5) RETURNING id`,
-        [crmListResult.rows[0].id, prospect.name, prospect.phone, prospect.city, prospect.state]
-      );
-      contact_id = newContact.rows[0].id;
-    }
+    const contact = await findOrCreateOrgContact(org.organization_id, req.userId, prospect);
+    contact_id = contact.id;
 
     // Create deal with company if applicable
     const resolvedCompanyId = company_id || (await ensureDefaultCompanyId(org.organization_id, req.userId));
@@ -3945,39 +3909,7 @@ router.post('/prospects/bulk-convert', async (req, res) => {
         const prospect = prospectResult.rows[0];
 
         // Find or create contact using contact_lists via organization membership
-        let contactId = null;
-        const existingContact = await query(
-          `SELECT c.id FROM contacts c 
-           JOIN contact_lists cl ON cl.id = c.list_id
-           JOIN organization_members om ON om.user_id = cl.user_id AND om.organization_id = $1
-           WHERE c.phone = $2
-           LIMIT 1`,
-          [org.organization_id, prospect.phone]
-        );
-        if (existingContact.rows.length > 0) {
-          contactId = existingContact.rows[0].id;
-        } else {
-          // Ensure CRM contacts list exists
-          let crmListResult = await query(
-            `SELECT cl.id FROM contact_lists cl
-             JOIN organization_members om ON om.user_id = cl.user_id AND om.organization_id = $1
-             WHERE cl.name = 'CRM Contacts' LIMIT 1`,
-            [org.organization_id]
-          );
-          if (crmListResult.rows.length === 0) {
-            crmListResult = await query(
-              `INSERT INTO contact_lists (user_id, name) VALUES ($1, 'CRM Contacts') RETURNING id`,
-              [req.userId]
-            );
-          }
-          
-          const newContact = await query(
-            `INSERT INTO contacts (list_id, name, phone)
-             VALUES ($1, $2, $3) RETURNING id`,
-            [crmListResult.rows[0].id, prospect.name, prospect.phone]
-          );
-          contactId = newContact.rows[0].id;
-        }
+        const { id: contactId } = await findOrCreateOrgContact(org.organization_id, req.userId, prospect);
 
         // Create company if requested or if prospect is marked as company
         // Contato já ligado a uma empresa: a negociação fica nela

@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { authenticate } from '../middleware/auth.js';
+import { ensureCrmContactList, findOrgContact, samePhoneVariants } from '../lib/contact-identity.js';
 import { query } from '../db.js';
 import { log, logError } from '../logger.js';
 
@@ -244,17 +245,12 @@ router.post('/receive', async (req, res) => {
 
       // Create/link contact
       if (cleanPhone) {
-        let contactResult = await query(
-          `SELECT c.id FROM contacts c
-           JOIN contact_lists cl ON cl.id = c.list_id
-           JOIN connections conn ON conn.id = cl.connection_id
-           WHERE conn.organization_id = $1 AND c.phone = $2
-           LIMIT 1`,
-          [org.id, cleanPhone]
-        );
+        // Mesmo número com/sem 55 e com/sem o 9º dígito é o mesmo contato
+        const existingContact = await findOrgContact(org.id, cleanPhone);
+
         let contactId;
-        if (contactResult.rows.length > 0) {
-          contactId = contactResult.rows[0].id;
+        if (existingContact) {
+          contactId = existingContact.id;
         } else {
           // Find or create contact list
           const connForList = await query(
@@ -283,6 +279,8 @@ router.post('/receive', async (req, res) => {
               listId = newList.rows[0].id;
             }
           }
+          if (!listId) listId = await ensureCrmContactList(org.id);
+
           const newContact = await query(
             `INSERT INTO contacts (list_id, name, phone, email, source) VALUES ($1, $2, $3, $4, 'form_gleego') RETURNING id`,
             [listId, mappedData.name, cleanPhone, mappedData.email]
@@ -302,9 +300,10 @@ router.post('/receive', async (req, res) => {
               `SELECT c.id, c.connection_id FROM conversations c
                JOIN connections conn ON conn.id = c.connection_id
                WHERE conn.organization_id = $1
-                 AND (c.contact_phone = $2 OR c.remote_jid LIKE $3)
+                 AND COALESCE(c.is_group, false) = false
+                 AND (c.contact_phone = ANY($2::text[]) OR split_part(c.remote_jid, '@', 1) = ANY($2::text[]))
                ORDER BY c.last_message_at DESC NULLS LAST`,
-              [org.id, cleanPhone, `%${cleanPhone}%`]
+              [org.id, samePhoneVariants(cleanPhone)]
             );
 
             if (convResult.rows.length > 0) {
@@ -315,26 +314,8 @@ router.post('/receive', async (req, res) => {
                 );
               }
               log(`[Lead Gleego] Assigned ${convResult.rows.length} conversation(s) to user ${assignedOwnerId}`);
-            } else {
-              // Create new conversation on first active connection
-              const connResult = await query(
-                `SELECT id FROM connections WHERE organization_id = $1 AND status = 'connected' ORDER BY created_at ASC LIMIT 1`,
-                [org.id]
-              );
-              if (connResult.rows.length > 0) {
-                const connectionId = connResult.rows[0].id;
-                const jid = cleanPhone.startsWith('55') ? `${cleanPhone}@s.whatsapp.net` : `55${cleanPhone}@s.whatsapp.net`;
-                await query(
-                  `INSERT INTO conversations (connection_id, remote_jid, contact_name, contact_phone, assigned_to, attendance_status, last_message_at)
-                   VALUES ($1, $2, $3, $4, $5, 'attending', NOW())
-                   ON CONFLICT (connection_id, remote_jid) 
-                   DO UPDATE SET assigned_to = $5, attendance_status = 'attending', updated_at = NOW()
-                   RETURNING id`,
-                  [connectionId, jid, mappedData.name, cleanPhone, assignedOwnerId]
-                );
-                log(`[Lead Gleego] Created/assigned conversation for ${cleanPhone}`);
-              }
             }
+            // Sem conversa ainda: quem atende escolhe a conexão ao clicar em Chat no card
           } catch (convErr) {
             logError('[Lead Gleego] Error assigning conversation', convErr);
           }

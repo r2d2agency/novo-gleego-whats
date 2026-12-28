@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
+import { moveOrgPhone, normalizePhone, samePhoneVariants } from '../lib/contact-identity.js';
 
 const router = Router();
 router.use(authenticate);
@@ -544,6 +545,11 @@ router.patch('/:id', async (req, res) => {
       )`;
     }
 
+    const before = typeof phone === 'string' ? (await query('SELECT phone FROM contacts WHERE id = $1', [id])).rows[0] : null;
+    if (before && before.phone !== phone && !normalizePhone(phone)) {
+      return res.status(400).json({ error: 'Telefone inválido. Informe o DDD e o número' });
+    }
+
     const result = await query(
       `UPDATE contacts
        SET ${sets.join(', ')}
@@ -554,6 +560,12 @@ router.patch('/:id', async (req, res) => {
 
     if (result.rows.length === 0) {
       return res.status(404).json({ error: 'Contato não encontrado' });
+    }
+
+    // O cliente trocou de número: conversas, agenda e negociações acompanham o contato
+    if (org && before && req.body.move_conversations === true
+        && !samePhoneVariants(phone).includes(String(before.phone).replace(/\D/g, ''))) {
+      await moveOrgPhone(org.organization_id, before.phone, phone, { userId: req.userId });
     }
 
     res.json(result.rows[0]);

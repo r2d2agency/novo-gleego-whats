@@ -4,6 +4,7 @@ import { query } from '../db.js';
 import { onDealStageChanged } from '../crm-automation-scheduler.js';
 import { emitLeadEvent } from '../lib/event-bus.js';
 import { authenticate } from '../middleware/auth.js';
+import { ensureCrmContactList, findOrgContact, samePhoneVariants } from '../lib/contact-identity.js';
 import { logInfo, logError } from '../logger.js';
 
 const router = express.Router();
@@ -327,24 +328,17 @@ router.post('/receive/:token', async (req, res) => {
       // Create contact if phone provided
       if (cleanPhone) {
         // Find contact via contact_lists linked to org connections
-        let contactResult = await query(
-          `SELECT c.id FROM contacts c
-           JOIN contact_lists cl ON cl.id = c.list_id
-           JOIN connections conn ON conn.id = cl.connection_id
-           WHERE conn.organization_id = $1 AND c.phone = $2
-           LIMIT 1`,
-          [webhook.organization_id, cleanPhone]
-        );
+        // Mesmo número com/sem 55 e com/sem o 9º dígito é o mesmo contato
+        const existingContact = await findOrgContact(webhook.organization_id, cleanPhone);
 
         let contactId;
-        if (contactResult.rows.length > 0) {
-          contactId = contactResult.rows[0].id;
+        if (existingContact) {
+          contactId = existingContact.id;
           // Update contact name/email if they were empty and we now have data
           if (mappedData.name && mappedData.name !== 'Lead sem nome') {
             await query(
               `UPDATE contacts SET name = CASE WHEN name IS NULL OR name = '' OR name = 'Lead sem nome' THEN $1 ELSE name END,
-               email = CASE WHEN (email IS NULL OR email = '') AND $2 != '' THEN $2 ELSE email END,
-               updated_at = NOW()
+               email = CASE WHEN (email IS NULL OR email = '') AND $2 != '' THEN $2 ELSE email END
                WHERE id = $3`,
               [mappedData.name, mappedData.email || '', contactId]
             );
@@ -378,6 +372,8 @@ router.post('/receive/:token', async (req, res) => {
             }
           }
 
+          if (!listId) listId = await ensureCrmContactList(webhook.organization_id);
+
           const newContact = await query(
             `INSERT INTO contacts (list_id, name, phone, email, source)
              VALUES ($1, $2, $3, $4, $5)
@@ -403,9 +399,10 @@ router.post('/receive/:token', async (req, res) => {
               `SELECT c.id, c.connection_id FROM conversations c
                JOIN connections conn ON conn.id = c.connection_id
                WHERE conn.organization_id = $1
-                 AND (c.contact_phone = $2 OR c.remote_jid LIKE $3)
+                 AND COALESCE(c.is_group, false) = false
+                 AND (c.contact_phone = ANY($2::text[]) OR split_part(c.remote_jid, '@', 1) = ANY($2::text[]))
                ORDER BY c.last_message_at DESC NULLS LAST`,
-              [webhook.organization_id, cleanPhone, `%${cleanPhone}%`]
+              [webhook.organization_id, samePhoneVariants(cleanPhone)]
             );
 
             if (convResult.rows.length > 0) {
@@ -424,36 +421,8 @@ router.post('/receive/:token', async (req, res) => {
               logInfo(`[Lead Webhook] Assigned ${convResult.rows.length} conversation(s) to user ${assignedOwnerId}`, {
                 phone: cleanPhone, dealId
               });
-            } else {
-              // No conversation exists yet — create one on the first active WhatsApp connection
-              const connResult = await query(
-                `SELECT id FROM connections 
-                 WHERE organization_id = $1 AND status = 'connected'
-                 ORDER BY created_at ASC LIMIT 1`,
-                [webhook.organization_id]
-              );
-
-              if (connResult.rows.length > 0) {
-                const connectionId = connResult.rows[0].id;
-                // Build remote_jid: use Brazilian format with @s.whatsapp.net
-                const jid = cleanPhone.startsWith('55') ? `${cleanPhone}@s.whatsapp.net` : `55${cleanPhone}@s.whatsapp.net`;
-
-                const newConv = await query(
-                  `INSERT INTO conversations (connection_id, remote_jid, contact_name, contact_phone, assigned_to, attendance_status, last_message_at)
-                   VALUES ($1, $2, $3, $4, $5, 'attending', NOW())
-                   ON CONFLICT (connection_id, remote_jid) 
-                   DO UPDATE SET assigned_to = $5, attendance_status = 'attending', updated_at = NOW()
-                   RETURNING id`,
-                  [connectionId, jid, mappedData.name, cleanPhone, assignedOwnerId]
-                );
-
-                logInfo(`[Lead Webhook] Created/assigned conversation for phone ${cleanPhone}`, {
-                  conversationId: newConv.rows[0]?.id, connectionId, assignedTo: assignedOwnerId, dealId
-                });
-              } else {
-                logInfo(`[Lead Webhook] No active connection found to create conversation for ${cleanPhone}`);
-              }
             }
+            // Sem conversa ainda: quem atende escolhe a conexão ao clicar em Chat no card
           } catch (convErr) {
             logError('[Lead Webhook] Error assigning/creating conversation', convErr);
           }

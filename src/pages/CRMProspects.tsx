@@ -306,7 +306,7 @@ export default function CRMProspects() {
     setSelectedIds([]);
   };
 
-  const openChat = (p: CarteiraProspect) => navigate(`/chat?phone=${p.phone}`);
+  const openChat = (p: CarteiraProspect) => navigate(`/chat?phone=${encodeURIComponent(p.phone)}`);
 
   const ownerOptions = useMemo(
     () => [

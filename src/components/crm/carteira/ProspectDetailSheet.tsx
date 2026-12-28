@@ -94,7 +94,7 @@ export function ProspectDetailSheet({ prospectId, onOpenChange, onRegisterContac
   const openChat = () => {
     if (!p) return;
     onOpenChange(false);
-    navigate(data?.conversation_id ? `/chat?conversation=${data.conversation_id}` : `/chat?phone=${p.phone}`);
+    navigate(`/chat?phone=${encodeURIComponent(p.phone)}`);
   };
 
   return (

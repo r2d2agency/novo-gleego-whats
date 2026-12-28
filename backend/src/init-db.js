@@ -1124,6 +1124,7 @@ CREATE INDEX IF NOT EXISTS idx_contact_lists_user_id ON contact_lists(user_id);
 CREATE INDEX IF NOT EXISTS idx_contact_lists_conn ON contact_lists(connection_id);
 CREATE INDEX IF NOT EXISTS idx_contacts_list_id ON contacts(list_id);
 CREATE INDEX IF NOT EXISTS idx_contacts_jid ON contacts(jid);
+CREATE INDEX IF NOT EXISTS idx_contacts_phone_digits ON contacts ((regexp_replace(phone, '[^0-9]', '', 'g')));
 CREATE INDEX IF NOT EXISTS idx_message_templates_user_id ON message_templates(user_id);
 CREATE INDEX IF NOT EXISTS idx_campaigns_user_id ON campaigns(user_id);
 CREATE INDEX IF NOT EXISTS idx_campaign_messages_campaign_id ON campaign_messages(campaign_id);
