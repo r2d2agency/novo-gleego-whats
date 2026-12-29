@@ -3,7 +3,7 @@ import { addMonths, endOfMonth, format, startOfMonth } from "date-fns";
 import { ptBR } from "date-fns/locale";
 import * as XLSX from "xlsx";
 import { toast } from "sonner";
-import { ChevronLeft, ChevronRight, Download, Loader2, Settings2 } from "lucide-react";
+import { ChevronLeft, ChevronRight, Download, FileText, Loader2, Settings2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -84,6 +84,7 @@ function BreakdownCard({ title, data, field }: { title: string; data: MonthlyRep
 export function MonthlyReport() {
   const [month, setMonth] = useState(startOfMonth(new Date()));
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [pdfBusy, setPdfBusy] = useState(false);
   const [detail, setDetail] = useState<{ metric: MonthlyMetric; userId?: string | null; name: string } | null>(null);
   const { data, isLoading, isFetching, isPlaceholderData, error } = useMonthlyReport({
     startDate: format(month, "yyyy-MM-dd"), endDate: format(endOfMonth(month), "yyyy-MM-dd"),
@@ -135,6 +136,43 @@ export function MonthlyReport() {
     toast.success("Relatório exportado");
   };
 
+  const exportPdf = async () => {
+    if (!data) return;
+    setPdfBusy(true);
+    try {
+      const { saveMonthlyReportPdf } = await import("@/lib/monthly-report-pdf");
+      const share = (n: number, total: number) => (total ? `${n} (${percent((n / total) * 100)})` : String(n));
+      const sales = ([["Modalidade das vendas", "modality"], ["Origem das vendas", "origin"]] as const).map(([title, field]) => {
+        const b = breakdown(data, field);
+        return {
+          title, head: ["Colaborador(a)", ...b.columns, "Vendas"],
+          rows: b.rows.map((r) => [r.name, ...r.counts, r.total]),
+          total: ["Total", ...b.totals.map((n) => share(n, b.total)), b.total],
+        };
+      });
+      saveMonthlyReportPdf({
+        monthName,
+        fileName: `produtividade-${format(month, "yyyy-MM")}.pdf`,
+        note: "O total de atividades não soma as vendas.",
+        tables: [
+          {
+            title: "Produtividade por colaborador(a)",
+            head: ["Colaborador(a)", ...COLUMNS.map((c) => c.label), "% das vendas", "Total de atividades"],
+            rows: active.map((u) => [u.name, ...COLUMNS.map((c) => u[c.key]), percent(u.sales_percent), u.total]),
+            total: ["Total", ...COLUMNS.map((c) => sum(c.key)), percent(salesTotal ? 100 : 0), sum("total")],
+          },
+          ...(salesTotal ? sales : []),
+        ],
+      });
+      toast.success("PDF gerado");
+    } catch (e) {
+      console.error(e);
+      toast.error("Não foi possível gerar o PDF. Atualize a página e tente de novo.");
+    } finally {
+      setPdfBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-2">
@@ -145,6 +183,9 @@ export function MonthlyReport() {
         </div>
         <Button variant="outline" onClick={exportXlsx} disabled={!active.length || isFetching}>
           {isFetching ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Download className="mr-2 h-4 w-4" />}Exportar XLSX
+        </Button>
+        <Button variant="outline" onClick={exportPdf} disabled={!active.length || isFetching || pdfBusy}>
+          {pdfBusy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <FileText className="mr-2 h-4 w-4" />}Exportar PDF
         </Button>
         {data?.can_configure && (
           <Button variant="outline" onClick={() => setSettingsOpen(true)}><Settings2 className="mr-2 h-4 w-4" />O que conta</Button>
