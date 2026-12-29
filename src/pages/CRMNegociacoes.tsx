@@ -108,12 +108,14 @@ export default function CRMNegociacoes() {
   // Load all org members for reassign dialog
   const { data: orgMembers } = useQuery({
     queryKey: ['org-members', user?.organization_id],
-    queryFn: () => api<Array<{ user_id: string; name: string; email: string; role: string }>>(`/api/organizations/${user?.organization_id}/members`),
+    queryFn: () => api<Array<{ user_id: string; name: string; email: string; role: string; crm_view_all_deals?: boolean }>>(`/api/organizations/${user?.organization_id}/members`),
     enabled: !!user?.organization_id,
   });
 
   const currentFunnel = funnels?.find((f) => f.id === currentFunnelId) || null;
   const canManage = user?.role && ['owner', 'admin', 'manager'].includes(user.role);
+  // Vê os cards de todos (sem ser gestor, pela permissão em Editar Membro)
+  const seesAll = canManage || !!orgMembers?.find((m) => m.user_id === user?.id)?.crm_view_all_deals;
   
   // Handle status change with celebration
    const handleStatusChange = useCallback((dealId: string, status: 'won' | 'lost' | 'paused' | 'open', dealTitle?: string, stageId?: string) => {
@@ -497,12 +499,12 @@ export default function CRMNegociacoes() {
               <SelectContent>
                 <SelectItem value="all">Todos</SelectItem>
                 <SelectItem value="mine">Minhas negociações</SelectItem>
-                {canManage && orgMembers?.filter(m => m.user_id !== user?.id).map((member) => (
+                {seesAll && orgMembers?.filter(m => m.user_id !== user?.id).map((member) => (
                   <SelectItem key={member.user_id} value={member.user_id}>
                     {member.name || member.email}
                   </SelectItem>
                 ))}
-                {!canManage && groupMembers?.map((member) => (
+                {!seesAll && groupMembers?.map((member) => (
                   <SelectItem key={member.user_id} value={member.user_id}>
                     {member.name}
                   </SelectItem>

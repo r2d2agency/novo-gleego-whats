@@ -156,7 +156,9 @@ export async function getUserOrg(userId) {
   const result = await query(
     `SELECT om.organization_id,
             CASE WHEN u.is_superadmin = true THEN 'owner' ELSE om.role END AS role,
-            COALESCE(u.is_superadmin, false) AS is_superadmin
+            COALESCE(u.is_superadmin, false) AS is_superadmin,
+            -- via jsonb: não quebra o CRM se a coluna ainda não foi criada
+            COALESCE((to_jsonb(om)->>'crm_view_all_deals')::boolean, false) AS view_all_deals
      FROM organization_members om
      LEFT JOIN users u ON u.id = om.user_id
      WHERE om.user_id = $1
@@ -204,6 +206,11 @@ async function ensureDefaultCompanyId(organizationId, createdByUserId) {
 // Helper: Check if user can manage CRM (admin/owner/manager)
 function canManage(role) {
   return ['owner', 'admin', 'manager'].includes(role);
+}
+
+// Gestor, ou quem tem "Ver todas as negociações" ligado em Editar Membro
+function canSeeAllDeals(org) {
+  return canManage(org.role) || org.view_all_deals === true;
 }
 
 // Helper: Get user's group IDs (for supervisor visibility)
@@ -466,7 +473,7 @@ router.get('/funnels', async (req, res) => {
     // We also check if the user is a Superadmin (is_superadmin)
     const isAdmin = canManage(org.role) || org.is_superadmin === true;
 
-    if (isAdmin || isDesignerUser || req.query.all === 'true') {
+    if (isAdmin || isDesignerUser || org.view_all_deals === true || req.query.all === 'true') {
       const result = await query(
         `SELECT f.*, 
           (SELECT COUNT(*) FROM crm_deals WHERE funnel_id = f.id AND status = 'open') as open_deals,
@@ -1072,7 +1079,7 @@ router.get('/deals', async (req, res) => {
     let visibilityFilter = '';
     const params = [org.organization_id, `%${search}%`];
     
-    if (canManage(org.role)) {
+    if (canSeeAllDeals(org)) {
       visibilityFilter = '';
     } else if (supervisorGroupIds.length > 0) {
       visibilityFilter = ` AND (d.owner_id = $3 OR d.group_id = ANY($4))`;
@@ -1184,7 +1191,7 @@ router.get('/funnels/:funnelId/deals', async (req, res) => {
     let visibilityFilter = '';
     const params = [req.params.funnelId, org.organization_id];
     
-    if (canManage(org.role) || isDesignerUser) {
+    if (canSeeAllDeals(org) || isDesignerUser) {
       // Admins and designers see all
       visibilityFilter = '';
     } else if (supervisorGroupIds.length > 0) {

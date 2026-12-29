@@ -31,9 +31,9 @@ export function parseWhen(value, field = 'data') {
 
 // ---------- visibilidade e resolução de nomes ----------
 
-/** Mesma regra do Kanban: gestor vê tudo; supervisor vê o grupo; os demais, os próprios cards. */
+/** Mesma regra do Kanban: gestor e quem tem "Ver todas as negociações" veem tudo; supervisor vê o grupo; os demais, os próprios cards. */
 function dealVis(ctx, alias, params) {
-  if (ctx.isManager) return '';
+  if (ctx.isManager || ctx.viewAllDeals) return '';
   params.push(ctx.userId);
   const u = params.length;
   if (ctx.supervisedGroups.length) {

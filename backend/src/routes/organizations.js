@@ -542,7 +542,7 @@ router.post('/:id/members', async (req, res) => {
 router.patch('/:id/members/:userId', async (req, res) => {
   try {
     const { id, userId } = req.params;
-    const { role, connection_ids, department_ids, is_active, permission_template_id } = req.body;
+    const { role, connection_ids, department_ids, is_active, permission_template_id, crm_view_all_deals } = req.body;
 
     // Check if user is admin/owner
     const memberCheck = await query(
@@ -578,6 +578,14 @@ router.patch('/:id/members/:userId', async (req, res) => {
       await query(
         `UPDATE organization_members SET permission_template_id = $1 WHERE organization_id = $2 AND user_id = $3`,
         [permission_template_id || null, id, userId]
+      );
+    }
+
+    // Ver todas as negociações do CRM, sem precisar ser gestor
+    if (typeof crm_view_all_deals === 'boolean') {
+      await query(
+        `UPDATE organization_members SET crm_view_all_deals = $1 WHERE organization_id = $2 AND user_id = $3`,
+        [crm_view_all_deals, id, userId]
       );
     }
 

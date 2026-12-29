@@ -88,6 +88,7 @@ async function authenticateToken(req) {
     orgId: org.organization_id,
     role: org.role,
     isManager: ['owner', 'admin', 'manager'].includes(org.role),
+    viewAllDeals: org.view_all_deals === true,
     supervisedGroups: groups.rows.map((g) => g.group_id),
     api: makeApi(row.user_id, row.email),
   };

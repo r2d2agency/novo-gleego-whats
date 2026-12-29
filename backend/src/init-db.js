@@ -3754,6 +3754,8 @@ CREATE TABLE IF NOT EXISTS permission_templates (
 CREATE INDEX IF NOT EXISTS idx_permission_templates_org ON permission_templates(organization_id);
 ALTER TABLE organization_members ADD COLUMN IF NOT EXISTS permission_template_id UUID REFERENCES permission_templates(id) ON DELETE SET NULL;
 ALTER TABLE organization_members ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT true;
+-- Vê todas as negociações do CRM sem ser gestor
+ALTER TABLE organization_members ADD COLUMN IF NOT EXISTS crm_view_all_deals BOOLEAN DEFAULT false;
 `;
 
 // Step 38: Push Notifications
