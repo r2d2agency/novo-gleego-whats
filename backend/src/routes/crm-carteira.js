@@ -211,18 +211,21 @@ router.get('/', async (req, res) => {
     const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 100, 1), 500);
     const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
 
-    // "Meu dia": quem respondeu primeiro, depois o mais atrasado
+    // "Meu dia": quem respondeu primeiro, depois o mais atrasado. O id desempata: contatos
+    // importados juntos têm a mesma data e, sem ele, se repetiriam entre as páginas.
     const order = bucket
-      ? `(${BUCKETS.aguardando}) DESC, p.next_action_at ASC NULLS LAST, p.last_reply_at DESC NULLS LAST, p.created_at ASC`
-      : `p.created_at DESC`;
+      ? `(${BUCKETS.aguardando}) DESC, p.next_action_at ASC NULLS LAST, p.last_reply_at DESC NULLS LAST, p.created_at ASC, p.id ASC`
+      : `p.created_at DESC, p.id DESC`;
 
     const total = await query(`SELECT COUNT(*)::int AS n FROM crm_prospects p WHERE ${listWhere}`, params);
     const rows = await query(
-      `SELECT ${SELECT_FIELDS}
-       FROM crm_prospects p${JOINS}
-       WHERE ${listWhere}
-       ORDER BY ${order}
-       LIMIT ${limit} OFFSET ${offset}`,
+      // Acha a página primeiro e só depois busca os detalhes dela (listas com mais de 100 mil contatos)
+      `WITH page AS MATERIALIZED (
+         SELECT p.id FROM crm_prospects p WHERE ${listWhere} ORDER BY ${order} LIMIT ${limit} OFFSET ${offset}
+       )
+       SELECT ${SELECT_FIELDS}
+       FROM page JOIN crm_prospects p ON p.id = page.id${JOINS}
+       ORDER BY ${order}`,
       params
     );
 

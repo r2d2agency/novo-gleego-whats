@@ -33,6 +33,7 @@ import { ProspectCallsDialog } from "@/components/crm/ProspectCallsDialog";
 import { RegisterContactDialog } from "@/components/crm/carteira/RegisterContactDialog";
 import { ProspectDetailSheet } from "@/components/crm/carteira/ProspectDetailSheet";
 import { DistributeDialog } from "@/components/crm/carteira/DistributeDialog";
+import { CarteiraPager } from "@/components/crm/carteira/CarteiraPager";
 import { CadenceDialog } from "@/components/crm/carteira/CadenceDialog";
 import { CarteiraPainel } from "@/components/crm/carteira/CarteiraPainel";
 import { HelpInfo } from "@/components/HelpInfo";
@@ -174,7 +175,9 @@ export default function CRMProspects() {
   }, [fInput]);
   const extraCount = [f.name, f.company, f.cnpj, f.city, segment, uf].filter(Boolean).length;
   const clearExtra = () => { setFInput({ name: "", company: "", cnpj: "", city: "" }); setSegment(""); setUf(""); };
-  const [limit, setLimit] = useState(100);
+  const [pageSize, setPageSize] = useState(100);
+  const [page, setPage] = useState(1);
+  const [dayPage, setDayPage] = useState(1);
   const source = params.get("source") || "";
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
 
@@ -183,12 +186,25 @@ export default function CRMProspects() {
     return () => clearTimeout(t);
   }, [searchInput]);
   useEffect(() => {
-    setLimit(100);
+    setPage(1);
+  }, [search, status, owner, source, cadenceFilter, carteira, f, segment, uf, pageSize]);
+  // A seleção vale só para a página que está na tela
+  useEffect(() => {
     setSelectedIds([]);
-  }, [search, status, owner, source, cadenceFilter, carteira, f, segment, uf]);
+  }, [search, status, owner, source, cadenceFilter, carteira, f, segment, uf, pageSize, page]);
+  useEffect(() => {
+    setDayPage(1);
+  }, [carteira, dayOwner, bucket, pageSize]);
 
-  const day = useCarteira({ carteira, owner: dayOwner, bucket, limit: 200 });
-  const list = useCarteira({ carteira, owner, status, search, source, cadence: cadenceFilter, ...f, segment, state: uf, limit });
+  const day = useCarteira({ carteira, owner: dayOwner, bucket, limit: pageSize, offset: (dayPage - 1) * pageSize });
+  const list = useCarteira({ carteira, owner, status, search, source, cadence: cadenceFilter, ...f, segment, state: uf, limit: pageSize, offset: (page - 1) * pageSize });
+  // Excluiu ou converteu os últimos: volta para a última página que existe
+  useEffect(() => {
+    if (list.data && !list.isPlaceholderData) setPage((p) => Math.min(p, Math.max(1, Math.ceil(list.data.total / pageSize))));
+  }, [list.data, list.isPlaceholderData, pageSize]);
+  useEffect(() => {
+    if (day.data && !day.isPlaceholderData) setDayPage((p) => Math.min(p, Math.max(1, Math.ceil(day.data.total / pageSize))));
+  }, [day.data, day.isPlaceholderData, pageSize]);
   const { stopCadence } = useCarteiraMutations();
   const unassigned = useCarteira({ carteira, owner: "none", status: "ativos", limit: 1 });
   const { data: users = [] } = useOrgUsers();
@@ -466,7 +482,7 @@ export default function CRMProspects() {
                 >
                   <p className="text-sm text-muted-foreground">{BUCKET_INFO[b].label}</p>
                   <p className={cn("text-2xl font-bold", (day.data?.buckets[b] || 0) > 0 && BUCKET_STYLE[b])}>
-                    {day.data?.buckets[b] ?? "–"}
+                    {day.data?.buckets[b]?.toLocaleString("pt-BR") ?? "–"}
                   </p>
                 </button>
               ))}
@@ -525,6 +541,7 @@ export default function CRMProspects() {
                 )}
               </CardContent>
             </Card>
+            <CarteiraPager page={dayPage} pageSize={pageSize} total={day.data?.total || 0} loading={day.isPlaceholderData} onPage={setDayPage} onPageSize={setPageSize} />
           </div>
         ) : (
           <div className="space-y-4">
@@ -610,7 +627,7 @@ export default function CRMProspects() {
                           : "bg-background text-muted-foreground hover:bg-muted"
                     )}
                   >
-                    {s.label}{n !== null ? ` (${n})` : ""}
+                    {s.label}{n !== null ? ` (${n.toLocaleString("pt-BR")})` : ""}
                   </button>
                 );
               })}
@@ -732,13 +749,7 @@ export default function CRMProspects() {
                 </Table>
               </CardContent>
             </Card>
-            {list.data && list.data.total > items.length && (
-              <div className="flex justify-center">
-                <Button variant="outline" onClick={() => setLimit((l) => l + 100)} disabled={list.isFetching}>
-                  Mostrar mais ({items.length} de {list.data.total})
-                </Button>
-              </div>
-            )}
+            <CarteiraPager page={page} pageSize={pageSize} total={list.data?.total || 0} loading={list.isPlaceholderData} onPage={setPage} onPageSize={setPageSize} />
           </div>
         )}
       </div>

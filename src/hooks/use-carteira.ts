@@ -173,6 +173,7 @@ export interface CarteiraFilters {
   state?: string;
   city?: string;
   limit?: number;
+  offset?: number;
 }
 
 function toQuery(f: CarteiraFilters) {

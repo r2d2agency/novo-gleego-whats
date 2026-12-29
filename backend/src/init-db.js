@@ -1118,6 +1118,7 @@ ON CONFLICT (key) DO NOTHING;
 // STEP 11: INDEXES (criados em segundo plano por createIndexes, um a um)
 // ============================================
 const step11Indexes = `
+CREATE INDEX IF NOT EXISTS idx_crm_prospects_org_created ON crm_prospects(organization_id, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_connections_user_id ON connections(user_id);
 CREATE INDEX IF NOT EXISTS idx_connections_org ON connections(organization_id);
 CREATE INDEX IF NOT EXISTS idx_contact_lists_user_id ON contact_lists(user_id);

@@ -17,14 +17,6 @@ export interface Prospect {
   created_at: string;
 }
 
-async function fetchProspects(): Promise<Prospect[]> {
-  const res = await fetch(`${API_URL}/api/crm/prospects`, {
-    headers: { Authorization: `Bearer ${getAuthToken()}` },
-  });
-  if (!res.ok) throw new Error("Failed to fetch prospects");
-  return res.json();
-}
-
 interface CreateProspectData {
   name: string;
   phone: string;
@@ -140,11 +132,6 @@ async function bulkConvert(data: {
 export function useProspects() {
   const queryClient = useQueryClient();
 
-  const { data: prospects = [], isLoading, error } = useQuery({
-    queryKey: ["crm-prospects"],
-    queryFn: fetchProspects,
-  });
-
   const { data: customFields = [] } = useQuery({
     queryKey: ["crm-prospect-fields"],
     queryFn: fetchProspectFields,
@@ -216,9 +203,6 @@ export function useProspects() {
   });
 
   return {
-    prospects,
-    isLoading,
-    error,
     customFields,
     createProspect: createMutation,
     deleteProspect: deleteMutation,
