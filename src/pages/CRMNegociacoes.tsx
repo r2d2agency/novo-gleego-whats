@@ -11,9 +11,9 @@ import { FunnelEditorDialog } from "@/components/crm/FunnelEditorDialog";
 import { WinCelebration } from "@/components/crm/WinCelebration";
 import { LossReasonDialog } from "@/components/crm/LossReasonDialog";
 import { DealActionFilter, dealActionFlags, matchesActionFilter } from "@/components/crm/deal-action";
-import { useCRMFunnels, useCRMFunnel, useCRMDeals, useCRMGroups, useCRMGroupMembers, useCRMDealMutations, useCRMDeal, CRMDeal, CRMFunnel } from "@/hooks/use-crm";
+import { useCRMFunnels, useCRMDefaultFunnel, useCRMFunnel, useCRMDeals, useCRMGroups, useCRMGroupMembers, useCRMDealMutations, useCRMDeal, CRMDeal, CRMFunnel } from "@/hooks/use-crm";
 import { api } from "@/lib/api";
-import { Plus, Settings, Loader2, Filter, User, Users, ArrowUpDown, CalendarIcon, X, LayoutGrid, List, Trophy, XCircle, Pause, CheckSquare, Trash2, ArrowRightLeft, UserPlus, Search, BellRing } from "lucide-react";
+import { Plus, Settings, Loader2, Filter, User, Users, ArrowUpDown, CalendarIcon, X, LayoutGrid, List, Trophy, XCircle, Pause, CheckSquare, Trash2, ArrowRightLeft, UserPlus, Search, BellRing, Pin } from "lucide-react";
 import { useAuth } from "@/contexts/AuthContext";
 import { parseISO, format, startOfDay, endOfDay, isWithinInterval } from "date-fns";
 import { ptBR } from "date-fns/locale";
@@ -86,14 +86,20 @@ export default function CRMNegociacoes() {
   const { data: groups } = useCRMGroups();
   const { updateDeal, bulkAction } = useCRMDealMutations();
   
-  // Auto-select first funnel
-  const currentFunnelId = selectedFunnelId || funnels?.[0]?.id || null;
-  
+  const { defaultFunnelId, isLoading: loadingDefaultFunnel, setDefaultFunnel } = useCRMDefaultFunnel(user?.id);
+
+  // Abre no funil fixado pelo usuário; sem ele (ou sem acesso a ele), no primeiro da lista
+  const initialFunnelId = loadingDefaultFunnel
+    ? null
+    : (funnels?.find((f) => f.id === defaultFunnelId) || funnels?.[0])?.id || null;
+  const currentFunnelId = selectedFunnelId || initialFunnelId;
+  const isDefaultFunnel = !!currentFunnelId && currentFunnelId === defaultFunnelId;
+
   useEffect(() => {
-    if (!selectedFunnelId && funnels?.[0]?.id) {
-      setSelectedFunnelId(funnels[0].id);
+    if (!selectedFunnelId && initialFunnelId) {
+      setSelectedFunnelId(initialFunnelId);
     }
-  }, [funnels, selectedFunnelId]);
+  }, [initialFunnelId, selectedFunnelId]);
 
   const { data: funnelData } = useCRMFunnel(currentFunnelId);
   const { data: dealsByStage, isLoading: loadingDeals } = useCRMDeals(currentFunnelId);
@@ -437,11 +443,30 @@ export default function CRMNegociacoes() {
                         style={{ backgroundColor: funnel.color }} 
                       />
                       {funnel.name}
+                      {funnel.id === defaultFunnelId && (
+                        <Pin className="h-3 w-3 shrink-0 fill-current text-primary" aria-label="Fixado" />
+                      )}
                     </div>
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
+
+            {currentFunnel && (
+              <Button
+                variant={isDefaultFunnel ? "secondary" : "outline"}
+                className="gap-2"
+                aria-pressed={isDefaultFunnel}
+                title={isDefaultFunnel
+                  ? "Este funil abre primeiro para você. Clique para desafixar"
+                  : "Abrir sempre neste funil (só para você)"}
+                disabled={setDefaultFunnel.isPending || loadingDefaultFunnel}
+                onClick={() => setDefaultFunnel.mutate(isDefaultFunnel ? null : currentFunnel.id)}
+              >
+                <Pin className={cn("h-4 w-4", isDefaultFunnel && "fill-current text-primary")} />
+                {isDefaultFunnel ? "Fixado" : "Fixar"}
+              </Button>
+            )}
 
             {canManage && currentFunnel && (
               <Button variant="ghost" size="icon" onClick={handleEditFunnel}>
@@ -657,7 +682,7 @@ export default function CRMNegociacoes() {
 
         {/* Content */}
         <div className="flex-1 overflow-hidden">
-          {loadingFunnels || loadingDeals ? (
+          {loadingFunnels || loadingDefaultFunnel || loadingDeals ? (
             <div className="flex items-center justify-center h-full">
               <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
             </div>

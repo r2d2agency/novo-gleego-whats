@@ -3618,6 +3618,15 @@ CREATE TABLE IF NOT EXISTS crm_group_funnels (
 
 CREATE INDEX IF NOT EXISTS idx_crm_group_funnels_group ON crm_group_funnels(group_id);
 CREATE INDEX IF NOT EXISTS idx_crm_group_funnels_funnel ON crm_group_funnels(funnel_id);
+
+-- Funil que cada usuário fixou para abrir primeiro em Negociações
+CREATE TABLE IF NOT EXISTS crm_user_default_funnels (
+    user_id UUID REFERENCES users(id) ON DELETE CASCADE NOT NULL,
+    organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE NOT NULL,
+    funnel_id UUID REFERENCES crm_funnels(id) ON DELETE CASCADE NOT NULL,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    PRIMARY KEY (user_id, organization_id)
+);
 `;
 
 // Step 36: Projects Module
@@ -4430,6 +4439,8 @@ const migrationSteps = [
     -- CNPJ do contato e a empresa cadastrada com o mesmo CNPJ (para segmento e histórico)
     ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS cnpj VARCHAR(20);
     ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS company_id UUID REFERENCES crm_companies(id) ON DELETE SET NULL;
+    -- Segmento do próprio contato: vale enquanto ele não tem empresa com segmento
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS segment_id UUID REFERENCES crm_segments(id) ON DELETE SET NULL;
     CREATE INDEX IF NOT EXISTS idx_crm_prospects_company ON crm_prospects(company_id);
     CREATE INDEX IF NOT EXISTS idx_crm_prospects_cnpj ON crm_prospects(organization_id, cnpj);
 

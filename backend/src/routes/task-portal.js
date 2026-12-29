@@ -431,33 +431,95 @@ router.post('/:token/social/:id/answer', async (req, res) => {
     }
     if (decision !== 'approve' && !note && !marks.length) return res.status(400).json({ error: 'Escreva o motivo ou marque na imagem' });
     const stage = decision === 'approve' ? 'to_schedule' : 'adjust';
+    // Aprovou errado: enquanto não foi publicado, o cliente ainda pode pedir ajuste ou reprovar (sai do agendamento)
     const r = await query(
-      `UPDATE social_posts SET status = $3, client_note = $4, answered_by_name = $5, answered_at = NOW(),
+      `WITH prev AS (
+         SELECT id, stage AS from_stage FROM social_posts
+          WHERE id = $1 AND board_id = $2 AND archived_at IS NULL
+            AND ((status = 'pending' AND stage = 'client_review')
+              OR ($3 <> 'approved' AND status = 'approved' AND stage IN ('to_schedule', 'scheduled')
+                  AND COALESCE(publish_status, '') <> 'publishing'))
+          FOR UPDATE
+       )
+       UPDATE social_posts p SET status = $3, client_note = $4, answered_by_name = $5, answered_at = NOW(),
               stage = $6, stage_changed_at = NOW(), updated_at = NOW(),
-              marks = (SELECT COALESCE(jsonb_agg(m), '[]'::jsonb) FROM jsonb_array_elements(COALESCE(marks, '[]'::jsonb)) m WHERE m->>'by' <> 'client') || $7::jsonb
-        WHERE id = $1 AND board_id = $2 AND archived_at IS NULL AND status = 'pending' AND stage = 'client_review'
-        RETURNING *`,
+              scheduled_done_at = NULL, scheduled_done_by = NULL, publish_status = NULL, publish_at = NULL, publish_error = NULL,
+              marks = (SELECT COALESCE(jsonb_agg(m), '[]'::jsonb) FROM jsonb_array_elements(COALESCE(p.marks, '[]'::jsonb)) m WHERE m->>'by' <> 'client') || $7::jsonb
+         FROM prev WHERE p.id = prev.id
+        RETURNING p.*, prev.from_stage`,
       [req.params.id, board.id, map[decision], note || null, name, stage, JSON.stringify(marks)]
     );
     const post = r.rows[0];
-    if (!post) return res.status(400).json({ error: 'Este post não está aguardando aprovação' });
+    if (!post) {
+      const now = (await query(`SELECT stage, publish_status FROM social_posts WHERE id = $1 AND board_id = $2`, [req.params.id, board.id])).rows[0];
+      const late = now && (now.stage === 'published' || now.publish_status === 'publishing');
+      return res.status(400).json({ error: late ? 'Este post já foi publicado. Fale com a equipe.' : 'Este post não está aguardando aprovação' });
+    }
+    const wasApproved = post.from_stage !== 'client_review';
     const media = (await query(`SELECT url FROM social_post_media WHERE post_id = $1 ORDER BY position`, [post.id])).rows;
     const dev = deviceInfo(req);
     await logEvent(post.id, { approve: 'client_approved', changes: 'client_changes', reject: 'client_rejected' }[decision], {
-      version: post.version, from: 'client_review', to: stage, note: note || null,
+      version: post.version, from: post.from_stage, to: stage, note: note || null,
       actorName: name, clientName: board.client_name || board.name, hash: contentHash(post, media), ...dev,
       ...(marks.length ? { extra: { ...dev.extra, marks: marks.map(({ media: i, x, y, text }) => ({ media: i, x, y, text })) } } : {}),
     });
     const label = { approve: 'aprovou', changes: 'pediu ajuste em', reject: 'reprovou' }[decision];
     const caption = post.title || String(post.caption || '').split(/\r?\n/)[0].slice(0, 60) || 'um post';
     const marksText = marks.length ? `${marks.length} nota(s) marcada(s) na imagem` : '';
-    notifyTeam(board, { id: null, assigned_to: post.assigned_to }, `${name} ${label} "${caption}"`, [note, marksText].filter(Boolean).join(' · ') || 'Pronto para agendar');
+    notifyTeam(board, { id: null, assigned_to: post.assigned_to }, `${name} ${label} "${caption}"${wasApproved ? ' (já aprovado)' : ''}`,
+      [post.from_stage === 'scheduled' ? 'Estava agendado: segure a publicação se agendou fora do Gleego' : '', note, marksText].filter(Boolean).join(' · ') || 'Pronto para agendar');
     const [out] = await loadPosts(board.id, { ids: [post.id], clientOnly: true });
     const { internal_note, assigned_to, assigned_name, brief, marks: allMarks, category, category_id, ...safe } = out;
     res.json({ ...safe, marks: clientMarks(allMarks) });
   } catch (error) {
     logError('[task-portal] social answer', error);
     res.status(500).json({ error: 'Erro ao registrar a resposta' });
+  }
+});
+
+/** Aprovar todos: só os posts (e a versão) que o cliente tinha na tela */
+router.post('/:token/social/approve-all', async (req, res) => {
+  try {
+    const board = await loadBoard(req.params.token);
+    if (!board || !board.social_enabled) return res.status(404).json({ error: 'Social Mídia não está ligado neste link' });
+    if (tooMany(req.params.token)) return res.status(429).json({ error: 'Muitos envios seguidos. Tente de novo em 1 minuto.' });
+    const name = clean(req.body?.author_name, 120);
+    if (!name) return res.status(400).json({ error: 'Informe seu nome' });
+    const items = new Map();
+    for (const p of Array.isArray(req.body?.posts) ? req.body.posts.slice(0, 500) : []) {
+      if (/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(String(p?.id)) && Number.isInteger(p.version)) items.set(String(p.id).toLowerCase(), p.version);
+    }
+    if (!items.size) return res.status(400).json({ error: 'Nenhum post para aprovar' });
+    const r = await query(
+      `UPDATE social_posts p SET status = 'approved', client_note = NULL, answered_by_name = $4, answered_at = NOW(),
+              stage = 'to_schedule', stage_changed_at = NOW(), updated_at = NOW(),
+              marks = (SELECT COALESCE(jsonb_agg(m), '[]'::jsonb) FROM jsonb_array_elements(COALESCE(p.marks, '[]'::jsonb)) m WHERE m->>'by' <> 'client')
+         FROM unnest($2::uuid[], $3::int[]) AS seen(id, version)
+        WHERE p.id = seen.id AND p.version = seen.version AND p.board_id = $1 AND p.archived_at IS NULL
+          AND p.status = 'pending' AND p.stage = 'client_review'
+        RETURNING p.*`,
+      [board.id, [...items.keys()], [...items.values()], name]
+    );
+    const n = r.rows.length;
+    if (!n) return res.status(400).json({ error: 'Nenhum destes posts está aguardando aprovação' });
+    const dev = deviceInfo(req);
+    for (const post of r.rows) {
+      const media = (await query(`SELECT url FROM social_post_media WHERE post_id = $1 ORDER BY position`, [post.id])).rows;
+      await logEvent(post.id, 'client_approved', {
+        version: post.version, from: 'client_review', to: 'to_schedule', actorName: name, clientName: board.client_name || board.name,
+        hash: contentHash(post, media), ...dev, extra: { ...dev.extra, batch: n },
+      });
+    }
+    // Um aviso só por pessoa, com o total dela
+    const title = (k) => `${name} aprovou ${k === 1 ? '1 post' : `${k} posts`}`;
+    notifyTeam(board, { id: null, assigned_to: null }, title(n), 'Pronto para agendar');
+    const mine = new Map();
+    for (const p of r.rows) if (p.assigned_to && p.assigned_to !== board.created_by) mine.set(p.assigned_to, (mine.get(p.assigned_to) || 0) + 1);
+    for (const [userId, k] of mine) notifyTeam({ ...board, created_by: null }, { id: null, assigned_to: userId }, title(k), 'Pronto para agendar');
+    res.json({ approved: n, skipped: items.size - n });
+  } catch (error) {
+    logError('[task-portal] social approve all', error);
+    res.status(500).json({ error: 'Erro ao aprovar os posts' });
   }
 });
 

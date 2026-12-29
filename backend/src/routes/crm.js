@@ -3,7 +3,7 @@ import { query, withReportClient } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
 import { onDealStageChanged } from '../crm-automation-scheduler.js';
 import { emitLeadEvent } from '../lib/event-bus.js';
-import { importCompanies, ensureImportIndexes } from '../lib/crm-company-import.js';
+import { importCompanies, ensureImportIndexes, findCompaniesByCnpj, normalizeCnpj, resolveImportSegments, segmentKey } from '../lib/crm-company-import.js';
 import { runCardActions } from '../lib/crm-card-actions.js';
 import { runStageNotifications } from '../lib/crm-notifications.js';
 import { logInfo, logError } from '../logger.js';
@@ -526,6 +526,56 @@ router.get('/funnels', async (req, res) => {
 });
 
 // Get funnel with stages
+// Funil padrão: cada usuário fixa o seu
+router.get('/default-funnel', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+    const { rows } = await query(
+      `SELECT d.funnel_id
+       FROM crm_user_default_funnels d
+       JOIN crm_funnels f ON f.id = d.funnel_id AND f.is_active = true
+       WHERE d.user_id = $1 AND d.organization_id = $2`,
+      [req.userId, org.organization_id]
+    );
+    res.json({ funnel_id: rows[0]?.funnel_id || null });
+  } catch (error) {
+    logError('Error fetching default funnel:', error);
+    res.status(500).json({ error: 'Erro ao buscar o funil padrão' });
+  }
+});
+
+router.put('/default-funnel', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+    const funnelId = req.body?.funnel_id || null;
+
+    if (!funnelId) {
+      await query(
+        `DELETE FROM crm_user_default_funnels WHERE user_id = $1 AND organization_id = $2`,
+        [req.userId, org.organization_id]
+      );
+      return res.json({ funnel_id: null });
+    }
+
+    const { rows } = await query(
+      `INSERT INTO crm_user_default_funnels (user_id, organization_id, funnel_id)
+       SELECT $1, f.organization_id, f.id FROM crm_funnels f
+       WHERE f.id::text = $3::text AND f.organization_id = $2 AND f.is_active = true
+       ON CONFLICT (user_id, organization_id)
+       DO UPDATE SET funnel_id = EXCLUDED.funnel_id, updated_at = NOW()
+       RETURNING funnel_id`,
+      [req.userId, org.organization_id, String(funnelId)]
+    );
+    if (!rows[0]) return res.status(404).json({ error: 'Funil não encontrado' });
+    res.json({ funnel_id: rows[0].funnel_id });
+  } catch (error) {
+    logError('Error saving default funnel:', error);
+    res.status(500).json({ error: 'Erro ao salvar o funil padrão' });
+  }
+});
+
 router.get('/funnels/:id', async (req, res) => {
   try {
     const org = await getUserOrg(req.userId);
@@ -958,6 +1008,19 @@ router.delete('/companies/:id', async (req, res) => {
   } catch (error) {
     console.error('Error deleting company:', error);
     res.status(500).json({ error: error.message });
+  }
+});
+
+// Quais destes CNPJs já têm empresa (a importação pergunta se quer atualizar)
+router.post('/companies/check-cnpj', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+    const cnpjs = Array.isArray(req.body?.cnpjs) ? req.body.cnpjs.slice(0, 5000).map(String) : [];
+    res.json({ existing: await findCompaniesByCnpj(org.organization_id, cnpjs) });
+  } catch (error) {
+    logError('Error checking CNPJs:', error);
+    res.status(500).json({ error: 'Erro ao conferir os CNPJs' });
   }
 });
 
@@ -3592,14 +3655,39 @@ router.post('/prospects/bulk', async (req, res) => {
       if (r.carteira_id === carteiraId) { existingPhones.add(r.phone); if (r.phone_key) existingPhones.add('k:' + r.phone_key); }
       else if (r.phone_key) otherKeys.add(r.phone_key);
     }
+    const { segmentIds, segmentByKey } = await resolveImportSegments({
+      items: prospects, canCreateSegments: canManage(org.role), organizationId: org.organization_id,
+    });
+    const segmentOf = (p) => (p.segment_id
+      ? (segmentIds.has(p.segment_id) ? p.segment_id : null)
+      : segmentByKey.get(segmentKey(p.segment_name)) || null);
+
+    // Colunas guardadas como campo novo: registra o nome para aparecer nas telas
+    for (const f of Array.isArray(req.body.createFields) ? req.body.createFields.slice(0, 80) : []) {
+      const key = String(f?.field_key || '').trim().slice(0, 100);
+      const label = String(f?.field_label || '').trim().slice(0, 100);
+      if (!key || !label) continue;
+      await query(
+        `INSERT INTO crm_prospect_fields (organization_id, field_key, field_label, field_type)
+         SELECT $1, $2::varchar, $3, 'text'
+          WHERE NOT EXISTS (SELECT 1 FROM crm_prospect_fields WHERE organization_id = $1 AND field_key = $2::varchar)`,
+        [org.organization_id, key, label]
+      ).catch((e) => logError('[prospects] create field', e));
+    }
+
     const keyOf = (ph) => (ph.startsWith('55') && (ph.length === 12 || ph.length === 13)) ? ph.slice(2, 4) + ph.slice(-8) : ph;
 
     let created = 0;
     let duplicates = 0;
     let inOtherCarteiras = 0;
 
+    const yes = (v) => v === true || ['true', '1', 'sim', 's', 'x', 'pj'].includes(String(v ?? '').trim().toLowerCase());
+    const txt = (v, n) => String(v ?? '').trim().slice(0, n) || null;
+
     for (const p of prospects) {
-      if (!p.name || !p.phone) continue;
+      if (!p?.name || !p.phone) continue;
+      const cnpj = normalizeCnpj(p.cnpj);
+      const segmentId = segmentOf(p);
 
       let normalizedPhone = p.phone.replace(/\D/g, '').replace(/^0+/, '');
       if (normalizedPhone.length <= 11) {
@@ -3608,12 +3696,20 @@ router.post('/prospects/bulk', async (req, res) => {
 
       if (existingPhones.has(normalizedPhone) || existingPhones.has('k:' + keyOf(normalizedPhone))) {
         duplicates++;
+        // Contato repetido: completa só o que falta (CNPJ, empresa e segmento)
+        if (cnpj || segmentId || p.company_name) {
+          await query(
+            `UPDATE crm_prospects SET cnpj = COALESCE(cnpj, $3), company_name = COALESCE(NULLIF(company_name, ''), $4), segment_id = COALESCE(segment_id, $5)
+              WHERE carteira_id = $1 AND (phone = $2 OR phone_key = ${phoneKeySql('$2::text')})`,
+            [carteiraId, normalizedPhone, cnpj || null, txt(p.company_name, 255), segmentId]
+          );
+        }
         continue;
       }
 
       // Extract custom fields (everything except reserved keys)
       const customFields = {};
-      const reservedKeys = ['name', 'phone', 'source', 'city', 'state', 'address', 'zip_code', 'is_company', 'cnpj', 'company_name'];
+      const reservedKeys = ['name', 'phone', 'source', 'city', 'state', 'address', 'zip_code', 'is_company', 'cnpj', 'company_name', 'email', 'segment_id', 'segment_name', 'new_company'];
       Object.keys(p).forEach(key => {
         if (!reservedKeys.includes(key) && p[key]) {
           customFields[key] = p[key];
@@ -3622,8 +3718,8 @@ router.post('/prospects/bulk', async (req, res) => {
 
       try {
         await query(
-          `INSERT INTO crm_prospects (organization_id, name, phone, source, city, state, address, zip_code, is_company, custom_fields, created_by, carteira_id, cnpj, company_name)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+          `INSERT INTO crm_prospects (organization_id, name, phone, source, city, state, address, zip_code, is_company, custom_fields, created_by, carteira_id, cnpj, company_name, email, segment_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
           [
             org.organization_id, 
             p.name.trim(), 
@@ -3633,12 +3729,14 @@ router.post('/prospects/bulk', async (req, res) => {
             p.state?.trim() || null,
             p.address?.trim() || null,
             p.zip_code?.trim() || null,
-            p.is_company === true || p.is_company === 'true' || p.is_company === '1',
+            yes(p.is_company) || !!cnpj,
             JSON.stringify(customFields),
             req.userId,
             carteiraId,
-            String(p.cnpj || '').replace(/\D/g, '').slice(0, 14) || null,
-            String(p.company_name || '').trim().slice(0, 255) || null
+            cnpj || String(p.cnpj || '').replace(/\D/g, '').slice(0, 14) || null,
+            txt(p.company_name, 255),
+            txt(p.email, 255),
+            segmentId
           ]
         );
         existingPhones.add(normalizedPhone);
@@ -3654,12 +3752,27 @@ router.post('/prospects/bulk', async (req, res) => {
       }
     }
 
-    // Liga os contatos novos às empresas com o mesmo CNPJ
-    try { const { linkProspectCompanies } = await import('./crm-carteira.js'); await linkProspectCompanies(org.organization_id, { force: true }); } catch (e) { console.error('[prospects] link companies:', e.message); }
-    res.json({ created, duplicates, in_other_carteiras: inOtherCarteiras });
+    // Contato com CNPJ cadastra a empresa (ou atualiza a que já existe, como a pessoa escolheu)
+    let companies = null;
+    if (req.body.create_companies === true) {
+      const rows = prospects
+        .filter((p) => p?.name && p.phone && p.new_company !== false && normalizeCnpj(p.cnpj))
+        .map((p) => ({
+          name: txt(p.company_name, 255) || txt(p.name, 255), rename: !!txt(p.company_name, 255), cnpj: normalizeCnpj(p.cnpj),
+          phone: p.phone, email: p.email, city: p.city, state: p.state, address: p.address, zip_code: p.zip_code, segment_id: segmentOf(p),
+        }));
+      if (rows.length) {
+        const onExisting = ['overwrite', 'keep'].includes(req.body.existing_companies) ? req.body.existing_companies : 'update';
+        companies = await importCompanies({ companies: rows, duplicates: onExisting, canCreateSegments: false, organizationId: org.organization_id, userId: req.userId });
+      }
+    }
+
+    // Liga os contatos novos às empresas com o mesmo CNPJ (em lotes, só no último)
+    if (req.body.more !== true) try { const { linkProspectCompanies } = await import('./crm-carteira.js'); await linkProspectCompanies(org.organization_id, { force: true }); } catch (e) { console.error('[prospects] link companies:', e.message); }
+    res.json({ created, duplicates, in_other_carteiras: inOtherCarteiras, companies });
   } catch (error) {
     console.error('Error bulk creating prospects:', error);
-    res.status(500).json({ error: error.message });
+    res.status(error.status || 500).json({ error: error.message });
   }
 });
 
@@ -3814,10 +3927,10 @@ router.post('/prospects/:id/convert', async (req, res) => {
         company_id = existingCompany.rows[0].id;
       } else {
         const companyResult = await query(
-          `INSERT INTO crm_companies (organization_id, name, phone, city, state, address, zip_code, created_by)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+          `INSERT INTO crm_companies (organization_id, name, phone, city, state, address, zip_code, created_by, segment_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
            RETURNING id`,
-          [org.organization_id, companyNameToUse, prospect.phone, prospect.city, prospect.state, prospect.address, prospect.zip_code, req.userId]
+          [org.organization_id, companyNameToUse, prospect.phone, prospect.city, prospect.state, prospect.address, prospect.zip_code, req.userId, prospect.segment_id || null]
         );
         company_id = companyResult.rows[0].id;
       }
@@ -3924,10 +4037,10 @@ router.post('/prospects/bulk-convert', async (req, res) => {
             companyId = existingCompany.rows[0].id;
           } else {
             const companyResult = await query(
-              `INSERT INTO crm_companies (organization_id, name, phone, city, state, address, zip_code, created_by)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+              `INSERT INTO crm_companies (organization_id, name, phone, city, state, address, zip_code, created_by, segment_id)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
                RETURNING id`,
-              [org.organization_id, prospect.name, prospect.phone, prospect.city, prospect.state, prospect.address, prospect.zip_code, req.userId]
+              [org.organization_id, prospect.name, prospect.phone, prospect.city, prospect.state, prospect.address, prospect.zip_code, req.userId, prospect.segment_id || null]
             );
             companyId = companyResult.rows[0].id;
             companies_created++;

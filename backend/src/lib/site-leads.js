@@ -2,6 +2,7 @@
 import { query } from '../db.js';
 import { logInfo, logError } from '../logger.js';
 import { findOrCreateOrgContact, normalizePhone, samePhoneVariants } from './contact-identity.js';
+import { getUserConnections } from './user-connections.js';
 import * as whatsappProvider from './whatsapp-provider.js';
 
 const KEY = 'site_lead_settings';
@@ -27,14 +28,18 @@ export async function siteLeadOptions(userId) {
     `SELECT o.id, o.name FROM organizations o JOIN organization_members om ON om.organization_id = o.id
       WHERE om.user_id = $1 ORDER BY o.name`, [userId])).rows;
   const ids = orgs.map((o) => o.id);
+  // O aviso pode sair por qualquer conexão que o superadmin usa, mesmo que ela seja de outra empresa
+  const mine = await getUserConnections(userId);
   const [funnels, stages, members, connections] = await Promise.all([
     query(`SELECT id, name, organization_id FROM crm_funnels WHERE organization_id = ANY($1::uuid[]) AND is_active = true ORDER BY created_at`, [ids]),
     query(`SELECT s.id, s.name, s.funnel_id FROM crm_stages s JOIN crm_funnels f ON f.id = s.funnel_id
             WHERE f.organization_id = ANY($1::uuid[]) AND COALESCE(s.is_final, false) = false ORDER BY s.position`, [ids]),
     query(`SELECT u.id, u.name, om.organization_id FROM organization_members om JOIN users u ON u.id = om.user_id
             WHERE om.organization_id = ANY($1::uuid[]) ORDER BY u.name`, [ids]),
-    query(`SELECT * FROM connections WHERE organization_id = ANY($1::uuid[]) ORDER BY name`, [ids]),
+    query(`SELECT c.*, o.name AS org_name FROM connections c LEFT JOIN organizations o ON o.id = c.organization_id
+            WHERE c.organization_id = ANY($1::uuid[]) OR c.id = ANY($2::uuid[]) OR c.user_id = $3 ORDER BY c.name`, [ids, mine, userId]),
   ]);
+  const usable = connections.rows.filter((c) => whatsappProvider.detectProvider(c) !== 'meta_inbox');
   const of = (rows, org) => rows.filter((r) => r.organization_id === org);
   return orgs.map((o) => ({
     id: o.id,
@@ -44,8 +49,8 @@ export async function siteLeadOptions(userId) {
     })),
     members: of(members.rows, o.id).map((m) => ({ id: m.id, name: m.name })),
     // Nunca devolver as chaves da conexão
-    connections: of(connections.rows, o.id).filter((c) => whatsappProvider.detectProvider(c) !== 'meta_inbox').map((c) => ({
-      id: c.id, name: c.name, phone_number: c.phone_number, status: c.status, official: whatsappProvider.detectProvider(c) === 'meta',
+    connections: usable.map((c) => ({
+      id: c.id, name: c.org_name && c.organization_id !== o.id ? `${c.name} · ${c.org_name}` : c.name, phone_number: c.phone_number, status: c.status, official: whatsappProvider.detectProvider(c) === 'meta',
     })),
   }));
 }
@@ -176,7 +181,7 @@ async function store({ name, email, phone }) {
 let sent = [];
 async function sendNotice(settings, text) {
   const connection = (await query(
-    `SELECT * FROM connections WHERE id = $1 AND organization_id = $2`, [settings.whatsapp_connection_id, settings.organization_id])).rows[0];
+    `SELECT * FROM connections WHERE id = $1`, [settings.whatsapp_connection_id])).rows[0];
   if (!connection) throw new Error('A conexão do aviso não existe mais');
   const r = await sendWhatsapp(connection, settings.whatsapp_phone, text);
   if (!r?.success) throw new Error(r?.error || 'O WhatsApp não aceitou o envio');

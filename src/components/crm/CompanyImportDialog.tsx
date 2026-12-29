@@ -46,6 +46,7 @@ import {
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/contexts/AuthContext";
 import { useCRMSegments } from "@/hooks/use-crm-config";
+import { readSpreadsheet } from "@/lib/read-spreadsheet";
 import { segmentKey } from "@/lib/segment-match";
 import { CompanyImportSegments, SegmentRow, buildSegmentRows, isSegmentRowPending } from "./CompanyImportSegments";
 
@@ -115,20 +116,6 @@ type ImportState = {
 const ZERO: Totals = { done: 0, imported: 0, updated: 0, skipped: 0, failed: 0 };
 const fmt = (n: number) => n.toLocaleString("pt-BR");
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-/** Lê a planilha num worker (não trava a tela) */
-function readSpreadsheet(file: File): Promise<{ headers: string[]; rows: string[][] }> {
-  return new Promise((resolve, reject) => {
-    const worker = new Worker(new URL("../../workers/spreadsheet.worker.ts", import.meta.url), { type: "module" });
-    worker.onmessage = (e) => {
-      worker.terminate();
-      if (e.data?.ok) resolve({ headers: e.data.headers, rows: e.data.rows });
-      else reject(new Error(e.data?.error || "Erro ao ler a planilha"));
-    };
-    worker.onerror = (e) => { worker.terminate(); reject(new Error(e.message || "Erro ao ler a planilha")); };
-    file.arrayBuffer().then((buf) => worker.postMessage(buf, [buf]), reject);
-  });
-}
 
 // Nomes de coluna que cada campo reconhece (o primeiro é o preferido)
 const FIELD_ALIASES: Record<keyof ColumnMapping, string[]> = {
@@ -561,13 +548,14 @@ export function CompanyImportDialog({
 
           {/* Mapping Step */}
           {step === "mapping" && (
-            <div className="space-y-4 overflow-auto">
-              <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
+            <div className="flex min-h-0 flex-1 flex-col">
+              <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain pr-1">
+              <div className="grid grid-cols-2 md:grid-cols-3 gap-x-4 gap-y-3">
                 {/* Required field */}
-                <div className="space-y-2">
-                  <Label>Nome da Empresa *</Label>
+                <div className="min-w-0 space-y-1">
+                  <Label className="text-xs">Nome da Empresa *</Label>
                   <Select value={mapping.name} onValueChange={(v) => setMapping((m) => ({ ...m, name: v }))}>
-                    <SelectTrigger>
+                    <SelectTrigger className="h-9">
                       <SelectValue placeholder="Selecione a coluna" />
                     </SelectTrigger>
                     <SelectContent>
@@ -579,8 +567,8 @@ export function CompanyImportDialog({
 
                 {/* Optional fields */}
                 {OPTIONAL_FIELDS.map((field) => (
-                  <div key={field.key} className="space-y-2">
-                    <Label>{field.label}</Label>
+                  <div key={field.key} className="min-w-0 space-y-1">
+                    <Label className="text-xs">{field.label}</Label>
                     <Select
                       value={mapping[field.key] ?? UNMAPPED_VALUE}
                       onValueChange={(v) =>
@@ -590,7 +578,7 @@ export function CompanyImportDialog({
                         }))
                       }
                     >
-                      <SelectTrigger>
+                      <SelectTrigger className="h-9">
                         <SelectValue placeholder="Selecione a coluna" />
                       </SelectTrigger>
                       <SelectContent>
@@ -640,7 +628,8 @@ export function CompanyImportDialog({
                 </p>
               </div>
 
-              <div className="flex justify-between pt-4">
+              </div>
+              <div className="flex shrink-0 justify-between border-t pt-3">
                 <Button variant="outline" onClick={() => setStep("upload")}>Voltar</Button>
                 <Button onClick={applyMapping} disabled={!!mapping.segment && loadingSegments}>Continuar</Button>
               </div>

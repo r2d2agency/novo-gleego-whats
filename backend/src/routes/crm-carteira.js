@@ -120,10 +120,10 @@ function buildFilter(org, userId, q) {
     where.push(`p.cnpj LIKE $${params.length}`);
   }
   if (q.segment === 'none') {
-    where.push(`NOT EXISTS (SELECT 1 FROM crm_companies sc WHERE sc.id = p.company_id AND sc.segment_id IS NOT NULL)`);
+    where.push(`COALESCE((SELECT sc.segment_id FROM crm_companies sc WHERE sc.id = p.company_id), p.segment_id) IS NULL`);
   } else if (UUID_RE.test(q.segment || '')) {
     params.push(q.segment);
-    where.push(`EXISTS (SELECT 1 FROM crm_companies sc WHERE sc.id = p.company_id AND sc.segment_id = $${params.length})`);
+    where.push(`COALESCE((SELECT sc.segment_id FROM crm_companies sc WHERE sc.id = p.company_id), p.segment_id) = $${params.length}`);
   }
   if (q.state && /^[A-Za-z]{2}$/.test(String(q.state))) {
     params.push(String(q.state).toUpperCase());
@@ -172,7 +172,7 @@ const JOINS = `
   LEFT JOIN users u ON u.id = p.responsible_user_id
   LEFT JOIN crm_carteiras car ON car.id = p.carteira_id
   LEFT JOIN crm_companies comp ON comp.id = p.company_id
-  LEFT JOIN crm_segments seg ON seg.id = comp.segment_id
+  LEFT JOIN crm_segments seg ON seg.id = COALESCE(comp.segment_id, p.segment_id)
   LEFT JOIN LATERAL (
     SELECT e.id AS enrollment_id, s.name AS cadence_name, e.current_step AS cadence_step, e.next_step_at AS cadence_next_at,
            (SELECT COUNT(*)::int FROM nurturing_sequence_steps st WHERE st.sequence_id = e.sequence_id) AS cadence_total
@@ -488,13 +488,13 @@ router.post('/mover', async (req, res) => {
         const ins = await query(
           `INSERT INTO crm_prospects
              (organization_id, carteira_id, name, phone, email, company_name, source, city, state, address, zip_code,
-              is_company, custom_fields, created_by, responsible_user_id)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+              is_company, custom_fields, created_by, responsible_user_id, segment_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
            ON CONFLICT (carteira_id, phone) DO NOTHING
            RETURNING id`,
           [org.organization_id, target, p.name, p.phone, p.email, p.company_name, p.source, p.city, p.state,
            p.address, p.zip_code, p.is_company, JSON.stringify(p.custom_fields || {}), req.userId,
-           isManager(org.role) ? null : req.userId]
+           isManager(org.role) ? null : req.userId, p.segment_id || null]
         );
         if (!ins.rows[0]) { alreadyThere++; continue; }
         await logProspectActivity({

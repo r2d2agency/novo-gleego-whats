@@ -584,7 +584,7 @@ export default function CRMProspects() {
                   </SelectContent>
                 </Select>
                 <Input placeholder="Cidade" value={fInput.city} onChange={(e) => setFInput((x) => ({ ...x, city: e.target.value }))} />
-                <p className="self-center text-xs text-muted-foreground lg:col-span-1">O segmento vem da empresa cadastrada com o mesmo CNPJ.</p>
+                <p className="self-center text-xs text-muted-foreground lg:col-span-1">O segmento vem da empresa cadastrada ou da importação.</p>
                 {extraCount > 0 && <Button variant="ghost" onClick={clearExtra}><X className="mr-1 h-4 w-4" />Limpar filtros</Button>}
               </div>
             )}
