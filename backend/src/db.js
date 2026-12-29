@@ -79,6 +79,8 @@ const dbConfig = {
   connectionTimeoutMillis: Number(process.env.PG_CONNECTION_TIMEOUT_MS || 15000),
   statement_timeout: Number(process.env.PG_STATEMENT_TIMEOUT_MS || 300000),
   query_timeout: Number(process.env.PG_QUERY_TIMEOUT_MS || 300000),
+  // Transação esquecida aberta segura as tabelas e impede as atualizações do banco na implantação
+  idle_in_transaction_session_timeout: Number(process.env.PG_IDLE_TX_TIMEOUT_MS || 60000),
   keepAlive: true,
 };
 
@@ -99,7 +101,9 @@ pool.on('error', (err) => {
 });
 
 // Auto-healing: reconnect if connection is lost
-pool.on('connect', () => {
+pool.on('connect', (client) => {
+  // Conexão derrubada pelo banco enquanto está em uso: sem isto, o erro derrubaria o servidor
+  client.on('error', (err) => logError('db.client_error', err));
   logInfo('db.client_connected');
 });
 

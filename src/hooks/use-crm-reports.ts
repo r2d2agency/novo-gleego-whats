@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 
 export interface SalesTimelineData {
@@ -209,6 +209,55 @@ export function useProductivityReport(params: { startDate: string; endDate: stri
     queryKey: ["crm-productivity-report", params],
     queryFn: () => api<ProductivityReport>(`/api/crm/reports/productivity?${searchParams.toString()}`),
     placeholderData: (previous) => previous,
+  });
+}
+
+export type MonthlyMetric = 'post' | 'update' | 'proposals' | 'sales';
+
+export interface MonthlyConfig {
+  post: { funnel_id: string | null; stage_ids: string[] };
+  update: { funnel_id: string | null; stage_ids: string[] };
+  proposal: { stage_ids: string[]; date: 'created' | 'entered' };
+  sales: { stage_ids: string[] };
+  modality: string;
+  origin: string;
+}
+
+export interface MonthlyDeal {
+  metric: MonthlyMetric; id: string; title: string; value: number; user_id: string | null; at: string;
+  stage: string | null; funnel: string | null; company: string | null; modality?: string; origin?: string;
+}
+
+export interface MonthlyReportData {
+  configured: boolean;
+  can_configure: boolean;
+  config: MonthlyConfig;
+  options: {
+    funnels: Array<{ id: string; name: string; stages: Array<{ id: string; name: string }> }>;
+    sources: Array<{ value: string; label: string }>;
+  };
+  users: Array<{
+    user_id: string | null; name: string; contacts: number; post: number; update: number; emails: number;
+    proposals: number; sales: number; sales_percent: number; total: number;
+  }>;
+  deals: MonthlyDeal[];
+}
+
+export function useMonthlyReport(params: { startDate: string; endDate: string }) {
+  const searchParams = new URLSearchParams({ start_date: params.startDate, end_date: params.endDate });
+  return useQuery({
+    queryKey: ["crm-monthly-report", params],
+    queryFn: () => api<MonthlyReportData>(`/api/crm/reports/monthly?${searchParams.toString()}`),
+    placeholderData: (previous) => previous,
+  });
+}
+
+export function useSaveMonthlySettings() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (config: MonthlyConfig) =>
+      api<{ config: MonthlyConfig }>("/api/crm/reports/monthly/settings", { method: "PUT", body: config }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["crm-monthly-report"] }),
   });
 }
 

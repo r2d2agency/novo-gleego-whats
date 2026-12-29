@@ -63,6 +63,8 @@ export default function Fluxos() {
   const { loading, error, getFlows, createFlow, updateFlow, deleteFlow, toggleFlow, duplicateFlow, getCategories, createCategory, deleteCategory, getFlowMembers, saveFlowMembers } = useFlows();
 
   const canManageFlows = !!user && (user.is_superadmin === true || (!!user.role && ['owner', 'admin', 'manager'].includes(user.role)));
+  // Quem não é gestor cria fluxos e mexe só nos que criou
+  const canEditFlow = (flow: Flow) => canManageFlows || (!!user && flow.created_by === user.id);
 
   useEffect(() => {
     loadData();
@@ -266,12 +268,14 @@ export default function Fluxos() {
               <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
               <Input placeholder="Buscar fluxos..." value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} className="pl-9 w-64" />
             </div>
-            {!authLoading && canManageFlows && (
+            {!authLoading && user && (
               <>
-                <Button variant="outline" onClick={() => setCategoryDialogOpen(true)}>
-                  <FolderOpen className="h-4 w-4 mr-2" />
-                  Categorias
-                </Button>
+                {canManageFlows && (
+                  <Button variant="outline" onClick={() => setCategoryDialogOpen(true)}>
+                    <FolderOpen className="h-4 w-4 mr-2" />
+                    Categorias
+                  </Button>
+                )}
                 <Dialog open={createDialogOpen} onOpenChange={setCreateDialogOpen}>
                   <DialogTrigger asChild>
                     <Button><Plus className="h-4 w-4 mr-2" />Novo Fluxo</Button>
@@ -379,7 +383,7 @@ export default function Fluxos() {
               <GitBranch className="h-16 w-16 text-muted-foreground/30 mb-4" />
               <h3 className="text-lg font-medium mb-2">{searchQuery ? 'Nenhum fluxo encontrado' : 'Nenhum fluxo criado'}</h3>
               <p className="text-muted-foreground mb-4">{searchQuery ? 'Tente buscar com outros termos' : 'Crie seu primeiro fluxo visual para automatizar atendimentos'}</p>
-              {!searchQuery && canManageFlows && (
+              {!searchQuery && (
                 <Button onClick={() => setCreateDialogOpen(true)}><Plus className="h-4 w-4 mr-2" />Criar Primeiro Fluxo</Button>
               )}
             </CardContent>
@@ -406,7 +410,7 @@ export default function Fluxos() {
                             {flow.description && <CardDescription className="line-clamp-1">{flow.description}</CardDescription>}
                           </div>
                         </div>
-                        <Switch checked={flow.is_active} onCheckedChange={() => handleToggle(flow)} disabled={!canManageFlows} />
+                        <Switch checked={flow.is_active} onCheckedChange={() => handleToggle(flow)} disabled={!canEditFlow(flow)} />
                       </div>
                     </CardHeader>
                     <CardContent className="space-y-4">
@@ -432,14 +436,14 @@ export default function Fluxos() {
                           </div>
                         </div>
                       )}
-                      {canManageFlows && (
+                      {canEditFlow(flow) && (
                         <div className="flex items-center gap-2 pt-2">
                           <Button className="flex-1" onClick={() => handleOpenEditor(flow)}>
                             <Play className="h-4 w-4 mr-2" />Editar Fluxo
                           </Button>
                           <Button variant="outline" size="icon" onClick={() => openMonitor(flow)} title="Acompanhamento"><Activity className="h-4 w-4" /></Button>
                           <Button variant="outline" size="icon" onClick={() => handleOpenEdit(flow)} title="Configurações"><Pencil className="h-4 w-4" /></Button>
-                          <Button variant="outline" size="icon" onClick={() => handleOpenMembers(flow)} title="Membros"><Users className="h-4 w-4" /></Button>
+                          {canManageFlows && <Button variant="outline" size="icon" onClick={() => handleOpenMembers(flow)} title="Membros"><Users className="h-4 w-4" /></Button>}
                           <Button variant="outline" size="icon" onClick={() => handleDuplicate(flow)} title="Duplicar"><Copy className="h-4 w-4" /></Button>
                           <AlertDialog>
                             <AlertDialogTrigger asChild>

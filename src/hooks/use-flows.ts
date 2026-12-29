@@ -25,6 +25,7 @@ export interface Flow {
   category_name?: string | null;
   category_color?: string | null;
   version: number;
+  created_by?: string | null;
   last_edited_by: string | null;
   last_edited_by_name: string | null;
   node_count: number;

@@ -11,6 +11,7 @@ import { normalizeBrazilDateTime } from '../lib/timezone.js';
 import { carryProspectToDeal, phoneKeySql, resolveCarteira } from '../lib/prospect-carteira.js';
 
 import { ALL_CALLS_SQL, getProductivityReport, reportPeriod, dayStart, dayEnd } from '../lib/activity-report.js';
+import { getMonthlyReport, saveMonthlySettings } from '../lib/monthly-report.js';
 import { linkContactsToCompanies } from '../lib/prospect-company-link.js';
 import { findOrCreateOrgContact, moveOrgPhone, normalizePhone, samePhoneVariants } from '../lib/contact-identity.js';
 
@@ -3326,6 +3327,35 @@ router.get('/reports/deals-detail', async (req, res) => {
 
 // Produtividade: o que cada pessoa fez em cada carteira e em cada funil.
 // Gestor vê a equipe; os demais, só as próprias atividades.
+// Resumo mensal por colaborador (gestor vê todos; os demais, só a própria linha)
+router.get('/reports/monthly', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org) return res.status(403).json({ error: 'No organization' });
+    const manager = canManage(org.role);
+    const report = await getMonthlyReport({
+      organizationId: org.organization_id,
+      ...reportPeriod(req.query),
+      onlyUserId: manager ? null : req.userId,
+    });
+    res.json({ ...report, can_configure: manager });
+  } catch (error) {
+    logError('Error fetching monthly report:', error);
+    res.status(500).json({ error: 'Erro ao montar o resumo mensal' });
+  }
+});
+
+router.put('/reports/monthly/settings', async (req, res) => {
+  try {
+    const org = await getUserOrg(req.userId);
+    if (!org || !canManage(org.role)) return res.status(403).json({ error: 'Só gestores podem configurar o relatório' });
+    res.json({ config: await saveMonthlySettings(org.organization_id, req.userId, req.body) });
+  } catch (error) {
+    logError('Error saving monthly report settings:', error);
+    res.status(500).json({ error: 'Erro ao salvar a configuração' });
+  }
+});
+
 router.get('/reports/productivity', async (req, res) => {
   try {
     const org = await getUserOrg(req.userId);

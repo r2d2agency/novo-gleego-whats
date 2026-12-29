@@ -1589,6 +1589,9 @@ CREATE TABLE IF NOT EXISTS flow_categories (
 );
 CREATE INDEX IF NOT EXISTS idx_flow_categories_org ON flow_categories(organization_id);
 
+-- Quem criou o fluxo: pode editar o que é seu, mesmo sem ser gestor
+ALTER TABLE flows ADD COLUMN IF NOT EXISTS created_by UUID REFERENCES users(id) ON DELETE SET NULL;
+
 -- Categoria no fluxo
 ALTER TABLE flows ADD COLUMN IF NOT EXISTS category_id UUID REFERENCES flow_categories(id) ON DELETE SET NULL;
 
@@ -3619,6 +3622,14 @@ CREATE TABLE IF NOT EXISTS crm_group_funnels (
 
 CREATE INDEX IF NOT EXISTS idx_crm_group_funnels_group ON crm_group_funnels(group_id);
 CREATE INDEX IF NOT EXISTS idx_crm_group_funnels_funnel ON crm_group_funnels(funnel_id);
+
+-- Etapas e campos que valem no resumo mensal por colaborador
+CREATE TABLE IF NOT EXISTS crm_monthly_report_settings (
+  organization_id UUID PRIMARY KEY REFERENCES organizations(id) ON DELETE CASCADE,
+  config JSONB NOT NULL DEFAULT '{}',
+  updated_by UUID REFERENCES users(id) ON DELETE SET NULL,
+  updated_at TIMESTAMPTZ DEFAULT NOW()
+);
 
 -- Funil que cada usuário fixou para abrir primeiro em Negociações
 CREATE TABLE IF NOT EXISTS crm_user_default_funnels (

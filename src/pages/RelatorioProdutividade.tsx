@@ -3,6 +3,7 @@ import { format, startOfMonth, subDays } from "date-fns";
 import * as XLSX from "xlsx";
 import { toast } from "sonner";
 import { ChevronLeft, ChevronRight, Download, Kanban, Layers, ListChecks, Loader2 } from "lucide-react";
+import { MonthlyReport } from "@/components/crm/MonthlyReport";
 import { MainLayout } from "@/components/layout/MainLayout";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -11,6 +12,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ActivityKind, ProductivityReport, useProductivityReport } from "@/hooks/use-crm-reports";
 
 const KINDS: Array<{ key: ActivityKind; label: string; column: string }> = [
@@ -46,7 +48,7 @@ const detail = (v?: string | null) => (v ? DETAIL[v] || v : "");
 type Area = ProductivityReport["areas"][number];
 const columnsOf = (area: Area) => KINDS.filter((k) => area.totals[k.key]);
 
-export default function RelatorioProdutividade() {
+function ActivitiesReport() {
   const [startDate, setStartDate] = useState(day(startOfMonth(new Date())));
   const [endDate, setEndDate] = useState(day(new Date()));
   const [userId, setUserId] = useState("all");
@@ -85,13 +87,8 @@ export default function RelatorioProdutividade() {
   };
 
   return (
-    <MainLayout>
       <div className="space-y-6">
-        <div>
-          <h1 className="text-2xl font-bold">Relatório de Produtividade</h1>
-          <p className="text-sm text-muted-foreground">O que cada pessoa fez em cada carteira e em cada funil.</p>
-        </div>
-
+        <p className="text-sm text-muted-foreground">O que cada pessoa fez em cada carteira e em cada funil.</p>
         <div className="flex flex-wrap items-end gap-2">
           <div className="flex flex-wrap gap-1">
             {[
@@ -266,6 +263,23 @@ export default function RelatorioProdutividade() {
             </CardContent>
           </Card>
         )}
+      </div>
+  );
+}
+
+export default function RelatorioProdutividade() {
+  return (
+    <MainLayout>
+      <div className="space-y-4">
+        <h1 className="text-2xl font-bold">Relatório de Produtividade</h1>
+        <Tabs defaultValue="mes">
+          <TabsList>
+            <TabsTrigger value="mes">Resumo do mês</TabsTrigger>
+            <TabsTrigger value="atividades">Atividades</TabsTrigger>
+          </TabsList>
+          <TabsContent value="mes" className="mt-4"><MonthlyReport /></TabsContent>
+          <TabsContent value="atividades" className="mt-4"><ActivitiesReport /></TabsContent>
+        </Tabs>
       </div>
     </MainLayout>
   );
