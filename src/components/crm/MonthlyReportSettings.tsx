@@ -119,7 +119,7 @@ export function MonthlyReportSettings({ data, onClose }: { data: MonthlyReportDa
               </SelectContent>
             </Select>
           </Section>
-          <Section title="Vendas" help="Conta a negociação marcada como Ganho e também a que está nestas etapas, uma vez só.">
+          <Section title="Vendas" help="Conta a negociação marcada como Ganho e também a que está nestas etapas. O card que a automação copia para outro funil não conta de novo.">
             <StagePicker funnels={selling} value={config.sales.stage_ids}
               onChange={(stage_ids) => setConfig({ ...config, sales: { stage_ids } })} />
           </Section>

@@ -1,5 +1,6 @@
 import { query, withReportClient } from '../db.js';
 import { ALL_CALLS_SQL, dayStart, dayEnd } from './activity-report.js';
+import { ensureCardActionsSchema } from './crm-card-actions.js';
 
 /**
  * Resumo mensal por colaborador: ligações/contatos, pós-venda, atualização cadastral, e-mails,
@@ -145,8 +146,24 @@ const CLOSED_AT = `COALESCE(
   LEAST(CASE WHEN d.status = 'won' THEN d.won_at END, CASE WHEN d.stage_id = ANY($4::uuid[]) THEN entered.at END),
   CASE WHEN d.status = 'won' THEN d.updated_at ELSE d.created_at END)`;
 
+// Venda copiada pela automação para outro funil (cadastro, implantação...) é a mesma venda: conta só
+// o card de origem. Se a origem não foi venda (ex.: pré-venda), quem conta é a cópia.
+// $4 etapas de venda, $5 funis que não são de venda
+const NOT_COPY_OF_SALE = `NOT EXISTS (
+  WITH RECURSIVE origin AS (
+    SELECT o.id, o.copied_from_deal_id, o.status, o.stage_id, o.funnel_id, 1 AS depth
+      FROM crm_deals o WHERE o.id = d.copied_from_deal_id
+    UNION ALL
+    SELECT o.id, o.copied_from_deal_id, o.status, o.stage_id, o.funnel_id, origin.depth + 1
+      FROM crm_deals o JOIN origin ON o.id = origin.copied_from_deal_id WHERE origin.depth < 10
+  )
+  SELECT 1 FROM origin
+   WHERE origin.status IS DISTINCT FROM 'lost' AND NOT (origin.funnel_id = ANY($5::uuid[]))
+     AND (origin.status = 'won' OR origin.stage_id = ANY($4::uuid[])))`;
+
 export async function getMonthlyReport({ organizationId, startDate, endDate, onlyUserId = null }) {
   const { config, configured, options } = await getMonthlySettings(organizationId);
+  await ensureCardActionsSchema();
   const base = [organizationId, startDate, endDate];
   const inPeriod = (column) => `${column} >= ${dayStart('$2')} AND ${column} < ${dayEnd('$3')}`;
 
@@ -195,7 +212,7 @@ export async function getMonthlyReport({ organizationId, startDate, endDate, onl
     const post = await finishing(config.post);
     const update = await finishing(config.update);
     // Pós-venda e atualização marcadas como "Ganho" não são venda
-    const sales = await closed('NOT (d.funnel_id = ANY($5::uuid[]))', config.sales.stage_ids,
+    const sales = await closed(`NOT (d.funnel_id = ANY($5::uuid[])) AND ${NOT_COPY_OF_SALE}`, config.sales.stage_ids,
       [[config.post.funnel_id, config.update.funnel_id].filter(Boolean)]);
     const members = await query(
       `SELECT u.id, u.name FROM organization_members om JOIN users u ON u.id = om.user_id
