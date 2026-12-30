@@ -45,8 +45,8 @@ function saveBlob(blob: Blob, filename: string) {
 }
 
 /** Baixa o arquivo original de um post (imagem ou vídeo) com o nome organizado */
-export async function downloadSocialMedia(mediaId: string) {
-  const res = await fetch(`${API_URL}/api/social-posts/media/${mediaId}/download`, {
+export async function downloadSocialMedia(mediaId: string, cover = false) {
+  const res = await fetch(`${API_URL}/api/social-posts/media/${mediaId}/download${cover ? "?cover=1" : ""}`, {
     headers: { Authorization: `Bearer ${getAuthToken() || ""}` },
   });
   if (!res.ok) {

@@ -114,6 +114,8 @@ export function ensureSocialSchema() {
         `ALTER TABLE social_post_media ADD COLUMN IF NOT EXISTS size_bytes BIGINT DEFAULT 0`,
         // null = ainda não passou pela limpeza; false = não deu para limpar
         `ALTER TABLE social_post_media ADD COLUMN IF NOT EXISTS metadata_clean BOOLEAN`,
+        // Capa do vídeo (imagem)
+        `ALTER TABLE social_post_media ADD COLUMN IF NOT EXISTS cover_url TEXT`,
         `CREATE INDEX IF NOT EXISTS idx_social_post_media_post ON social_post_media(post_id)`,
         `CREATE TABLE IF NOT EXISTS social_post_versions (
           id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -252,7 +254,7 @@ export function parseUserAgent(ua = '') {
 
 /** Impressão digital do que está sendo aprovado (formato + legenda + arquivos, na ordem) */
 export function contentHash(post, media) {
-  const payload = JSON.stringify({ f: post.format, c: post.caption || '', m: media.map((m) => m.url) });
+  const payload = JSON.stringify({ f: post.format, c: post.caption || '', m: media.map((m) => (m.cover_url ? [m.url, m.cover_url] : m.url)) });
   return crypto.createHash('sha256').update(payload).digest('hex');
 }
 
@@ -329,7 +331,7 @@ export function postFields(withHistory) {
             (SELECT json_build_object('id', c.id, 'name', c.name, 'color', c.color) FROM social_categories c WHERE c.id = p.category_id) AS category,
             (SELECT u.name FROM users u WHERE u.id = p.scheduled_done_by) AS scheduled_done_by_name,
             (SELECT u.name FROM users u WHERE u.id = p.assigned_to) AS assigned_name,
-            COALESCE((SELECT json_agg(json_build_object('id', m.id, 'url', m.url, 'mimetype', m.mimetype, 'size', m.size_bytes) ORDER BY m.position)
+            COALESCE((SELECT json_agg(json_build_object('id', m.id, 'url', m.url, 'mimetype', m.mimetype, 'cover_url', m.cover_url, 'size', m.size_bytes) ORDER BY m.position)
                         FROM social_post_media m WHERE m.post_id = p.id), '[]') AS media
             ${withHistory ? `, COALESCE((SELECT json_agg(json_build_object('version', v.version, 'caption', v.caption, 'media', v.media,
                  'status', v.status, 'client_note', v.client_note, 'answered_by_name', v.answered_by_name, 'answered_at', v.answered_at,
@@ -423,26 +425,35 @@ async function cleanMediaFile(url) {
   }
 }
 
+/** Espaço da mídia no disco, com a capa */
+export const mediaSize = (m) => fileSize(m.url) + (m.cover_url ? fileSize(m.cover_url) : 0);
+
+async function cleanMedia(m) {
+  const main = await cleanMediaFile(m.url);
+  return m.cover_url ? (await cleanMediaFile(m.cover_url)) && main : main;
+}
+
 export async function saveMedia(postId, media) {
-  const before = await query(`SELECT url FROM social_post_media WHERE post_id = $1 AND metadata_clean = true`, [postId]);
-  const cleaned = new Set(before.rows.map((r) => r.url));
+  const key = (m) => `${m.url}|${m.cover_url || ''}`;
+  const before = await query(`SELECT url, cover_url FROM social_post_media WHERE post_id = $1 AND metadata_clean = true`, [postId]);
+  const cleaned = new Set(before.rows.map(key));
   const ready = [];
-  for (const m of media) ready.push({ ...m, clean: cleaned.has(m.url) || (await cleanMediaFile(m.url)) });
+  for (const m of media) ready.push({ ...m, clean: cleaned.has(key(m)) || (await cleanMedia(m)) });
   await query(`DELETE FROM social_post_media WHERE post_id = $1`, [postId]);
   for (const [i, m] of ready.entries()) {
     await query(
-      `INSERT INTO social_post_media (post_id, url, mimetype, position, size_bytes, metadata_clean) VALUES ($1, $2, $3, $4, $5, $6)`,
-      [postId, m.url, m.mimetype || null, i, fileSize(m.url), m.clean]
+      `INSERT INTO social_post_media (post_id, url, mimetype, position, size_bytes, metadata_clean, cover_url) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [postId, m.url, m.mimetype || null, i, mediaSize(m), m.clean, m.cover_url || null]
     );
   }
 }
 
 async function cleanRows(rows) {
   for (const m of rows) {
-    const clean = await cleanMediaFile(m.url);
+    const clean = await cleanMedia(m);
     await query(
       `UPDATE social_post_media SET metadata_clean = $2, size_bytes = CASE WHEN $2::boolean THEN $3 ELSE size_bytes END WHERE id = $1`,
-      [m.id, clean, fileSize(m.url)]
+      [m.id, clean, mediaSize(m)]
     );
   }
 }
@@ -450,7 +461,7 @@ async function cleanRows(rows) {
 /** Garante a arte sem metadados antes de enviar ao cliente, baixar ou publicar */
 export async function cleanPostMedia(postId) {
   await ensureSocialSchema();
-  const r = await query(`SELECT id, url FROM social_post_media WHERE post_id = $1 AND metadata_clean IS NOT TRUE`, [postId]);
+  const r = await query(`SELECT id, url, cover_url FROM social_post_media WHERE post_id = $1 AND metadata_clean IS NOT TRUE`, [postId]);
   await cleanRows(r.rows);
 }
 
@@ -462,7 +473,7 @@ export async function cleanPendingMedia({ limit = 20 } = {}) {
   try {
     await ensureSocialSchema();
     const r = await query(
-      `SELECT m.id, m.url FROM social_post_media m JOIN social_posts p ON p.id = m.post_id
+      `SELECT m.id, m.url, m.cover_url FROM social_post_media m JOIN social_posts p ON p.id = m.post_id
         WHERE m.metadata_clean IS NULL AND p.archived_at IS NULL
         ORDER BY (p.stage = 'published') ASC, (p.stage IN ('scheduled', 'to_schedule')) DESC,
                  COALESCE(p.scheduled_for, p.created_at) ASC
@@ -478,11 +489,17 @@ export async function cleanPendingMedia({ limit = 20 } = {}) {
 
 /** Confere formato x mídias. Devolve { error } ou { media } já limpas. allowEmpty para etapas sem arte ainda */
 export function validateMedia(format, list, { allowEmpty = false } = {}) {
-  const media = (Array.isArray(list) ? list : [])
-    .filter((m) => m && /^(https?:\/\/[^\s]+|\/uploads\/[^\s]+)$/.test(String(m.url || '')))
-    .map((m) => ({ url: String(m.url).slice(0, 2000), mimetype: String(m.mimetype || '').slice(0, 100) }))
-    .slice(0, 20);
+  const validUrl = (u) => /^(https?:\/\/[^\s]+|\/uploads\/[^\s]+)$/.test(String(u || ''));
   const isVideo = (m) => m.mimetype.startsWith('video/') || /\.(mp4|mov|webm|m4v)$/i.test(m.url);
+  const media = (Array.isArray(list) ? list : [])
+    .filter((m) => m && validUrl(m.url))
+    .map((m) => {
+      const item = { url: String(m.url).slice(0, 2000), mimetype: String(m.mimetype || '').slice(0, 100) };
+      // Só vídeo tem capa, e a capa é imagem
+      if (isVideo(item) && validUrl(m.cover_url) && !isVideo({ url: String(m.cover_url), mimetype: '' })) item.cover_url = String(m.cover_url).slice(0, 2000);
+      return item;
+    })
+    .slice(0, 20);
   if (!SOCIAL_FORMATS.includes(format)) return { error: 'Formato inválido' };
   if (!media.length) return allowEmpty ? { media } : { error: 'Envie a imagem ou o vídeo do post' };
   if (format === 'image' && media.length !== 1) return { error: 'Post de foto tem uma imagem só. Para várias, use carrossel.' };
@@ -522,15 +539,18 @@ export async function storageUsage(orgId) {
 
 /** Apaga do disco os arquivos do post (atual e versões antigas). O card, a legenda e o registro ficam. */
 export async function purgePostMedia(postId) {
-  const m = await query(`SELECT url FROM social_post_media WHERE post_id = $1`, [postId]);
+  const m = await query(`SELECT url, cover_url FROM social_post_media WHERE post_id = $1`, [postId]);
   const v = await query(`SELECT media FROM social_post_versions WHERE post_id = $1`, [postId]);
-  const urls = new Set(m.rows.map((r) => r.url));
-  for (const row of v.rows) for (const x of row.media || []) urls.add(x.url);
+  const urls = new Set();
+  for (const x of [...m.rows, ...v.rows.flatMap((row) => row.media || [])]) {
+    urls.add(x.url);
+    if (x.cover_url) urls.add(x.cover_url);
+  }
   // Só apaga o arquivo se nenhum outro post usa o mesmo
   let freed = 0;
   for (const url of urls) {
     const other = await query(
-      `SELECT 1 FROM social_post_media WHERE url = $1 AND post_id <> $2 LIMIT 1`,
+      `SELECT 1 FROM social_post_media WHERE (url = $1 OR cover_url = $1) AND post_id <> $2 LIMIT 1`,
       [url, postId]
     );
     if (other.rows[0]) continue;

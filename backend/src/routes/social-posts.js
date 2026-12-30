@@ -109,8 +109,10 @@ async function full(boardId, id) {
 }
 
 /** Confere se cabe no espaço da empresa (só conta arquivos novos) */
-async function fitsStorage(orgId, media, currentUrls = []) {
-  const extra = media.filter((m) => !currentUrls.includes(m.url)).reduce((s, m) => s + fileSize(m.url), 0);
+async function fitsStorage(orgId, media, current = []) {
+  const files = (list) => list.flatMap((m) => [m.url, m.cover_url]).filter(Boolean);
+  const old = files(current);
+  const extra = files(media).filter((u) => !old.includes(u)).reduce((s, u) => s + fileSize(u), 0);
   if (!extra) return true;
   const u = await storageUsage(orgId);
   return u.used_bytes + extra <= u.limit_bytes;
@@ -559,15 +561,16 @@ router.put('/posts/:id', async (req, res) => {
     const { post, board } = ctx;
     const b = req.body || {};
     const format = b.format || post.format;
-    const currentMedia = (await query(`SELECT url, mimetype, size_bytes FROM social_post_media WHERE post_id = $1 ORDER BY position`, [post.id])).rows;
+    const currentMedia = (await query(`SELECT url, mimetype, cover_url, size_bytes FROM social_post_media WHERE post_id = $1 ORDER BY position`, [post.id])).rows;
     let media = null;
     if (b.media !== undefined || b.format !== undefined) {
       const v = validateMedia(format, b.media !== undefined ? b.media : currentMedia, { allowEmpty: !stageNeedsMedia(post.stage) });
       if (v.error) return res.status(400).json({ error: v.error });
       media = v.media;
-      if (!(await fitsStorage(board.organization_id, media, currentMedia.map((m) => m.url)))) return res.status(413).json({ error: STORAGE_FULL });
+      if (!(await fitsStorage(board.organization_id, media, currentMedia))) return res.status(413).json({ error: STORAGE_FULL });
     }
-    const sameMedia = !media || JSON.stringify(media.map((m) => m.url)) === JSON.stringify(currentMedia.map((m) => m.url));
+    const files = (list) => JSON.stringify(list.map((m) => [m.url, m.cover_url || null]));
+    const sameMedia = !media || files(media) === files(currentMedia);
     const contentChanged = !sameMedia || (b.caption !== undefined && (text(b.caption, 2200) || null) !== (post.caption || null)) || (b.format !== undefined && b.format !== post.format);
     const answered = ['approved', 'changes_requested', 'rejected'].includes(post.status);
     const newVersion = contentChanged && (answered || b.new_version === true);
@@ -587,7 +590,7 @@ router.put('/posts/:id', async (req, res) => {
       await query(
         `INSERT INTO social_post_versions (post_id, version, format, caption, media, status, client_note, answered_by_name, answered_at, size_bytes, marks)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-        [post.id, post.version, post.format, post.caption, JSON.stringify(currentMedia.map(({ url, mimetype }) => ({ url, mimetype }))),
+        [post.id, post.version, post.format, post.caption, JSON.stringify(currentMedia.map(({ url, mimetype, cover_url }) => ({ url, mimetype, ...(cover_url ? { cover_url } : {}) }))),
          post.status, post.client_note, post.answered_by_name, post.answered_at,
          currentMedia.reduce((s, m) => s + Number(m.size_bytes || 0), 0), JSON.stringify(post.marks || [])]
       );
@@ -676,7 +679,7 @@ router.post('/posts/:id/move', async (req, res) => {
       || (post.stage === 'adjust' && to === 'creating');
     if (goingBack && !note) return res.status(400).json({ error: 'Escreva o motivo para devolver' });
     if (stageNeedsMedia(to)) {
-      const m = await query(`SELECT url, mimetype FROM social_post_media WHERE post_id = $1 ORDER BY position`, [post.id]);
+      const m = await query(`SELECT url, mimetype, cover_url FROM social_post_media WHERE post_id = $1 ORDER BY position`, [post.id]);
       const v = validateMedia(post.format, m.rows);
       if (v.error) return res.status(400).json({ error: `Antes de seguir: ${v.error.toLowerCase()}` });
     }
@@ -743,7 +746,7 @@ router.post('/posts/:id/publish', async (req, res) => {
     const accounts = await boardAccounts(board);
     const missing = targets.find((t) => !accounts[t] || accounts[t].status !== 'active');
     if (missing) return res.status(400).json({ error: `Ligue ${missing === 'instagram' ? 'o Instagram' : 'a Página do Facebook'} deste cliente em Social Mídia → Clientes` });
-    const media = (await query(`SELECT url, mimetype FROM social_post_media WHERE post_id = $1 ORDER BY position`, [post.id])).rows;
+    const media = (await query(`SELECT url, mimetype, cover_url FROM social_post_media WHERE post_id = $1 ORDER BY position`, [post.id])).rows;
     const problem = checkPublishable(post, media, targets);
     if (problem) return res.status(400).json({ error: problem });
     let at = new Date();
@@ -822,7 +825,7 @@ router.post('/boards/:boardId/send-to-client', async (req, res) => {
     const who = await actorName(req.userId);
     for (const post of r.rows) {
       await cleanPostMedia(post.id);
-      const media = (await query(`SELECT url FROM social_post_media WHERE post_id = $1 ORDER BY position`, [post.id])).rows;
+      const media = (await query(`SELECT url, cover_url FROM social_post_media WHERE post_id = $1 ORDER BY position`, [post.id])).rows;
       await query(
         `UPDATE social_posts SET stage = 'client_review', status = 'pending', sent_to_client_at = NOW(), stage_changed_at = NOW(), updated_at = NOW() WHERE id = $1`,
         [post.id]
@@ -880,8 +883,8 @@ router.get('/storage/candidates', async (req, res) => {
     const r = await query(
       `SELECT p.id, p.title, p.caption, p.stage, p.format, p.published_at, p.created_at, p.scheduled_for,
               b.name AS board_name, b.client_name,
-              (SELECT m.url FROM social_post_media m WHERE m.post_id = p.id ORDER BY m.position LIMIT 1) AS thumb,
-              (SELECT m.mimetype FROM social_post_media m WHERE m.post_id = p.id ORDER BY m.position LIMIT 1) AS thumb_type,
+              (SELECT COALESCE(m.cover_url, m.url) FROM social_post_media m WHERE m.post_id = p.id ORDER BY m.position LIMIT 1) AS thumb,
+              (SELECT CASE WHEN m.cover_url IS NULL THEN m.mimetype ELSE 'image/jpeg' END FROM social_post_media m WHERE m.post_id = p.id ORDER BY m.position LIMIT 1) AS thumb_type,
               COALESCE((SELECT SUM(m.size_bytes) FROM social_post_media m WHERE m.post_id = p.id), 0)
                 + COALESCE((SELECT SUM(v.size_bytes) FROM social_post_versions v WHERE v.post_id = p.id), 0) AS size_bytes
          FROM social_posts p JOIN task_boards b ON b.id = p.board_id
@@ -970,26 +973,28 @@ router.get('/media/:mediaId/download', async (req, res) => {
     await ensureSocialSchema();
     if (!UUID.test(req.params.mediaId)) return res.status(404).json({ error: 'Arquivo não encontrado' });
     const m = await query(
-      `SELECT m.url, m.position, p.id AS post_id, p.board_id, p.scheduled_for, p.created_at,
+      `SELECT m.url, m.cover_url, m.position, p.id AS post_id, p.board_id, p.scheduled_for, p.created_at,
               (SELECT COUNT(*) FROM social_post_media x WHERE x.post_id = p.id)::int AS total
          FROM social_post_media m JOIN social_posts p ON p.id = m.post_id WHERE m.id = $1`,
       [req.params.mediaId]
     );
     const row = m.rows[0];
-    if (!row) return res.status(404).json({ error: 'Arquivo não encontrado' });
+    const cover = req.query.cover === '1';
+    if (!row || (cover && !row.cover_url)) return res.status(404).json({ error: 'Arquivo não encontrado' });
     const ctx = await boardFor(req, res, row.board_id);
     if (!ctx) return;
     await cleanPostMedia(row.post_id);
-    const name = path.basename(String(row.url).split(/[?#]/)[0]);
+    const url = cover ? row.cover_url : row.url;
+    const name = path.basename(String(url).split(/[?#]/)[0]);
     const local = path.join(uploadsDir, name);
     const ext = path.extname(name) || '';
     const slug = String(ctx.board.social_handle || ctx.board.client_name || ctx.board.name || 'post')
       .toLowerCase().normalize('NFD').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 30) || 'post';
     const day = new Date(row.scheduled_for || row.created_at).toISOString().slice(0, 10);
-    const nice = `${slug}-${day}${row.total > 1 ? `-${row.position + 1}` : ''}${ext}`;
-    if (/\/uploads\//.test(row.url) && name && fs.existsSync(local)) return res.download(local, nice);
+    const nice = `${slug}-${day}${row.total > 1 ? `-${row.position + 1}` : ''}${cover ? '-capa' : ''}${ext}`;
+    if (/\/uploads\//.test(url) && name && fs.existsSync(local)) return res.download(local, nice);
     // Arquivo fora deste servidor: manda o endereço para baixar direto
-    res.json({ url: row.url, filename: nice });
+    res.json({ url, filename: nice });
   } catch (error) {
     logError('[social] download', error);
     res.status(500).json({ error: error.message });

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
@@ -8,9 +8,9 @@ import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 import { api } from "@/lib/api";
 import { toast } from "sonner";
-import { CalendarDays, Check, CheckCheck, ChevronDown, CircleDashed, Clapperboard, Copy, ImageIcon, Loader2, Pencil, Plus, ThumbsDown } from "lucide-react";
-import { FORMAT_LABEL, InstagramPreview, PostThumb, SocialFormat, SocialPost, SocialProfile, SocialStage, SocialStatus, StatusPill, isVideo, mediaUrl } from "./InstagramPreview";
-import { ImageMark, ImageMarks, filledMarks } from "./ImageMarks";
+import { CalendarDays, Check, CheckCheck, ChevronDown, ChevronUp, CircleDashed, Clapperboard, Copy, ImageIcon, Loader2, Pencil, Plus, ThumbsDown } from "lucide-react";
+import { FORMAT_LABEL, InstagramPreview, PostThumb, SocialFormat, SocialPost, SocialProfile, SocialStage, SocialStatus, StatusPill, mediaUrl } from "./InstagramPreview";
+import { ImageMark, ImageMarks, canMarkMedia, filledMarks } from "./ImageMarks";
 
 type ClientRequest = { id: string; title: string | null; format: SocialFormat; scheduled_for: string | null; created_at: string; stage: SocialStage; status: SocialStatus | null; requested_by_client: string; is_calendar: boolean };
 type SocialData = { profile: SocialProfile; posts: SocialPost[]; counts: Record<SocialStatus, number> & { total: number }; requests?: ClientRequest[] };
@@ -52,7 +52,7 @@ export function SocialPortal({ token, onChanged }: { token: string; onChanged?: 
   const [tab, setTab] = useState<Tab>("pending");
   const [shown, setShown] = useState(PAGE);
   // Ordem dos posts na tela de rolagem: fica fixa enquanto ela está aberta, mesmo respondendo
-  const [feed, setFeed] = useState<string[] | null>(null);
+  const [feed, setFeed] = useState<{ ids: string[]; start: string } | null>(null);
   const [approvingAll, setApprovingAll] = useState(false);
   const [asking, setAsking] = useState(false);
 
@@ -67,13 +67,13 @@ export function SocialPortal({ token, onChanged }: { token: string; onChanged?: 
   const pending = useMemo(() => (data?.posts || []).filter((p) => p.status === "pending"), [data]);
   const feedPosts = useMemo(() => {
     const byId = new Map((data?.posts || []).map((p) => [p.id, p]));
-    return (feed || []).map((id) => byId.get(id)).filter((p): p is SocialPost => !!p);
+    return (feed?.ids || []).map((id) => byId.get(id)).filter((p): p is SocialPost => !!p);
   }, [data, feed]);
-  /** Abre no post tocado e segue para baixo; no fim da lista vêm os que estavam antes dele */
+  /** Abre no post tocado, com os outros acima e abaixo. Em "Para aprovar", os já respondidos vêm depois. */
   const openFeed = (id: string) => {
-    const ids = list.some((p) => p.id === id) ? list.map((p) => p.id) : [id];
-    const at = ids.indexOf(id);
-    setFeed([...ids.slice(at), ...ids.slice(0, at)]);
+    const all = (data?.posts || []).map((p) => p.id);
+    const first = tab === "pending" ? list.map((p) => p.id) : all;
+    setFeed({ ids: [...first, ...all.filter((x) => !first.includes(x))], start: id });
   };
 
   const refresh = async () => {
@@ -156,7 +156,7 @@ export function SocialPortal({ token, onChanged }: { token: string; onChanged?: 
         <>
           {pending.length > 1 && (
             <div className="flex flex-col items-center gap-2 px-2 sm:flex-row sm:justify-between">
-              <p className="text-sm text-muted-foreground">Toque em um post e role para ver os próximos.</p>
+              <p className="text-sm text-muted-foreground">Toque em um post e role para cima ou para baixo.</p>
               <Button onClick={() => setApprovingAll(true)} className="w-full bg-emerald-600 hover:bg-emerald-700 sm:w-auto">
                 <CheckCheck className="mr-1.5 h-4 w-4" />Aprovar todos ({pending.length})
               </Button>
@@ -180,7 +180,7 @@ export function SocialPortal({ token, onChanged }: { token: string; onChanged?: 
 
       <RequestDialog token={token} open={asking} onOpenChange={setAsking} onSent={() => { refresh(); setTab("requests"); }} />
       <FeedDialog
-        token={token} posts={feedPosts} profile={profile} open={!!feed && feedPosts.length > 0} pendingCount={pending.length}
+        token={token} posts={feedPosts} startId={feed?.start} profile={profile} open={!!feed && feedPosts.length > 0} pendingCount={pending.length}
         onClose={() => setFeed(null)} onAnswered={refresh} onApproveAll={() => setApprovingAll(true)}
       />
       <ApproveAllDialog
@@ -192,11 +192,64 @@ export function SocialPortal({ token, onChanged }: { token: string; onChanged?: 
 }
 
 /** Todos os posts numa tela só, um embaixo do outro, como no Instagram */
-function FeedDialog({ token, posts, profile, open, pendingCount, onClose, onAnswered, onApproveAll }: {
-  token: string; posts: SocialPost[]; profile: SocialProfile; open: boolean; pendingCount: number;
+function FeedDialog({ token, posts, startId, profile, open, pendingCount, onClose, onAnswered, onApproveAll }: {
+  token: string; posts: SocialPost[]; startId?: string; profile: SocialProfile; open: boolean; pendingCount: number;
   onClose: () => void; onAnswered: () => Promise<void>; onApproveAll: () => void;
 }) {
   const [root, setRoot] = useState<HTMLDivElement | null>(null);
+  const startAt = Math.max(0, posts.findIndex((p) => p.id === startId));
+  // Post em que a tela deve ficar enquanto as artes em volta carregam; a pessoa rolou, solta
+  const goal = useRef<{ id: string; smooth: boolean; until: number } | null>(null);
+
+  const toGoal = useCallback(() => {
+    if (goal.current && Date.now() > goal.current.until) goal.current = null;
+    if (!goal.current || !root) return false;
+    const el = root.querySelector<HTMLElement>(`[data-post="${goal.current.id}"]`);
+    if (!el) return false;
+    const top = root.scrollTop + el.getBoundingClientRect().top - root.getBoundingClientRect().top;
+    root.scrollTo({ top, behavior: goal.current.smooth ? "smooth" : "auto" });
+    return true;
+  }, [root]);
+  const goTo = useCallback((id: string, smooth = true) => {
+    goal.current = { id, smooth, until: smooth ? Date.now() + 1500 : Infinity };
+    toGoal();
+  }, [toGoal]);
+
+  useLayoutEffect(() => { if (root && startId) goTo(startId, false); }, [root, startId, goTo]);
+
+  // Arte de um post acima que carrega muda a altura dele: compensa para a tela não pular
+  const order = posts.map((p) => `${p.id}:${p.version}`).join();
+  useEffect(() => {
+    if (!root) return;
+    const heights = new Map<Element, number>();
+    const ro = new ResizeObserver(() => {
+      const top = root.getBoundingClientRect().top;
+      let above = 0;
+      let grown = 0;
+      root.querySelectorAll<HTMLElement>("[data-post]").forEach((el) => {
+        const box = el.getBoundingClientRect();
+        const diff = box.height - (heights.get(el) ?? box.height);
+        heights.set(el, box.height);
+        if (box.top - grown + box.height - diff <= top + 1) above += diff;
+        grown += diff;
+      });
+      if (!toGoal() && above) root.scrollTop += above;
+    });
+    root.querySelectorAll("[data-post]").forEach((el) => ro.observe(el));
+    return () => ro.disconnect();
+  }, [root, order, toGoal]);
+
+  const step = (dir: 1 | -1) => {
+    if (!root) return;
+    const top = root.getBoundingClientRect().top;
+    const items = [...root.querySelectorAll<HTMLElement>("[data-post]")];
+    const at = Math.max(0, items.findIndex((el) => el.getBoundingClientRect().bottom > top + 60));
+    // No meio de um post, o botão de cima volta primeiro para o começo dele
+    const inside = dir === -1 && items[at]?.getBoundingClientRect().top < top - 60;
+    const target = items[inside ? at : at + dir];
+    if (target?.dataset.post) goTo(target.dataset.post);
+  };
+  const release = () => { goal.current = null; };
 
   const answered = async (id: string, wasPending: boolean) => {
     // Segue para o próximo que ainda espera aprovação (primeiro para baixo, depois os que ficaram para trás)
@@ -204,7 +257,7 @@ function FeedDialog({ token, posts, profile, open, pendingCount, onClose, onAnsw
     const next = [...posts.slice(at + 1), ...posts.slice(0, at)].find((p) => p.status === "pending");
     await onAnswered();
     if (!wasPending || !next) return;
-    requestAnimationFrame(() => root?.querySelector(`[data-post="${next.id}"]`)?.scrollIntoView({ behavior: "smooth", block: "start" }));
+    requestAnimationFrame(() => goTo(next.id));
   };
 
   return (
@@ -218,10 +271,19 @@ function FeedDialog({ token, posts, profile, open, pendingCount, onClose, onAnsw
           <DialogDescription className="text-xs">
             {pendingCount > 0 ? `${pendingCount} para aprovar` : "Nenhum esperando você"}
           </DialogDescription>
+          {posts.length > 1 && (
+            <div className="ml-auto flex gap-1">
+              <Button size="icon" variant="ghost" className="h-9 w-9" onClick={() => step(-1)} aria-label="Post anterior"><ChevronUp className="h-5 w-5" /></Button>
+              <Button size="icon" variant="ghost" className="h-9 w-9" onClick={() => step(1)} aria-label="Próximo post"><ChevronDown className="h-5 w-5" /></Button>
+            </div>
+          )}
         </div>
-        <div ref={setRoot} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+        <div
+          ref={setRoot} onWheel={release} onTouchStart={release} onPointerDown={release} onKeyDown={release}
+          className="relative min-h-0 flex-1 overflow-y-auto overscroll-contain [overflow-anchor:none]"
+        >
           {root && posts.map((p, i) => (
-            <FeedItem key={`${p.id}:${p.version}`} token={token} post={p} profile={profile} root={root} position={i} total={posts.length} onAnswered={answered} />
+            <FeedItem key={`${p.id}:${p.version}`} token={token} post={p} profile={profile} root={root} position={i} total={posts.length} preload={Math.abs(i - startAt) < 2} onAnswered={answered} />
           ))}
           <div className="space-y-3 px-4 py-8 text-center">
             <p className="text-sm text-muted-foreground">
@@ -240,8 +302,8 @@ function FeedDialog({ token, posts, profile, open, pendingCount, onClose, onAnsw
   );
 }
 
-function FeedItem({ token, post, profile, root, position, total, onAnswered }: {
-  token: string; post: SocialPost; profile: SocialProfile; root: HTMLElement; position: number; total: number;
+function FeedItem({ token, post, profile, root, position, total, preload, onAnswered }: {
+  token: string; post: SocialPost; profile: SocialProfile; root: HTMLElement; position: number; total: number; preload: boolean;
   onAnswered: (id: string, wasPending: boolean) => void;
 }) {
   const [mode, setMode] = useState<null | "changes" | "reject">(null);
@@ -250,15 +312,15 @@ function FeedItem({ token, post, profile, root, position, total, onAnswered }: {
   const [sending, setSending] = useState(false);
   const [marks, setMarks] = useState<ImageMark[]>([]);
   const hasName = !!localStorage.getItem(NAME_KEY);
-  // Dá para marcar na imagem quando o post tem alguma foto
-  const canMark = post.media.some((m) => !isVideo(m));
+  // Dá para marcar na imagem quando o post tem alguma foto ou capa de vídeo
+  const canMark = post.media.some(canMarkMedia);
   const filled = filledMarks(marks);
   const isPending = post.status === "pending";
   const canRevert = post.status === "approved" && (post.stage === "to_schedule" || post.stage === "scheduled") && post.publish_status !== "publishing";
 
   // Só carrega a arte perto da tela; ao sair, guarda a altura para a rolagem não pular
   const box = useRef<HTMLDivElement>(null);
-  const [near, setNear] = useState(position < 2);
+  const [near, setNear] = useState(preload);
   const height = useRef<number | undefined>(undefined);
   useEffect(() => {
     const el = box.current;

@@ -456,7 +456,7 @@ router.post('/:token/social/:id/answer', async (req, res) => {
       return res.status(400).json({ error: late ? 'Este post já foi publicado. Fale com a equipe.' : 'Este post não está aguardando aprovação' });
     }
     const wasApproved = post.from_stage !== 'client_review';
-    const media = (await query(`SELECT url FROM social_post_media WHERE post_id = $1 ORDER BY position`, [post.id])).rows;
+    const media = (await query(`SELECT url, cover_url FROM social_post_media WHERE post_id = $1 ORDER BY position`, [post.id])).rows;
     const dev = deviceInfo(req);
     await logEvent(post.id, { approve: 'client_approved', changes: 'client_changes', reject: 'client_rejected' }[decision], {
       version: post.version, from: post.from_stage, to: stage, note: note || null,
@@ -504,7 +504,7 @@ router.post('/:token/social/approve-all', async (req, res) => {
     if (!n) return res.status(400).json({ error: 'Nenhum destes posts está aguardando aprovação' });
     const dev = deviceInfo(req);
     for (const post of r.rows) {
-      const media = (await query(`SELECT url FROM social_post_media WHERE post_id = $1 ORDER BY position`, [post.id])).rows;
+      const media = (await query(`SELECT url, cover_url FROM social_post_media WHERE post_id = $1 ORDER BY position`, [post.id])).rows;
       await logEvent(post.id, 'client_approved', {
         version: post.version, from: 'client_review', to: 'to_schedule', actorName: name, clientName: board.client_name || board.name,
         hash: contentHash(post, media), ...dev, extra: { ...dev.extra, batch: n },
