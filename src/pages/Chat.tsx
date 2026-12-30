@@ -1013,7 +1013,7 @@ const Chat = () => {
           <div className="flex flex-1 overflow-hidden min-w-0 w-full">
             {!selectedConversation && (
               <div className="w-full h-full overflow-hidden flex flex-col">
-                <div className="border-b bg-muted/30 flex-shrink-0 px-3 py-2 pt-14">
+                <div className="border-b bg-muted/30 flex-shrink-0 px-3 py-2 pt-[calc(4rem+env(safe-area-inset-top))]">
                   <Tabs value={activeTab} onValueChange={(v) => {
                     setActiveTab(v as 'chats' | 'groups');
                     selectedIdRef.current = null;
