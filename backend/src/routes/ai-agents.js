@@ -14,6 +14,7 @@ import {
 } from '../lib/agent-required-fields.js';
 import { endConnectionAgentSessions, buildTransferTool } from '../lib/ai-agent-processor.js';
 import { getAgentReport } from '../lib/ai-agent-report.js';
+import { buildPsicoPrompt, buildPsicoTools, executePsicoTool, getAgentContext, isPsicoTool } from '../lib/psico-gleego.js';
 
 const router = Router();
 
@@ -2113,6 +2114,8 @@ router.post('/:id/test', authenticate, async (req, res) => {
     systemPrompt += buildSpecialistsPrompt(specialists);
     systemPrompt += buildRequiredFieldsPrompt(agent, session);
     if (passed?.from) systemPrompt += buildReceivedPrompt({ from: passed.from, summary: passed.summary });
+    const psicoContext = await getAgentContext(agent);
+    systemPrompt += buildPsicoPrompt(psicoContext);
  
      // Add explicit rules for AppBarber integration to prevent hallucinations
      if (agent.capabilities.includes('appbarber')) {
@@ -2136,6 +2139,8 @@ router.post('/:id/test', authenticate, async (req, res) => {
 
     // Check capabilities and build tools
     let tools = [];
+
+    tools.push(...buildPsicoTools(psicoContext));
 
     // Agentes especialistas
     tools.push(...buildSpecialistTools(specialists));
@@ -2216,6 +2221,8 @@ router.post('/:id/test', authenticate, async (req, res) => {
       const toolExecutor = async (toolName, args) => {
         const blocked = await blockIfMissing(agent, session, toolName, args);
         if (blocked) return blocked;
+        // Sem telefone de conversa: consulta horários de verdade, mas não grava nada
+        if (isPsicoTool(toolName)) return executePsicoTool(toolName, args, { agent, contactPhone: null });
         switch (toolName) {
           case SAVE_DATA_TOOL:
             return await saveCustomerData(agent, session, args);

@@ -197,6 +197,11 @@ export function AgentTestChatDialog({ open, onOpenChange, agent }: AgentTestChat
                appbarber_availability: `📅 Consultou horários disponíveis para ${tc.arguments?.start_date}`,
                appbarber_appointment: `✅ Criou agendamento para ${tc.arguments?.customer_name}`,
                appbarber_history: `📜 Consultou histórico de agendamentos`,
+               psico_horarios: `Consultou horários livres a partir de ${tc.arguments?.data}`,
+               psico_minhas_consultas: `Buscaria as consultas de quem está na conversa (teste)`,
+               psico_agendar: `Agendaria ${tc.arguments?.data} às ${tc.arguments?.hora} (teste, nada gravado)`,
+               psico_remarcar: `Remarcaria para ${tc.arguments?.data} às ${tc.arguments?.hora} (teste, nada gravado)`,
+               psico_cancelar: `Cancelaria a consulta (teste, nada gravado)`,
              };
             setMessages(prev => [...prev, {
               id: `tool-${Date.now()}-${tc.tool}`,

@@ -172,7 +172,7 @@ export async function canTransfer(agent, session) {
   return attemptReleases(agent, session);
 }
 
-const isAdvance = (tool, args) => tool === 'create_deal' || tool === 'appbarber_appointment'
+const isAdvance = (tool, args) => tool === 'create_deal' || tool === 'appbarber_appointment' || tool === 'psico_agendar'
   || (tool === 'schedule_meeting' && (args?.action || 'create') === 'create')
   || (tool === 'google_calendar_event' && args?.action === 'create');
 

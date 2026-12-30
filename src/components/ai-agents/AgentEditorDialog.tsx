@@ -33,6 +33,7 @@ import { useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/api';
 import { toast } from 'sonner';
 import { RequiredFieldsEditor } from './RequiredFieldsEditor';
+import { PsicoConnectionForm } from '@/components/psico-gleego/PsicoConnectionForm';
 
 interface AgentEditorDialogProps {
   open: boolean;
@@ -56,6 +57,7 @@ const ALL_CAPABILITIES: { id: AgentCapability; label: string; description: strin
   { id: 'qualify_leads', label: 'Qualificar Leads', description: 'Scoring automático baseado em dados' },
   { id: 'call_agent', label: 'Trabalhar com Outros Agentes', description: 'Consulta os agentes que você escolher ou passa o cliente para eles' },
   { id: 'appbarber', label: 'AppBarber (Agendamento)', description: 'Integra com AppBarber para consultar serviços, horários e agendar clientes' },
+  { id: 'psico_gleego', label: 'Psico Gleego (Agenda da clínica)', description: 'Consulta horários, agenda, remarca e cancela nas agendas liberadas pela clínica' },
 ];
 
 const DEFAULT_SYSTEM_PROMPT = `Você é um assistente virtual profissional e prestativo. Seu objetivo é ajudar os clientes de forma clara, objetiva e amigável.
@@ -666,6 +668,18 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
                   />
                 )}
 
+
+                {formData.capabilities.includes('psico_gleego') && (
+                  <div className="mt-4 space-y-3 border-t pt-4">
+                    <div className="flex items-center gap-2">
+                      <CalendarDays className="h-4 w-4 text-primary" />
+                      <h4 className="font-medium text-sm">Agenda do Psico Gleego</h4>
+                    </div>
+                    {agent?.id
+                      ? <PsicoConnectionForm agentId={agent.id} />
+                      : <p className="text-sm text-muted-foreground">Salve o agente e abra de novo para conectar a agenda.</p>}
+                  </div>
+                )}
 
                 {formData.capabilities.includes('call_agent') && (
                   <div className="mt-4 space-y-3 border-t pt-4">

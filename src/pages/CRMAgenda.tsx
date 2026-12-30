@@ -7,6 +7,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Calendar } from "@/components/ui/calendar";
 import { TaskDialog } from "@/components/crm/TaskDialog";
+import { ClinicAgenda } from "@/components/psico-gleego/ClinicAgenda";
 import { useCRMTasks, useCRMTaskMutations, CRMTask } from "@/hooks/use-crm";
 import { useGoogleCalendarStatus, useGoogleCalendarEvents, GoogleCalendarEvent } from "@/hooks/use-google-calendar";
 import { 
@@ -44,7 +45,7 @@ import {
 import { ptBR } from "date-fns/locale";
 import { cn } from "@/lib/utils";
 
-type ViewMode = "month" | "week" | "day";
+type ViewMode = "month" | "week" | "day" | "clinic";
 
 export default function CRMAgenda() {
   const [currentDate, setCurrentDate] = useState(new Date());
@@ -234,6 +235,7 @@ export default function CRMAgenda() {
                   <SelectItem value="month">Mês</SelectItem>
                   <SelectItem value="week">Semana</SelectItem>
                   <SelectItem value="day">Dia</SelectItem>
+                  <SelectItem value="clinic">Clínica</SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -265,6 +267,8 @@ export default function CRMAgenda() {
         <div className="flex-1 flex overflow-hidden">
           {/* Calendar Grid */}
           <div className="flex-1 overflow-auto p-4">
+            {viewMode === "clinic" && <ClinicAgenda date={currentDate} />}
+
             {viewMode === "month" && (
               <div className="grid grid-cols-7 gap-px bg-border rounded-lg overflow-hidden">
                 {/* Week day headers */}
@@ -595,7 +599,7 @@ export default function CRMAgenda() {
           </div>
 
           {/* Sidebar - Selected Day Details */}
-          {selectedDate && viewMode !== "day" && (
+          {selectedDate && viewMode !== "day" && viewMode !== "clinic" && (
             <div className="w-80 border-l bg-muted/30 p-4 overflow-auto">
               <div className="flex items-center justify-between mb-4">
                 <h3 className="font-semibold">

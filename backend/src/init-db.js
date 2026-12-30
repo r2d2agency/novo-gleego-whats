@@ -4553,6 +4553,24 @@ const migrationSteps = [
         UNIQUE (access_group_id, connection_id)
     );
   `, critical: false },
+  { name: 'Psico Gleego', sql: `
+    ALTER TYPE agent_capability ADD VALUE IF NOT EXISTS 'psico_gleego';
+    CREATE TABLE IF NOT EXISTS psico_gleego_connections (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE NOT NULL,
+        agent_id UUID REFERENCES ai_agents(id) ON DELETE CASCADE,
+        user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+        api_url TEXT NOT NULL,
+        api_key TEXT NOT NULL,
+        access_name TEXT,
+        clinic_name TEXT,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        CHECK (num_nonnulls(agent_id, user_id) = 1)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS psico_gleego_connections_agent ON psico_gleego_connections(organization_id, agent_id) WHERE agent_id IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS psico_gleego_connections_user ON psico_gleego_connections(organization_id, user_id) WHERE user_id IS NOT NULL;
+  `, critical: false },
   { name: 'Data fix: Thi-Gleego na Geral', sql: dataFixMoveThiGleego, critical: false },
 ];
 

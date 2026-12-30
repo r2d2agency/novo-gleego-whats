@@ -193,6 +193,7 @@ export default function AgentesIA() {
       summarize_history: 'Resumir',
       qualify_leads: 'Qualificar',
       call_agent: 'Outros agentes',
+      psico_gleego: 'Agenda da clínica',
     };
     return labels[cap] || cap;
   };

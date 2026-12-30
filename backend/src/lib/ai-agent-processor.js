@@ -18,6 +18,7 @@ import * as uazapiProvider from './uazapi-provider.js';
 import { buildAppBarberGuardrailResponse, detectAppBarberRequiredTool, getAppBarberToolResultStatus, inferAppBarberToolSource, isAppBarberToolResultFailure } from './appbarber-intent.js';
 import { normalizeBrazilDateTime } from './timezone.js';
 import { getAgentAIConfig } from './ai-config.js';
+import { buildPsicoPrompt, buildPsicoTools, executePsicoTool, getAgentContext, isPsicoTool } from './psico-gleego.js';
 import {
   getSpecialists, buildSpecialistsPrompt, buildSpecialistTools, consultSpecialist, passToAgent, buildReceivedPrompt, PASS_TOOL,
 } from './specialist-agents.js';
@@ -1335,6 +1336,8 @@ LISTAS AUXILIARES: appbarber_professionals e appbarber_payment_types (tabelas lo
 NUNCA diga "não tem horário" sem ter (1) consultado o dia pedido e (2) tentado os próximos dias quando vier vazio.`;
   }
 
+  prompt += buildPsicoPrompt(await getAgentContext(agent));
+
   // Add human-like WhatsApp communication style
   prompt += `\n\nIMPORTANTE - Estilo de comunicação:
 - Você está conversando via WhatsApp. Seja natural e humano.
@@ -1417,6 +1420,8 @@ async function buildToolsForAgent(agent, capabilities, organizationId) {
      tools.push(buildAppBarberAppointmentTool());
      tools.push(buildAppBarberHistoryTool());
    }
+
+  tools.push(...buildPsicoTools(await getAgentContext(agent)));
 
   const specialists = await getSpecialists(agent, organizationId);
   tools.push(...buildSpecialistTools(specialists));
@@ -1989,6 +1994,7 @@ function createToolExecutor(organizationId, userId, agent, session, connection, 
     if (session?._passedTo) return 'O cliente já foi passado para outro agente. Não escreva mais nada.';
     const blocked = await blockIfMissing(agent, session, toolName, args);
     if (blocked) return blocked;
+    if (isPsicoTool(toolName)) return executePsicoTool(toolName, args, { agent, contactPhone });
 
     switch (toolName) {
       case SAVE_DATA_TOOL:
