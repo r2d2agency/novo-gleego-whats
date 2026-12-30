@@ -17,6 +17,7 @@ import * as whatsappProvider from './whatsapp-provider.js';
 import * as uazapiProvider from './uazapi-provider.js';
 import { buildAppBarberGuardrailResponse, detectAppBarberRequiredTool, getAppBarberToolResultStatus, inferAppBarberToolSource, isAppBarberToolResultFailure } from './appbarber-intent.js';
 import { normalizeBrazilDateTime } from './timezone.js';
+import { createDealFromAgent } from './agent-create-deal.js';
 import { getAgentAIConfig } from './ai-config.js';
 import { buildPsicoPrompt, buildPsicoTools, executePsicoTool, getAgentContext, isPsicoTool } from './psico-gleego.js';
 import {
@@ -2004,7 +2005,7 @@ function createToolExecutor(organizationId, userId, agent, session, connection, 
       case 'transfer_to_human':
         return executeTransferToHuman(session, agent, connection, contactPhone, args);
       case 'create_deal':
-        return executeCreateDeal(organizationId, userId, args);
+        return createDealFromAgent({ organizationId, userId, args, contactPhone, contactName: session?.contact_name });
       case 'manage_tasks':
         return executeManageTasks(organizationId, userId, args);
       case 'qualify_lead':
@@ -2035,20 +2036,6 @@ function createToolExecutor(organizationId, userId, agent, session, connection, 
 }
 
 // ==================== TOOL EXECUTORS ====================
-
-async function executeCreateDeal(organizationId, userId, args) {
-  try {
-    const result = await query(`
-      INSERT INTO crm_deals (organization_id, funnel_id, stage_id, title, value, description, created_by, owner_id)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
-      RETURNING id, title, value
-    `, [organizationId, args.funnel_id, args.stage_id, args.title, args.value || 0, args.description || null, userId]);
-    const deal = result.rows[0];
-    return `Negócio "${deal.title}" criado (ID: ${deal.id}, R$ ${deal.value})`;
-  } catch (error) {
-    return `Erro ao criar negócio: ${error.message}`;
-  }
-}
 
 async function executeManageTasks(organizationId, userId, args) {
   try {
@@ -2414,7 +2401,7 @@ async function updateAgentStats(agentId, tokensUsed, responseTimeMs, toolCalls) 
         leads_qualified = ai_agent_stats.leads_qualified + EXCLUDED.leads_qualified
     `, [
       agentId, today, tokensUsed, responseTimeMs,
-      toolCalls.some(tc => tc.name === 'create_deal') ? 1 : 0,
+      toolCalls.some(tc => tc.name === 'create_deal' && /^Negócio .* criado /.test(String(tc.result))) ? 1 : 0,
       toolCalls.some(tc => tc.name === 'schedule_meeting' || tc.name === 'google_calendar_event') ? 1 : 0,
       toolCalls.some(tc => tc.name === 'qualify_lead') ? 1 : 0,
     ]);

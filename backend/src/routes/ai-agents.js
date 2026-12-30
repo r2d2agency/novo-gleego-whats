@@ -14,6 +14,7 @@ import {
 } from '../lib/agent-required-fields.js';
 import { endConnectionAgentSessions, buildTransferTool } from '../lib/ai-agent-processor.js';
 import { getAgentReport } from '../lib/ai-agent-report.js';
+import { createDealFromAgent } from '../lib/agent-create-deal.js';
 import { buildPsicoPrompt, buildPsicoTools, executePsicoTool, getAgentContext, isPsicoTool } from '../lib/psico-gleego.js';
 
 const router = Router();
@@ -922,26 +923,6 @@ function buildCreateDealTool(funnels) {
       },
     },
   };
-}
-
-async function executeCreateDeal(organizationId, userId, args) {
-  try {
-    const result = await query(`
-      INSERT INTO crm_deals (organization_id, funnel_id, stage_id, title, value, description, expected_close_date, created_by, owner_id)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
-      RETURNING id, title, value, status
-    `, [
-      organizationId, args.funnel_id, args.stage_id, args.title,
-      args.value || 0, args.description || null,
-      args.expected_close_date || null, userId
-    ]);
-    const deal = result.rows[0];
-    logInfo('ai_agents.tool_create_deal', { dealId: deal.id, title: deal.title });
-    return `Negócio "${deal.title}" criado com sucesso (ID: ${deal.id}, valor: R$ ${deal.value})`;
-  } catch (error) {
-    logError('ai_agents.tool_create_deal_error', error);
-    return `Erro ao criar negócio: ${error.message}`;
-  }
 }
 
 // ==================== TOOL: MANAGE TASKS ====================
@@ -2234,7 +2215,8 @@ router.post('/:id/test', authenticate, async (req, res) => {
           case 'consult_specialist_agent':
             return await consultSpecialist(agent, userCtx.organization_id, args);
           case 'create_deal':
-            return await executeCreateDeal(userCtx.organization_id, userCtx.id, args);
+            // Teste: confere funil e etapa, mas não cria card no CRM
+            return await createDealFromAgent({ organizationId: userCtx.organization_id, userId: userCtx.id, args, dryRun: true });
           case 'manage_tasks':
             return await executeManageTasks(userCtx.organization_id, userCtx.id, args);
           case 'qualify_lead':
