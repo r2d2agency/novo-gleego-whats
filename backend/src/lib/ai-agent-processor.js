@@ -17,7 +17,10 @@ import * as whatsappProvider from './whatsapp-provider.js';
 import * as uazapiProvider from './uazapi-provider.js';
 import { buildAppBarberGuardrailResponse, detectAppBarberRequiredTool, getAppBarberToolResultStatus, inferAppBarberToolSource, isAppBarberToolResultFailure } from './appbarber-intent.js';
 import { normalizeBrazilDateTime } from './timezone.js';
-import { createDealFromAgent } from './agent-create-deal.js';
+import { buildDealTool, createDealFromAgent } from './agent-create-deal.js';
+import {
+  STALE_MINUTES, STEP_DONE, followupInstruction, isFollowupHour, isSkip, normalizeFollowup, stepMinutes,
+} from './agent-followup.js';
 import { getAgentAIConfig } from './ai-config.js';
 import { buildPsicoPrompt, buildPsicoTools, executePsicoTool, getAgentContext, isPsicoTool } from './psico-gleego.js';
 import {
@@ -1372,17 +1375,8 @@ async function buildToolsForAgent(agent, capabilities, organizationId) {
   const tools = [];
 
   if (capabilities.includes('create_deals')) {
-    const funnelsResult = await query(
-      `SELECT f.id, f.name, json_agg(json_build_object('id', s.id, 'name', s.name) ORDER BY s.position) as stages
-       FROM crm_funnels f
-       JOIN crm_stages s ON s.funnel_id = f.id
-       WHERE f.organization_id = $1
-       GROUP BY f.id, f.name`,
-      [organizationId]
-    );
-    if (funnelsResult.rows.length > 0) {
-      tools.push(buildCreateDealTool(funnelsResult.rows));
-    }
+    const dealTool = await buildDealTool(agent, organizationId);
+    if (dealTool) tools.push(dealTool);
   }
 
   if (capabilities.includes('manage_tasks')) {
@@ -1439,28 +1433,6 @@ async function buildToolsForAgent(agent, capabilities, organizationId) {
 }
 
 // ==================== TOOL DEFINITIONS (mirrored from ai-agents.js) ====================
-
-function buildCreateDealTool(funnels) {
-  const funnelDesc = funnels.map(f => `- Funil "${f.name}" (id: ${f.id}), etapas: ${f.stages.map(s => `"${s.name}" (id: ${s.id})`).join(', ')}`).join('\n');
-  return {
-    type: 'function',
-    function: {
-      name: 'create_deal',
-      description: `Cria um novo negócio/deal no CRM. Funis disponíveis:\n${funnelDesc}`,
-      parameters: {
-        type: 'object',
-        properties: {
-          title: { type: 'string', description: 'Título do negócio' },
-          value: { type: 'number', description: 'Valor do negócio em reais' },
-          funnel_id: { type: 'string', description: 'ID do funil' },
-          stage_id: { type: 'string', description: 'ID da etapa no funil' },
-          description: { type: 'string', description: 'Descrição do negócio' },
-        },
-        required: ['title', 'funnel_id', 'stage_id'],
-      },
-    },
-  };
-}
 
 function buildManageTasksTool() {
   return {
@@ -2005,7 +1977,7 @@ function createToolExecutor(organizationId, userId, agent, session, connection, 
       case 'transfer_to_human':
         return executeTransferToHuman(session, agent, connection, contactPhone, args);
       case 'create_deal':
-        return createDealFromAgent({ organizationId, userId, args, contactPhone, contactName: session?.contact_name });
+        return createDealFromAgent({ agent, organizationId, userId, args, contactPhone, contactName: session?.contact_name });
       case 'manage_tasks':
         return executeManageTasks(organizationId, userId, args);
       case 'qualify_lead':
@@ -3094,6 +3066,141 @@ function parseArray(value, defaultValue) {
   return defaultValue;
 }
 
+// ==================== TENTATIVAS DE RETOMAR O CONTATO ====================
+
+// Última mensagem da conversa e última do cliente. Quando ele escreve, as tentativas recomeçam.
+const LAST_MESSAGES = `
+  LEFT JOIN LATERAL (
+    SELECT m.id, m.timestamp AS at, m.from_me AND (m.ai_agent_name IS NOT NULL OR m.sender_name = 'Agente IA') AS by_ai
+      FROM chat_messages m
+     WHERE m.conversation_id = s.conversation_id AND m.message_type IS DISTINCT FROM 'system'
+     ORDER BY m.timestamp DESC NULLS LAST LIMIT 1) last ON true
+  LEFT JOIN LATERAL (
+    SELECT m.timestamp AS at FROM chat_messages m
+     WHERE m.conversation_id = s.conversation_id AND m.from_me = false AND m.message_type IS DISTINCT FROM 'system'
+     ORDER BY m.timestamp DESC NULLS LAST LIMIT 1) client ON true`;
+const FOLLOWUP_STEP = `(CASE WHEN s.followup_at IS NULL OR client.at > s.followup_at THEN 0 ELSE COALESCE(s.followup_step, 0) END)`;
+// A última palavra foi da IA e ainda há tentativa a fazer
+const FOLLOWUP_PENDING = `(a.followup_config->>'enabled' = 'true' AND last.by_ai
+  AND last.at >= (a.followup_config->>'since')::timestamptz
+  AND last.at > NOW() - INTERVAL '12 days'
+  AND COALESCE(c.is_group, false) = false
+  AND COALESCE(c.attendance_status, '') <> 'finished'
+  AND ${FOLLOWUP_STEP} < jsonb_array_length(a.followup_config->'steps'))`;
+
+let followupsRunning = false;
+
+/** O cliente parou de responder à IA: tenta de novo no prazo e do jeito configurados no agente. */
+export async function checkFollowups() {
+  if (followupsRunning) return 0;
+  followupsRunning = true;
+  let sent = 0;
+  try {
+    const { rows } = await query(
+      `SELECT s.id, s.agent_id, s.origin_agent_id, s.conversation_id, s.contact_phone, s.contact_name, s.started_via,
+              s.context_variables, s.followup_step AS stored_step, s.followup_at::text AS stored_at,
+              c.connection_id, a.followup_config, ${FOLLOWUP_STEP} AS step, last.id AS last_id,
+              EXTRACT(EPOCH FROM (NOW() - last.at)) / 60 AS idle_minutes,
+              EXTRACT(EPOCH FROM (NOW() - client.at)) / 60 AS client_minutes
+         FROM ai_agent_sessions s
+         JOIN ai_agents a ON a.id = s.agent_id AND a.is_active = true
+         JOIN conversations c ON c.id = s.conversation_id
+         ${LAST_MESSAGES}
+        WHERE s.is_active = true AND s.human_takeover = false
+          AND (s.paused_until IS NULL OR s.paused_until < NOW())
+          AND ${FOLLOWUP_PENDING}
+        ORDER BY last.at`
+    );
+    for (const row of rows) {
+      try {
+        if (await sendFollowup(row)) sent += 1;
+      } catch (err) {
+        logError('ai_agent_processor.followup_error', err, { sessionId: row.id });
+      }
+    }
+  } catch (error) {
+    logError('ai_agent_processor.check_followups_error', error);
+  } finally {
+    followupsRunning = false;
+  }
+  return sent;
+}
+
+async function sendFollowup(row) {
+  const config = normalizeFollowup(row.followup_config);
+  const index = Number(row.step);
+  const step = config.steps[index];
+  if (!step || Number(row.idle_minutes) < stepMinutes(step)) return false;
+
+  // Reserva a tentativa: dois processos não mandam a mesma mensagem
+  const mark = async (value) => (await query(
+    `UPDATE ai_agent_sessions SET followup_step = $2, followup_at = NOW()
+      WHERE id = $1 AND is_active = true AND followup_step IS NOT DISTINCT FROM $3::int
+        AND followup_at IS NOT DISTINCT FROM $4::timestamptz RETURNING id`,
+    [row.id, value, row.stored_step, row.stored_at]
+  )).rows.length > 0;
+
+  const connection = (await query(`SELECT * FROM connections WHERE id = $1`, [row.connection_id])).rows[0];
+  const link = connection && row.started_via !== 'manual'
+    ? await getAgentLinkState(row.origin_agent_id || row.agent_id, connection.id)
+    : 'active';
+  // A Meta só aceita texto livre até 24 horas depois da última mensagem do cliente
+  const metaClosed = ['meta', 'meta_inbox'].includes(connection?.provider)
+    && !(row.client_minutes !== null && Number(row.client_minutes) < 24 * 60 - 5);
+  if (!connection || link === 'unlinked' || metaClosed || Number(row.idle_minutes) > stepMinutes(step) + STALE_MINUTES) {
+    await mark(STEP_DONE);
+    logInfo('ai_agent_processor.followup_stopped', { sessionId: row.id, link, metaClosed, hasConnection: !!connection });
+    return false;
+  }
+  // Fora do horário: espera abrir, sem gastar a tentativa
+  if (link === 'off_schedule' || !isFollowupHour(config)) return false;
+  if (!(await mark(index + 1))) return false;
+
+  const agent = (await query(`SELECT * FROM ai_agents WHERE id = $1`, [row.agent_id])).rows[0];
+  const history = await getSessionHistory(row.id, Math.max(parseInt(agent.context_window, 10) || 10, 20));
+  const lastUser = [...history].reverse().find((m) => m.role === 'user')?.content || '';
+  let text = step.text;
+  let tokens = 0;
+  try {
+    const aiConfig = await getAgentAIConfig(agent, connection.organization_id);
+    const systemPrompt = await buildSystemPrompt(agent, connection.organization_id, row.contact_name, lastUser, history, row);
+    const result = await callAI(aiConfig, [
+      { role: 'system', content: systemPrompt + followupInstruction(step, index + 1, config.steps.length) },
+      ...history,
+      { role: 'user', content: '[Aviso do sistema, não é o cliente] O cliente não respondeu. Siga a instrução prioritária.' },
+    ], { temperature: parseFloat(agent.temperature) || 0.7, maxTokens: parseInt(agent.max_tokens, 10) || 1000 });
+    tokens = result.tokensUsed || 0;
+    if (isSkip(result.content)) {
+      await query(`UPDATE ai_agent_sessions SET followup_step = $2 WHERE id = $1`, [row.id, STEP_DONE]);
+      logInfo('ai_agent_processor.followup_not_needed', { sessionId: row.id, attempt: index + 1 });
+      return false;
+    }
+    if (step.mode === 'ai') text = String(result.content || '').trim();
+  } catch (err) {
+    // Texto pronto não depende da IA
+    if (step.mode === 'ai') throw err;
+    logError('ai_agent_processor.followup_check_error', err, { sessionId: row.id });
+  }
+  if (!text) return false;
+
+  // Enquanto a IA escrevia, o cliente respondeu ou alguém assumiu a conversa?
+  const still = await query(
+    `SELECT 1 FROM ai_agent_sessions s ${LAST_MESSAGES}
+      WHERE s.id = $1 AND s.is_active = true AND s.human_takeover = false
+        AND (s.paused_until IS NULL OR s.paused_until < NOW()) AND last.id = $2`,
+    [row.id, row.last_id]
+  );
+  if (still.rows.length === 0 || pendingBatches.has(row.conversation_id)) return false;
+
+  const result = await sendAgentMessage(connection, row.contact_phone, signAgentText(agent, text), row.id);
+  if (!result?.success) return false;
+  await saveAgentMessage(row.id, 'assistant', text, tokens);
+  // O prazo da próxima conta a partir do envio
+  await query(`UPDATE ai_agent_sessions SET followup_at = NOW() WHERE id = $1 AND followup_step = $2`, [row.id, index + 1]);
+  logInfo('ai_agent_processor.followup_sent', { sessionId: row.id, attempt: index + 1, of: config.steps.length, mode: step.mode });
+  return true;
+}
+
 // ==================== INACTIVITY TIMEOUT ====================
 
 /**
@@ -3109,10 +3216,13 @@ export async function checkInactivityTimeouts() {
        FROM ai_agent_sessions s
        JOIN ai_agents a ON a.id = s.agent_id
        JOIN conversations c ON c.id = s.conversation_id
+       ${LAST_MESSAGES}
        WHERE s.is_active = true 
          AND a.inactivity_timeout_minutes > 0
-         AND s.last_interaction_at < NOW() - (a.inactivity_timeout_minutes || ' minutes')::interval
-         AND s.human_takeover = false`
+         AND GREATEST(s.last_interaction_at, s.followup_at) < NOW() - (a.inactivity_timeout_minutes || ' minutes')::interval
+         AND s.human_takeover = false
+         -- Só encerra depois da última tentativa de retomar o contato
+         AND NOT COALESCE(${FOLLOWUP_PENDING}, false)`
     );
 
     for (const session of result.rows) {

@@ -2672,6 +2672,8 @@ CREATE INDEX IF NOT EXISTS idx_ai_agent_sessions_active ON ai_agent_sessions(is_
 ALTER TABLE ai_agent_sessions ADD COLUMN IF NOT EXISTS started_via VARCHAR(20);
 -- Agente que começou a conversa, quando ela foi passada para outro agente.
 ALTER TABLE ai_agent_sessions ADD COLUMN IF NOT EXISTS origin_agent_id UUID;
+ALTER TABLE ai_agent_sessions ADD COLUMN IF NOT EXISTS followup_step INTEGER DEFAULT 0;
+ALTER TABLE ai_agent_sessions ADD COLUMN IF NOT EXISTS followup_at TIMESTAMP WITH TIME ZONE;
 -- Conversa transferida pela IA para um humano: a IA fica em silêncio nela até o atendimento
 -- ser finalizado ou a IA ser religada à mão na conversa.
 ALTER TABLE conversations ADD COLUMN IF NOT EXISTS ai_handoff_hold BOOLEAN DEFAULT false;
@@ -2728,6 +2730,9 @@ EXCEPTION WHEN duplicate_column THEN null; END $$;
 DO $$ BEGIN
   ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS inactivity_message TEXT DEFAULT 'Como não recebi sua resposta, vou encerrar nosso atendimento por aqui. Se precisar, é só me chamar novamente! 😊';
 EXCEPTION WHEN duplicate_column THEN null; END $$;
+
+-- Tentativas quando o cliente para de responder (lib/agent-followup.js)
+ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS followup_config JSONB DEFAULT '{}';
 
 -- AppBarber integration columns
 DO $$ BEGIN

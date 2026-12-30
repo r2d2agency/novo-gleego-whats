@@ -14,24 +14,27 @@ import {
 } from '../lib/agent-required-fields.js';
 import { endConnectionAgentSessions, buildTransferTool } from '../lib/ai-agent-processor.js';
 import { getAgentReport } from '../lib/ai-agent-report.js';
-import { createDealFromAgent } from '../lib/agent-create-deal.js';
+import { followupToSave } from '../lib/agent-followup.js';
+import { buildDealTool, createDealFromAgent } from '../lib/agent-create-deal.js';
 import { buildPsicoPrompt, buildPsicoTools, executePsicoTool, getAgentContext, isPsicoTool } from '../lib/psico-gleego.js';
 
 const router = Router();
 
 // Campos da aba Handoff que valem para criar e editar
-const BEHAVIOR_FIELDS = ['takeover_timeout_seconds', 'required_variables', 'required_rules', 'inactivity_timeout_minutes', 'inactivity_message'];
+const BEHAVIOR_FIELDS = ['takeover_timeout_seconds', 'required_variables', 'required_rules', 'inactivity_timeout_minutes', 'inactivity_message', 'followup_config'];
 let behaviorColumnReady = false;
 async function ensureBehaviorColumns() {
   if (behaviorColumnReady) return;
   try {
     await query(`ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS required_rules JSONB DEFAULT '{}'`);
+    await query(`ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS followup_config JSONB DEFAULT '{}'`);
     behaviorColumnReady = true;
   } catch (e) {
     logError('ai_agents.ensure_behavior_columns', e);
   }
 }
-const behaviorValue = (field, value) => {
+const behaviorValue = (field, value, current = null) => {
+  if (field === 'followup_config') return JSON.stringify(followupToSave(value, current));
   if (['required_variables', 'required_rules'].includes(field)) return JSON.stringify(value ?? (field === 'required_variables' ? [] : {}));
   if (field === 'inactivity_message') return value || null;
   return Math.max(0, parseInt(value, 10) || 0);
@@ -329,7 +332,7 @@ router.patch('/:id', authenticate, async (req, res) => {
 
     // Verificar propriedade
     const check = await query(
-      'SELECT id FROM ai_agents WHERE id = $1 AND organization_id = $2',
+      'SELECT * FROM ai_agents WHERE id = $1 AND organization_id = $2',
       [req.params.id, userCtx.organization_id]
     );
 
@@ -371,7 +374,7 @@ router.patch('/:id', authenticate, async (req, res) => {
         if (['default_user_id', 'default_department_id', 'auto_create_deal_funnel_id', 'auto_create_deal_stage_id'].includes(field) && (value === '' || value === null)) {
           value = null;
         }
-        if (BEHAVIOR_FIELDS.includes(field)) value = behaviorValue(field, value);
+        if (BEHAVIOR_FIELDS.includes(field)) value = behaviorValue(field, value, check.rows[0][field]);
         if (field === 'ai_api_key') {
           value = cleanAIKey(value) || null;
         }
@@ -899,31 +902,6 @@ router.get('/stats/report', authenticate, async (req, res) => {
 });
 
 // ==================== PROCESSAR MENSAGEM (TEST & PRODUÇÃO) ====================
-
-// ==================== TOOL: CREATE DEAL ====================
-
-function buildCreateDealTool(funnels) {
-  const funnelDesc = funnels.map(f => `- Funil "${f.name}" (id: ${f.id}), etapas: ${f.stages.map(s => `"${s.name}" (id: ${s.id})`).join(', ')}`).join('\n');
-  return {
-    type: 'function',
-    function: {
-      name: 'create_deal',
-      description: `Cria um novo negócio/deal no CRM. Funis disponíveis:\n${funnelDesc}`,
-      parameters: {
-        type: 'object',
-        properties: {
-          title: { type: 'string', description: 'Título do negócio' },
-          value: { type: 'number', description: 'Valor do negócio em reais' },
-          funnel_id: { type: 'string', description: 'ID do funil' },
-          stage_id: { type: 'string', description: 'ID da etapa no funil' },
-          description: { type: 'string', description: 'Descrição do negócio' },
-          expected_close_date: { type: 'string', description: 'Data prevista de fechamento (YYYY-MM-DD)' },
-        },
-        required: ['title', 'funnel_id', 'stage_id'],
-      },
-    },
-  };
-}
 
 // ==================== TOOL: MANAGE TASKS ====================
 
@@ -2131,17 +2109,8 @@ router.post('/:id/test', authenticate, async (req, res) => {
 
     // CREATE_DEALS tool
     if (capabilities.includes('create_deals')) {
-      const funnelsResult = await query(
-        `SELECT f.id, f.name, json_agg(json_build_object('id', s.id, 'name', s.name) ORDER BY s.position) as stages
-         FROM crm_funnels f
-         JOIN crm_stages s ON s.funnel_id = f.id
-         WHERE f.organization_id = $1
-         GROUP BY f.id, f.name`,
-        [userCtx.organization_id]
-      );
-      if (funnelsResult.rows.length > 0) {
-        tools.push(buildCreateDealTool(funnelsResult.rows));
-      }
+      const dealTool = await buildDealTool(agent, userCtx.organization_id);
+      if (dealTool) tools.push(dealTool);
     }
 
     // MANAGE_TASKS tool
@@ -2216,7 +2185,7 @@ router.post('/:id/test', authenticate, async (req, res) => {
             return await consultSpecialist(agent, userCtx.organization_id, args);
           case 'create_deal':
             // Teste: confere funil e etapa, mas não cria card no CRM
-            return await createDealFromAgent({ organizationId: userCtx.organization_id, userId: userCtx.id, args, dryRun: true });
+            return await createDealFromAgent({ agent, organizationId: userCtx.organization_id, userId: userCtx.id, args, dryRun: true });
           case 'manage_tasks':
             return await executeManageTasks(userCtx.organization_id, userCtx.id, args);
           case 'qualify_lead':

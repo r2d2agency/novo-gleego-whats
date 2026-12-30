@@ -20,6 +20,53 @@ function toValue(v) {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
+/** Funil fixado no agente. Null quando ele não fixou ou quando o funil foi excluído ou desativado: aí a IA escolhe. */
+async function fixedFunnel(agent, organizationId) {
+  const id = agent?.auto_create_deal_funnel_id;
+  if (!UUID_RE.test(id || '')) return null;
+  const r = await query(
+    `SELECT f.id, f.name FROM crm_funnels f
+      WHERE f.id = $1 AND f.organization_id = $2 AND f.is_active = true AND EXISTS (SELECT 1 FROM crm_stages s WHERE s.funnel_id = f.id)`,
+    [id, organizationId]
+  );
+  return r.rows[0] || null;
+}
+
+/** Ferramenta create_deal. Com funil fixado no agente, a IA nem recebe a escolha de funil e etapa. */
+export async function buildDealTool(agent, organizationId) {
+  const fixed = await fixedFunnel(agent, organizationId);
+  const properties = {
+    title: { type: 'string', description: 'Título do negócio' },
+    value: { type: 'number', description: 'Valor do negócio em reais' },
+    description: { type: 'string', description: 'Descrição do negócio' },
+    expected_close_date: { type: 'string', description: 'Data prevista de fechamento (YYYY-MM-DD)' },
+  };
+  let description = 'Cria um novo negócio/deal no CRM.';
+  if (fixed) {
+    description += ` O negócio entra sempre no funil "${fixed.name}": não pergunte ao cliente sobre funil ou etapa.`;
+  } else {
+    const funnels = (await query(
+      `SELECT f.id, f.name, json_agg(json_build_object('id', s.id, 'name', s.name) ORDER BY s.position) AS stages
+         FROM crm_funnels f JOIN crm_stages s ON s.funnel_id = f.id
+        WHERE f.organization_id = $1 AND f.is_active = true GROUP BY f.id, f.name`,
+      [organizationId]
+    )).rows;
+    if (!funnels.length) return null;
+    description += ` Funis disponíveis:\n${funnels.map((f) =>
+      `- Funil "${f.name}" (id: ${f.id}), etapas: ${f.stages.map((s) => `"${s.name}" (id: ${s.id})`).join(', ')}`).join('\n')}`;
+    properties.funnel_id = { type: 'string', description: 'ID do funil' };
+    properties.stage_id = { type: 'string', description: 'ID da etapa no funil' };
+  }
+  return {
+    type: 'function',
+    function: {
+      name: 'create_deal',
+      description,
+      parameters: { type: 'object', properties, required: fixed ? ['title'] : ['title', 'funnel_id', 'stage_id'] },
+    },
+  };
+}
+
 async function companyFor(organizationId, userId, phone) {
   if (phone) {
     const linked = await query(
@@ -63,16 +110,20 @@ async function startAutomations({ organizationId, dealId, place, phone }) {
  * Devolve o texto que a IA lê. Sucesso sempre começa com "Negócio".
  * dryRun (tela de teste): confere funil e etapa, mas não grava nada.
  */
-export async function createDealFromAgent({ organizationId, userId, args = {}, contactPhone = null, contactName = null, dryRun = false }) {
+export async function createDealFromAgent({ agent = null, organizationId, userId, args = {}, contactPhone = null, contactName = null, dryRun = false }) {
   try {
     const title = String(args.title || '').trim().slice(0, 255);
     if (!title) return 'Erro ao criar negócio: informe o título.';
-    const place = UUID_RE.test(args.funnel_id || '') && (await query(
+    // O funil fixado no agente vale mais que o que a IA mandar
+    const fixed = await fixedFunnel(agent, organizationId);
+    const funnelId = fixed ? fixed.id : args.funnel_id;
+    const stageId = fixed ? agent.auto_create_deal_stage_id : args.stage_id;
+    const place = UUID_RE.test(funnelId || '') && (await query(
       `SELECT f.id AS funnel_id, f.name AS funnel, s.id AS stage_id, s.name AS stage
          FROM crm_funnels f JOIN crm_stages s ON s.funnel_id = f.id
         WHERE f.id = $1 AND f.organization_id = $2
         ORDER BY (s.id = $3::uuid) DESC NULLS LAST, s.position LIMIT 1`,
-      [args.funnel_id, organizationId, UUID_RE.test(args.stage_id || '') ? args.stage_id : null]
+      [funnelId, organizationId, UUID_RE.test(stageId || '') ? stageId : null]
     )).rows[0];
     if (!place) return 'Erro ao criar negócio: esse funil não existe. Use um dos ids de funil e etapa da descrição da ferramenta.';
     const value = toValue(args.value);

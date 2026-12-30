@@ -97,7 +97,7 @@ import { cleanPendingMedia } from './lib/social-posts.js';
 import { executeSecretaryFollowups } from './secretary-followup-scheduler.js';
 import { executeSecretaryDigest } from './secretary-digest-scheduler.js';
 import { executeWaitReplyTimeouts } from './wait-reply-scheduler.js';
-import { checkInactivityTimeouts } from './lib/ai-agent-processor.js';
+import { checkFollowups, checkInactivityTimeouts } from './lib/ai-agent-processor.js';
 import { requestContext } from './request-context.js';
 import { rescueUazapiMedia } from './lib/uazapi-media.js';
 import { log, logError } from './logger.js';
@@ -1555,6 +1555,7 @@ initDatabaseUntilReady().then(() => {
     // AI Agent inactivity timeout - checks every minute
     cron.schedule('* * * * *', async () => {
       try {
+        await checkFollowups();
         await checkInactivityTimeouts();
       } catch (error) {
         console.error('🤖 AI inactivity check error:', error.message);

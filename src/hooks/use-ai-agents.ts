@@ -91,6 +91,21 @@ export interface RequiredRules {
   max_attempts?: number;
 }
 
+export interface FollowupStep {
+  every: number;
+  unit: 'minutes' | 'hours' | 'days';
+  /** ai: a IA escreve seguindo text. fixed: text vai como está */
+  mode: 'ai' | 'fixed';
+  text: string;
+}
+
+export interface FollowupConfig {
+  enabled: boolean;
+  start: string;
+  end: string;
+  steps: FollowupStep[];
+}
+
 export interface CallAgentRule {
   /** consult: pergunta ao colega. transfer: passa o cliente. both: os dois */
   mode?: 'consult' | 'transfer' | 'both';
@@ -135,6 +150,7 @@ export interface AIAgent {
   required_rules?: RequiredRules;
   inactivity_timeout_minutes: number;
   inactivity_message: string;
+  followup_config?: FollowupConfig;
   default_department_id: string | null;
   default_user_id: string | null;
   lead_scoring_criteria: Record<string, unknown>;
