@@ -49,6 +49,7 @@ export interface CRMCompany {
   razao_social?: string;
   nome_fantasia?: string;
   cnpj?: string;
+  internal_code?: string;
   inscricao_estadual?: string;
   inscricao_municipal?: string;
   porte?: string;
@@ -101,6 +102,9 @@ export interface CRMDeal {
   stage_id: string;
   company_id: string;
   company_name: string;
+  internal_code?: string | null;
+  /** CNPJ, código interno e campos adicionais, só para a busca do Kanban */
+  search_extra?: string | null;
   owner_id?: string;
   owner_name?: string;
   group_id?: string;

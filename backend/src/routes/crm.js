@@ -12,7 +12,8 @@ import { carryProspectToDeal, phoneKeySql, resolveCarteira } from '../lib/prospe
 
 import { ALL_CALLS_SQL, getProductivityReport, reportPeriod, dayStart, dayEnd } from '../lib/activity-report.js';
 import { getMonthlyReport, saveMonthlySettings } from '../lib/monthly-report.js';
-import { linkContactsToCompanies } from '../lib/prospect-company-link.js';
+import { linkContactsByCnpj, linkContactsToCompanies } from '../lib/prospect-company-link.js';
+import { cleanInternalCode, customFieldsMatch, customFieldsText } from '../lib/crm-search.js';
 import { findOrCreateOrgContact, moveOrgPhone, normalizePhone, samePhoneVariants } from '../lib/contact-identity.js';
 
 const router = express.Router();
@@ -47,6 +48,7 @@ router.post('/deals/:id/history', async (req, res) => {
     { name: 'porte', type: 'VARCHAR(50)' },
     { name: 'cnae', type: 'VARCHAR(255)' },
     { name: 'more_info', type: 'TEXT' },
+    { name: 'internal_code', type: 'VARCHAR(60)' },
   ];
   for (const col of cols) {
     try {
@@ -753,7 +755,8 @@ function companyFilters(orgId, q) {
     params.push(`%${search}%`);
     const n = params.length;
     const conds = [`c.name ILIKE $${n}`, `c.razao_social ILIKE $${n}`, `c.nome_fantasia ILIKE $${n}`, `c.email ILIKE $${n}`,
-      `c.city ILIKE $${n}`, `c.phone ILIKE $${n}`, `c.cnpj ILIKE $${n}`];
+      `c.city ILIKE $${n}`, `c.phone ILIKE $${n}`, `c.cnpj ILIKE $${n}`,
+      `c.internal_code ILIKE $${n}`, customFieldsMatch('c.custom_fields', `$${n}`)];
     const digits = search.replace(/\D/g, '');
     if (digits.length >= 4) {
       params.push(`%${digits}%`);
@@ -961,14 +964,15 @@ router.post('/companies', async (req, res) => {
     const org = await getUserOrg(req.userId);
     if (!org) return res.status(403).json({ error: 'No organization' });
 
-    const { name, razao_social, nome_fantasia, cnpj, inscricao_estadual, inscricao_municipal, porte, cnae, email, phone, website, address, city, state, zip_code, notes, more_info, segment_id, custom_fields, owner_id, group_id } = req.body;
+    const { name, razao_social, nome_fantasia, cnpj, inscricao_estadual, inscricao_municipal, porte, cnae, email, phone, website, address, city, state, zip_code, notes, more_info, segment_id, custom_fields, owner_id, group_id, internal_code } = req.body;
     
     const result = await query(
-      `INSERT INTO crm_companies (organization_id, name, razao_social, nome_fantasia, cnpj, inscricao_estadual, inscricao_municipal, porte, cnae, email, phone, website, address, city, state, zip_code, notes, more_info, segment_id, custom_fields, owner_id, group_id, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23) RETURNING *`,
+      `INSERT INTO crm_companies (organization_id, name, razao_social, nome_fantasia, cnpj, inscricao_estadual, inscricao_municipal, porte, cnae, email, phone, website, address, city, state, zip_code, notes, more_info, segment_id, custom_fields, owner_id, group_id, created_by, internal_code)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24) RETURNING *`,
       [org.organization_id, name, razao_social || null, nome_fantasia || null, cnpj, inscricao_estadual || null, inscricao_municipal || null, porte || null, cnae || null, email, phone, website, address, city, state, zip_code, notes, more_info || null, segment_id || null,
-       custom_fields ? JSON.stringify(custom_fields) : '{}', owner_id || null, group_id || null, req.userId]
+       custom_fields ? JSON.stringify(custom_fields) : '{}', owner_id || null, group_id || null, req.userId, cleanInternalCode(internal_code)]
     );
+    await linkContactsByCnpj(org.organization_id, [cnpj]).catch((e) => logError('[companies] link by cnpj', e));
     res.json(result.rows[0]);
   } catch (error) {
     console.error('Error creating company:', error);
@@ -982,19 +986,22 @@ router.put('/companies/:id', async (req, res) => {
     const org = await getUserOrg(req.userId);
     if (!org) return res.status(403).json({ error: 'No organization' });
 
-    const { name, razao_social, nome_fantasia, cnpj, inscricao_estadual, inscricao_municipal, porte, cnae, email, phone, website, address, city, state, zip_code, notes, more_info, segment_id, custom_fields, owner_id, group_id } = req.body;
+    const { name, razao_social, nome_fantasia, cnpj, inscricao_estadual, inscricao_municipal, porte, cnae, email, phone, website, address, city, state, zip_code, notes, more_info, segment_id, custom_fields, owner_id, group_id, internal_code } = req.body;
     
     const result = await query(
       `UPDATE crm_companies SET 
         name = $1, razao_social = $2, nome_fantasia = $3, cnpj = $4, inscricao_estadual = $5, inscricao_municipal = $6,
         porte = $7, cnae = $8, email = $9, phone = $10, website = $11, 
         address = $12, city = $13, state = $14, zip_code = $15, notes = $16, more_info = $17,
-        segment_id = $18, custom_fields = COALESCE($19::jsonb, custom_fields), owner_id = $20, group_id = $21, updated_at = NOW()
+        segment_id = $18, custom_fields = COALESCE($19::jsonb, custom_fields), owner_id = $20, group_id = $21, updated_at = NOW(),
+        internal_code = CASE WHEN $24::boolean THEN $25 ELSE internal_code END
        WHERE id = $22 AND organization_id = $23 RETURNING *`,
       [name, razao_social || null, nome_fantasia || null, cnpj, inscricao_estadual || null, inscricao_municipal || null,
        porte || null, cnae || null, email, phone, website, address, city, state, zip_code, notes, more_info || null, segment_id || null,
-       custom_fields && typeof custom_fields === 'object' ? JSON.stringify(custom_fields) : null, owner_id || null, group_id || null, req.params.id, org.organization_id]
+       custom_fields && typeof custom_fields === 'object' ? JSON.stringify(custom_fields) : null, owner_id || null, group_id || null, req.params.id, org.organization_id,
+       internal_code !== undefined, cleanInternalCode(internal_code)]
     );
+    if (result.rows[0]) await linkContactsByCnpj(org.organization_id, [cnpj]).catch((e) => logError('[companies] link by cnpj', e));
     res.json(result.rows[0]);
   } catch (error) {
     console.error('Error updating company:', error);
@@ -1051,6 +1058,7 @@ router.post('/companies/import', async (req, res) => {
       organizationId: org.organization_id,
       userId: req.userId,
     });
+    await linkContactsByCnpj(org.organization_id, companies.map((c) => c?.cnpj)).catch((e) => logError('[companies] link by cnpj', e));
     res.json({ success: true, ...result });
   } catch (error) {
     console.error('Error importing companies:', error);
@@ -1101,7 +1109,8 @@ router.get('/deals', async (req, res) => {
        LEFT JOIN users u ON u.id = d.owner_id
        LEFT JOIN crm_stages s ON s.id = d.stage_id
        WHERE d.organization_id = $1 
-         AND (d.title ILIKE $2 OR c.name ILIKE $2)
+         AND (d.title ILIKE $2 OR c.name ILIKE $2 OR c.cnpj ILIKE $2 OR c.internal_code ILIKE $2
+              OR ${customFieldsMatch('d.custom_fields', '$2')} OR ${customFieldsMatch('c.custom_fields', '$2')})
          ${visibilityFilter}
        ORDER BY d.updated_at DESC
        LIMIT 20`,
@@ -1205,8 +1214,12 @@ router.get('/funnels/:funnelId/deals', async (req, res) => {
       params.push(req.userId);
     }
 
+    // search_extra: o que a busca do Kanban também olha (CNPJ, código interno e campos adicionais
+    // do card, da empresa e do contato da Carteira que virou a negociação)
     const baseSql = `SELECT d.*, 
         c.name as company_name,
+        COALESCE(NULLIF(c.internal_code, ''), px.internal_code) as internal_code,
+        concat_ws(' ', c.cnpj, c.internal_code, px.internal_code, ${customFieldsText('d.custom_fields')}, ${customFieldsText('c.custom_fields')}, px.extra) as search_extra,
         u.name as owner_name,
         s.name as stage_name,
         s.color as stage_color,
@@ -1240,6 +1253,10 @@ router.get('/funnels/:funnelId/deals', async (req, res) => {
        LEFT JOIN users u ON u.id = d.owner_id
        LEFT JOIN crm_stages s ON s.id = d.stage_id
        LEFT JOIN crm_user_groups g ON g.id = d.group_id
+       LEFT JOIN LATERAL (
+         SELECT p.internal_code, concat_ws(' ', p.cnpj, ${customFieldsText('p.custom_fields')}) AS extra
+           FROM crm_prospects p WHERE p.converted_deal_id = d.id LIMIT 1
+       ) px ON true
        WHERE d.funnel_id = $1 AND d.organization_id = $2${visibilityFilter}`;
 
     let result;
@@ -1276,7 +1293,7 @@ router.get('/deals/:id', async (req, res) => {
 
     const deal = await query(
       `SELECT d.*, 
-        c.name as company_name, c.cnpj, c.email as company_email, c.phone as company_phone,
+        c.name as company_name, c.cnpj, c.internal_code, c.email as company_email, c.phone as company_phone,
         u.name as owner_name,
         f.name as funnel_name,
         s.name as stage_name,
@@ -3619,6 +3636,8 @@ router.post('/prospects', async (req, res) => {
     if (!name || !phone) {
       return res.status(400).json({ error: 'Name and phone are required' });
     }
+    const cnpj = normalizeCnpj(req.body.cnpj);
+    if (!cnpj && String(req.body.cnpj || '').trim()) return res.status(400).json({ error: 'CNPJ inválido. Confira os 14 números' });
     const carteiraId = await resolveCarteira(org, req.body.carteira_id);
     if (carteiraId === undefined) return res.status(400).json({ error: 'Carteira não encontrada' });
 
@@ -3643,8 +3662,8 @@ router.post('/prospects', async (req, res) => {
     }
 
     const result = await query(
-      `INSERT INTO crm_prospects (organization_id, name, phone, source, city, state, address, zip_code, is_company, created_by, responsible_user_id, carteira_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11)
+      `INSERT INTO crm_prospects (organization_id, name, phone, source, city, state, address, zip_code, is_company, created_by, responsible_user_id, carteira_id, cnpj, company_name, internal_code)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12, $13, $14)
        RETURNING *`,
       [
         org.organization_id, 
@@ -3655,12 +3674,19 @@ router.post('/prospects', async (req, res) => {
         state?.trim() || null,
         address?.trim() || null,
         zip_code?.trim() || null,
-        is_company === true,
+        is_company === true || !!cnpj,
         req.userId,
-        carteiraId
+        carteiraId,
+        cnpj || null,
+        String(req.body.company_name || '').trim().slice(0, 255) || null,
+        cleanInternalCode(req.body.internal_code)
       ]
     );
-    res.status(201).json({ ...result.rows[0], other_carteiras: existing.rows.map((r) => r.carteira_name) });
+    // Já liga à empresa cadastrada com o mesmo CNPJ (ou, sem CNPJ, com o mesmo telefone ou nome)
+    const created = result.rows[0];
+    await linkContactsToCompanies(org.organization_id, { prospectId: created.id }).catch((e) => logError('[prospects] link company', e));
+    const linked = (await query(`SELECT c.id, c.name FROM crm_prospects p JOIN crm_companies c ON c.id = p.company_id WHERE p.id = $1`, [created.id])).rows[0];
+    res.status(201).json({ ...created, company_id: linked?.id || null, linked_company_name: linked?.name || null, other_carteiras: existing.rows.map((r) => r.carteira_name) });
   } catch (error) {
     console.error('Error creating prospect:', error);
     res.status(500).json({ error: error.message });
@@ -3725,6 +3751,7 @@ router.post('/prospects/bulk', async (req, res) => {
       if (!p?.name || !p.phone) continue;
       const cnpj = normalizeCnpj(p.cnpj);
       const segmentId = segmentOf(p);
+      const code = cleanInternalCode(p.internal_code);
 
       let normalizedPhone = p.phone.replace(/\D/g, '').replace(/^0+/, '');
       if (normalizedPhone.length <= 11) {
@@ -3733,12 +3760,13 @@ router.post('/prospects/bulk', async (req, res) => {
 
       if (existingPhones.has(normalizedPhone) || existingPhones.has('k:' + keyOf(normalizedPhone))) {
         duplicates++;
-        // Contato repetido: completa só o que falta (CNPJ, empresa e segmento)
-        if (cnpj || segmentId || p.company_name) {
+        // Contato repetido: completa só o que falta (CNPJ, código interno, empresa e segmento)
+        if (cnpj || code || segmentId || p.company_name) {
           await query(
-            `UPDATE crm_prospects SET cnpj = COALESCE(cnpj, $3), company_name = COALESCE(NULLIF(company_name, ''), $4), segment_id = COALESCE(segment_id, $5)
+            `UPDATE crm_prospects SET cnpj = COALESCE(cnpj, $3), company_name = COALESCE(NULLIF(company_name, ''), $4), segment_id = COALESCE(segment_id, $5),
+                    internal_code = COALESCE(NULLIF(internal_code, ''), $6)
               WHERE carteira_id = $1 AND (phone = $2 OR phone_key = ${phoneKeySql('$2::text')})`,
-            [carteiraId, normalizedPhone, cnpj || null, txt(p.company_name, 255), segmentId]
+            [carteiraId, normalizedPhone, cnpj || null, txt(p.company_name, 255), segmentId, code]
           );
         }
         continue;
@@ -3746,7 +3774,7 @@ router.post('/prospects/bulk', async (req, res) => {
 
       // Extract custom fields (everything except reserved keys)
       const customFields = {};
-      const reservedKeys = ['name', 'phone', 'source', 'city', 'state', 'address', 'zip_code', 'is_company', 'cnpj', 'company_name', 'email', 'segment_id', 'segment_name', 'new_company'];
+      const reservedKeys = ['name', 'phone', 'source', 'city', 'state', 'address', 'zip_code', 'is_company', 'cnpj', 'company_name', 'email', 'segment_id', 'segment_name', 'new_company', 'internal_code'];
       Object.keys(p).forEach(key => {
         if (!reservedKeys.includes(key) && p[key]) {
           customFields[key] = p[key];
@@ -3755,8 +3783,8 @@ router.post('/prospects/bulk', async (req, res) => {
 
       try {
         await query(
-          `INSERT INTO crm_prospects (organization_id, name, phone, source, city, state, address, zip_code, is_company, custom_fields, created_by, carteira_id, cnpj, company_name, email, segment_id)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
+          `INSERT INTO crm_prospects (organization_id, name, phone, source, city, state, address, zip_code, is_company, custom_fields, created_by, carteira_id, cnpj, company_name, email, segment_id, internal_code)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
           [
             org.organization_id, 
             p.name.trim(), 
@@ -3773,7 +3801,8 @@ router.post('/prospects/bulk', async (req, res) => {
             cnpj || String(p.cnpj || '').replace(/\D/g, '').slice(0, 14) || null,
             txt(p.company_name, 255),
             txt(p.email, 255),
-            segmentId
+            segmentId,
+            code
           ]
         );
         existingPhones.add(normalizedPhone);
@@ -3796,7 +3825,7 @@ router.post('/prospects/bulk', async (req, res) => {
         .filter((p) => p?.name && p.phone && p.new_company !== false && normalizeCnpj(p.cnpj))
         .map((p) => ({
           name: txt(p.company_name, 255) || txt(p.name, 255), rename: !!txt(p.company_name, 255), cnpj: normalizeCnpj(p.cnpj),
-          phone: p.phone, email: p.email, city: p.city, state: p.state, address: p.address, zip_code: p.zip_code, segment_id: segmentOf(p),
+          phone: p.phone, email: p.email, city: p.city, state: p.state, address: p.address, zip_code: p.zip_code, segment_id: segmentOf(p), internal_code: cleanInternalCode(p.internal_code),
         }));
       if (rows.length) {
         const onExisting = ['overwrite', 'keep'].includes(req.body.existing_companies) ? req.body.existing_companies : 'update';
@@ -3956,18 +3985,21 @@ router.post('/prospects/:id/convert', async (req, res) => {
     const shouldCreateCompany = create_company === true || (prospect.is_company && !company_id);
     if (shouldCreateCompany) {
       const companyNameToUse = company_name?.trim() || prospect.name;
+      // Mesmo CNPJ vale mais que o mesmo nome
       const existingCompany = await query(
-        `SELECT id FROM crm_companies WHERE organization_id = $1 AND name = $2 LIMIT 1`,
-        [org.organization_id, companyNameToUse]
+        `SELECT id FROM crm_companies WHERE organization_id = $1
+            AND (name = $2 OR ($3::text <> '' AND regexp_replace(COALESCE(cnpj, ''), '[^0-9]', '', 'g') = $3::text))
+          ORDER BY (regexp_replace(COALESCE(cnpj, ''), '[^0-9]', '', 'g') = $3::text) DESC, created_at LIMIT 1`,
+        [org.organization_id, companyNameToUse, normalizeCnpj(prospect.cnpj)]
       );
       if (existingCompany.rows[0]?.id) {
         company_id = existingCompany.rows[0].id;
       } else {
         const companyResult = await query(
-          `INSERT INTO crm_companies (organization_id, name, phone, city, state, address, zip_code, created_by, segment_id)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+          `INSERT INTO crm_companies (organization_id, name, phone, city, state, address, zip_code, created_by, segment_id, cnpj, internal_code)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
            RETURNING id`,
-          [org.organization_id, companyNameToUse, prospect.phone, prospect.city, prospect.state, prospect.address, prospect.zip_code, req.userId, prospect.segment_id || null]
+          [org.organization_id, companyNameToUse, prospect.phone, prospect.city, prospect.state, prospect.address, prospect.zip_code, req.userId, prospect.segment_id || null, normalizeCnpj(prospect.cnpj) || null, prospect.internal_code || null]
         );
         company_id = companyResult.rows[0].id;
       }
@@ -4066,18 +4098,21 @@ router.post('/prospects/bulk-convert', async (req, res) => {
         let companyId = prospect.company_id || null;
         const shouldCreateCompany = !companyId && (create_companies === true || prospect.is_company);
         if (shouldCreateCompany) {
+          // Mesmo CNPJ vale mais que o mesmo nome
           const existingCompany = await query(
-            `SELECT id FROM crm_companies WHERE organization_id = $1 AND name = $2 LIMIT 1`,
-            [org.organization_id, prospect.name]
+            `SELECT id FROM crm_companies WHERE organization_id = $1
+                AND (name = $2 OR ($3::text <> '' AND regexp_replace(COALESCE(cnpj, ''), '[^0-9]', '', 'g') = $3::text))
+              ORDER BY (regexp_replace(COALESCE(cnpj, ''), '[^0-9]', '', 'g') = $3::text) DESC, created_at LIMIT 1`,
+            [org.organization_id, prospect.name, normalizeCnpj(prospect.cnpj)]
           );
           if (existingCompany.rows[0]?.id) {
             companyId = existingCompany.rows[0].id;
           } else {
             const companyResult = await query(
-              `INSERT INTO crm_companies (organization_id, name, phone, city, state, address, zip_code, created_by, segment_id)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+              `INSERT INTO crm_companies (organization_id, name, phone, city, state, address, zip_code, created_by, segment_id, cnpj, internal_code)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                RETURNING id`,
-              [org.organization_id, prospect.name, prospect.phone, prospect.city, prospect.state, prospect.address, prospect.zip_code, req.userId, prospect.segment_id || null]
+              [org.organization_id, prospect.name, prospect.phone, prospect.city, prospect.state, prospect.address, prospect.zip_code, req.userId, prospect.segment_id || null, normalizeCnpj(prospect.cnpj) || null, prospect.internal_code || null]
             );
             companyId = companyResult.rows[0].id;
             companies_created++;

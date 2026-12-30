@@ -19,6 +19,7 @@ import {
 } from "@/hooks/use-carteira";
 import { formatCnpj, formatNextAction, formatPhone, fromLocalInput, toLocalInput, TEMPERATURES } from "./carteira-utils";
 import { CarteiraChip } from "./CarteiraBadges";
+import { CnpjCompanyHint, EditableRow, useExtraFields } from "./ProspectFields";
 
 interface Props {
   prospectId: string | null;
@@ -81,7 +82,8 @@ export function ProspectDetailSheet({ prospectId, onOpenChange, onRegisterContac
 
   const canEdit = !!data?.can_edit && p?.status !== "convertido";
   const save = (body: Record<string, unknown>) => p && update.mutateAsync({ id: p.id, ...body });
-  const [cnpjInput, setCnpjInput] = useState<string | null>(null);
+  const extraFields = useExtraFields();
+  const extras = p ? extraFields(p) : [];
 
   const changeStatus = async (s: ProspectStatus) => {
     if (s === "sem_interesse" && !p?.lost_reason) {
@@ -119,40 +121,55 @@ export function ProspectDetailSheet({ prospectId, onOpenChange, onRegisterContac
             </SheetHeader>
 
             <div className="space-y-1 rounded-lg border p-3 text-sm">
-              <div className="flex items-center gap-2">
-                <span className="w-16 shrink-0 text-xs text-muted-foreground">CNPJ</span>
-                {cnpjInput === null ? (
-                  <>
-                    <span className="flex-1">{p.cnpj ? formatCnpj(p.cnpj) : <span className="text-muted-foreground">Não informado</span>}</span>
-                    <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => setCnpjInput(p.cnpj || "")}>{p.cnpj ? "Alterar" : "Informar"}</Button>
-                  </>
-                ) : (
-                  <>
-                    <Input className="h-8 flex-1" inputMode="numeric" autoFocus value={cnpjInput} onChange={(e) => setCnpjInput(e.target.value)} placeholder="00.000.000/0000-00" />
-                    <Button size="sm" className="h-8" disabled={update.isPending} onClick={async () => { try { await save({ cnpj: cnpjInput }); setCnpjInput(null); } catch { /* erro já avisado */ } }}>Salvar</Button>
-                    <Button size="sm" variant="ghost" className="h-8" onClick={() => setCnpjInput(null)}>Cancelar</Button>
-                  </>
-                )}
-              </div>
+              <EditableRow
+                key={`cnpj-${p.id}`} label="CNPJ" value={p.cnpj} shown={p.cnpj ? formatCnpj(p.cnpj) : null} placeholder="00.000.000/0000-00" numeric
+                saving={update.isPending} onSave={(cnpj) => save({ cnpj })} hint={(v) => <CnpjCompanyHint cnpj={v} />}
+              />
+              <EditableRow
+                key={`code-${p.id}`} label="Cód. interno" value={p.internal_code} shown={p.internal_code || (p.company_internal_code ? `${p.company_internal_code} (da empresa)` : null)}
+                placeholder="Ex.: 1052" saving={update.isPending} onSave={(internal_code) => save({ internal_code })}
+              />
               {p.linked_company_name && (
                 <div className="flex items-center gap-2">
-                  <span className="w-16 shrink-0 text-xs text-muted-foreground">Empresa</span>
+                  <span className="w-20 shrink-0 text-xs text-muted-foreground">Empresa</span>
                   <span className="inline-flex items-center gap-1"><Building2 className="h-3.5 w-3.5" />{p.linked_company_name}</span>
                 </div>
               )}
               {p.segment_name && (
                 <div className="flex items-center gap-2">
-                  <span className="w-16 shrink-0 text-xs text-muted-foreground">Segmento</span>
+                  <span className="w-20 shrink-0 text-xs text-muted-foreground">Segmento</span>
                   <span className="rounded px-1.5 py-0.5 text-[11px] font-medium text-white" style={{ background: p.segment_color || "#6366f1" }}>{p.segment_name}</span>
                 </div>
               )}
               {(p.city || p.state) && (
                 <div className="flex items-center gap-2">
-                  <span className="w-16 shrink-0 text-xs text-muted-foreground">Região</span>
+                  <span className="w-20 shrink-0 text-xs text-muted-foreground">Região</span>
                   <span>{[p.city, p.state].filter(Boolean).join(" / ")}</span>
                 </div>
               )}
+              {([["E-mail", p.email], ["Endereço", p.address], ["CEP", p.zip_code]] as const).map(([label, value]) => value && (
+                <div key={label} className="flex items-start gap-2">
+                  <span className="w-20 shrink-0 pt-0.5 text-xs text-muted-foreground">{label}</span>
+                  <span className="min-w-0 break-words">{value}</span>
+                </div>
+              ))}
             </div>
+
+            {extras.length > 0 && (
+              <div className="space-y-2 rounded-lg border p-3 text-sm" data-testid="dados-importados">
+                <p className="font-medium">Campos adicionais</p>
+                <dl className="grid gap-x-4 gap-y-2 sm:grid-cols-2">
+                  {extras.map((e) => (
+                    <div key={e.key} className="min-w-0">
+                      <dt className="text-xs text-muted-foreground">{e.label}</dt>
+                      <dd className="whitespace-pre-wrap break-words">
+                        {/^https?:\/\//i.test(e.value) ? <a href={e.value} target="_blank" rel="noreferrer" className="text-primary underline">{e.value}</a> : e.value}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+              </div>
+            )}
 
             <div className="flex flex-wrap gap-2">
               <Button size="sm" variant="outline" onClick={openChat}>

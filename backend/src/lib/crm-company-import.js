@@ -10,7 +10,7 @@ import { logError } from '../logger.js';
 // Limites das colunas de crm_companies
 const FIELDS = {
   name: 255, cnpj: 20, email: 255, phone: 50, website: 500, address: 5000, city: 100, state: 50, notes: 10000,
-  razao_social: 255, nome_fantasia: 255, zip_code: 20,
+  razao_social: 255, nome_fantasia: 255, zip_code: 20, internal_code: 60,
 };
 const MAX_EXTRA_KEYS = 80;
 

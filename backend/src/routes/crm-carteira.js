@@ -8,6 +8,8 @@ import {
 } from '../lib/prospect-carteira.js';
 import { enrollProspects, getCadenceOptions } from '../lib/prospect-cadence.js';
 import { linkContactsToCompanies } from '../lib/prospect-company-link.js';
+import { normalizeCnpj } from '../lib/crm-company-import.js';
+import { cleanInternalCode, customFieldsMatch } from '../lib/crm-search.js';
 
 // Carteira do SDR: contatos que ainda não viraram negociação
 const router = express.Router();
@@ -32,11 +34,13 @@ const BUCKETS = {
 
 /**
  * CNPJ e empresa dos contatos da carteira:
- * - contatos antigos com CNPJ só nos campos extras ganham a coluna cnpj;
+ * - contatos antigos com CNPJ ou código interno só nos campos extras ganham a coluna própria;
  * - o contato é ligado à empresa cadastrada por CNPJ, telefone ou nome (segmento, histórico).
  * Roda uma vez por organização a cada início do servidor, e de novo depois de importar.
  */
 const linkedOrgs = new Set();
+// "codigo_interno", "Código Interno", "cod. interno"
+const CODE_KEY = '^c[oó]d(igo)?[._ ]*intern[oa]$';
 export async function linkProspectCompanies(orgId, { force = false } = {}) {
   if (!force && linkedOrgs.has(orgId)) return;
   linkedOrgs.add(orgId);
@@ -44,6 +48,12 @@ export async function linkProspectCompanies(orgId, { force = false } = {}) {
     `UPDATE crm_prospects p SET cnpj = left(regexp_replace((SELECT value FROM jsonb_each_text(p.custom_fields) WHERE key ILIKE '%cnpj%' AND value ~ '[0-9]' LIMIT 1), '[^0-9]', '', 'g'), 14)
       WHERE p.organization_id = $1 AND p.cnpj IS NULL AND jsonb_typeof(p.custom_fields) = 'object'
         AND EXISTS (SELECT 1 FROM jsonb_each_text(p.custom_fields) WHERE key ILIKE '%cnpj%' AND value ~ '[0-9]')`,
+    [orgId]
+  );
+  await query(
+    `UPDATE crm_prospects p SET internal_code = left(btrim((SELECT value FROM jsonb_each_text(p.custom_fields) WHERE key ~* '${CODE_KEY}' AND btrim(value) <> '' LIMIT 1)), 60)
+      WHERE p.organization_id = $1 AND p.internal_code IS NULL AND jsonb_typeof(p.custom_fields) = 'object'
+        AND EXISTS (SELECT 1 FROM jsonb_each_text(p.custom_fields) WHERE key ~* '${CODE_KEY}' AND btrim(value) <> '')`,
     [orgId]
   );
   await linkContactsToCompanies(orgId);
@@ -73,12 +83,16 @@ function carteiraVisibility(org, userId, params) {
            OR EXISTS (SELECT 1 FROM crm_carteira_members m WHERE m.carteira_id = c.id AND m.user_id = ${u}))))`;
 }
 
-/** Filtros comuns (carteira, responsável, situação, busca, origem) */
-function buildFilter(org, userId, q) {
+/** Filtros comuns (carteira, responsável, situação, busca, origem). "ids": contatos que a busca já achou */
+function buildFilter(org, userId, q, ids = null) {
   const params = [org.organization_id];
   const where = ['p.organization_id = $1'];
   const vis = carteiraVisibility(org, userId, params);
   if (vis) where.push(vis);
+  if (ids) {
+    params.push(ids);
+    where.push(`p.id = ANY($${params.length}::uuid[])`);
+  }
   if (UUID_RE.test(q.carteira || '')) {
     params.push(q.carteira);
     where.push('p.carteira_id = $' + params.length);
@@ -119,6 +133,16 @@ function buildFilter(org, userId, q) {
     params.push(`%${String(q.cnpj).replace(/\D/g, '')}%`);
     where.push(`p.cnpj LIKE $${params.length}`);
   }
+  if (q.code && String(q.code).trim()) {
+    params.push(like(q.code));
+    const i = params.length;
+    where.push(`(p.internal_code ILIKE $${i} OR p.company_id IN (SELECT id FROM crm_companies WHERE organization_id = $1 AND internal_code ILIKE $${i}))`);
+  }
+  // Campo importado da planilha (ou recebido pelo formulário) que contém o texto
+  if (q.field && q.field_value && String(q.field_value).trim()) {
+    params.push(String(q.field).slice(0, 200), like(q.field_value));
+    where.push(`p.custom_fields ->> $${params.length - 1}::text ILIKE $${params.length}`);
+  }
   if (q.segment === 'none') {
     where.push(`COALESCE((SELECT sc.segment_id FROM crm_companies sc WHERE sc.id = p.company_id), p.segment_id) IS NULL`);
   } else if (UUID_RE.test(q.segment || '')) {
@@ -143,13 +167,18 @@ function buildFilter(org, userId, q) {
       params.push(`%${digits}%`);
       phoneCond = ` OR p.phone LIKE $${params.length} OR p.cnpj LIKE $${params.length}`;
     }
-    where.push(`(p.name ILIKE $${i} OR p.company_name ILIKE $${i} OR p.source ILIKE $${i} OR p.email ILIKE $${i}${phoneCond})`);
+    where.push(`(p.name ILIKE $${i} OR p.company_name ILIKE $${i} OR p.source ILIKE $${i} OR p.email ILIKE $${i} OR p.city ILIKE $${i}${phoneCond}
+      OR p.internal_code ILIKE $${i}
+      OR p.company_id IN (SELECT id FROM crm_companies WHERE organization_id = $1 AND (name ILIKE $${i} OR internal_code ILIKE $${i}))
+${term.length >= 2 ? `
+      OR ${customFieldsMatch('p.custom_fields', '$' + i)}` : ''})`);
   }
   return { params, where };
 }
 
 const SELECT_FIELDS = `
   p.id, p.name, p.phone, p.email, p.company_name, p.source, p.city, p.state, p.is_company,
+  p.address, p.zip_code, p.internal_code, comp.internal_code AS company_internal_code,
   p.cnpj, p.company_id, comp.name AS linked_company_name, seg.id AS segment_id, seg.name AS segment_name, seg.color AS segment_color,
   p.status, p.temperature, p.next_action_at, p.next_action_note, p.attempts,
   p.last_contact_at, p.last_reply_at, p.lost_reason, p.status_changed_at,
@@ -183,6 +212,8 @@ const JOINS = `
     LIMIT 1
   ) cad ON true`;
 
+const MAX_SEARCH_IDS = 5000;
+
 // Lista da carteira, com contagem por situação e pelos grupos do "Meu dia"
 router.get('/', async (req, res) => {
   try {
@@ -191,11 +222,22 @@ router.get('/', async (req, res) => {
     await syncProspectConversations(org.organization_id).catch((e) => console.error('[carteira] sync:', e.message));
     await linkProspectCompanies(org.organization_id).catch((e) => console.error('[carteira] link companies:', e.message));
 
-    const { params, where } = buildFilter(org, req.userId, req.query);
+    // A busca olha todos os campos e é a parte pesada: acha os contatos uma vez só e reaproveita nas contagens e na página
+    let filters = req.query;
+    let ids = null;
+    if (String(req.query.search || '').trim()) {
+      const f = buildFilter(org, req.userId, { ...req.query, status: undefined });
+      const hit = await query(`SELECT p.id FROM crm_prospects p WHERE ${f.where.join(' AND ')} LIMIT ${MAX_SEARCH_IDS + 1}`, f.params);
+      if (hit.rows.length <= MAX_SEARCH_IDS) {
+        ids = hit.rows.map((r) => r.id);
+        filters = { status: req.query.status };
+      }
+    }
+    const { params, where } = buildFilter(org, req.userId, filters, ids);
     const baseWhere = where.join(' AND ');
 
     // Contagens por situação ignoram o filtro de situação, para os chips mostrarem o total de cada uma
-    const noStatus = buildFilter(org, req.userId, { ...req.query, status: undefined });
+    const noStatus = buildFilter(org, req.userId, { ...filters, status: undefined }, ids);
     const counts = await query(
       `SELECT p.status, COUNT(*)::int AS n FROM crm_prospects p WHERE ${noStatus.where.join(' AND ')} GROUP BY p.status`,
       noStatus.params
@@ -259,6 +301,32 @@ async function getProspect(orgId, id) {
 function canWork(org, userId, prospect) {
   return isManager(org.role) || !prospect.responsible_user_id || prospect.responsible_user_id === userId;
 }
+
+// Campos extras que os contatos têm (importação, formulários), para filtrar e mostrar com o nome certo
+const fieldsCache = new Map();
+router.get('/campos', async (req, res) => {
+  try {
+    const org = await loadOrg(req, res);
+    if (!org) return;
+    const orgId = org.organization_id;
+    const cached = fieldsCache.get(orgId);
+    if (cached && Date.now() - cached.at < 60000) return res.json(cached.fields);
+    const r = await query(
+      `SELECT k.key, COALESCE(NULLIF(btrim(f.field_label), ''), k.key) AS label
+         FROM (SELECT DISTINCT e.key FROM crm_prospects p
+                CROSS JOIN LATERAL jsonb_each(CASE WHEN jsonb_typeof(p.custom_fields) = 'object' THEN p.custom_fields ELSE '{}'::jsonb END) e
+                WHERE p.organization_id = $1 AND jsonb_typeof(e.value) IN ('string', 'number', 'boolean')) k
+         LEFT JOIN LATERAL (SELECT field_label FROM crm_prospect_fields WHERE organization_id = $1 AND field_key = k.key LIMIT 1) f ON true
+        ORDER BY lower(COALESCE(NULLIF(btrim(f.field_label), ''), k.key)) LIMIT 300`,
+      [orgId]
+    );
+    fieldsCache.set(orgId, { at: Date.now(), fields: r.rows });
+    res.json(r.rows);
+  } catch (error) {
+    console.error('[carteira] campos:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
 
 // Cadências (sequências) e conexões disponíveis para a carteira
 router.get('/opcoes-cadencia', async (req, res) => {
@@ -491,13 +559,13 @@ router.post('/mover', async (req, res) => {
         const ins = await query(
           `INSERT INTO crm_prospects
              (organization_id, carteira_id, name, phone, email, company_name, source, city, state, address, zip_code,
-              is_company, custom_fields, created_by, responsible_user_id, segment_id)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+              is_company, custom_fields, created_by, responsible_user_id, segment_id, cnpj, company_id, internal_code)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
            ON CONFLICT (carteira_id, phone) DO NOTHING
            RETURNING id`,
           [org.organization_id, target, p.name, p.phone, p.email, p.company_name, p.source, p.city, p.state,
            p.address, p.zip_code, p.is_company, JSON.stringify(p.custom_fields || {}), req.userId,
-           isManager(org.role) ? null : req.userId, p.segment_id || null]
+           isManager(org.role) ? null : req.userId, p.segment_id || null, p.cnpj, p.company_id, p.internal_code]
         );
         if (!ins.rows[0]) { alreadyThere++; continue; }
         await logProspectActivity({
@@ -806,13 +874,17 @@ router.patch('/:id', async (req, res) => {
         add(`${field} = ?`, b[field]?.toString().trim() || null);
       }
     }
+    if (b.internal_code !== undefined) add('internal_code = ?', cleanInternalCode(b.internal_code));
     if (b.cnpj !== undefined) {
-      const cnpj = String(b.cnpj || '').replace(/\D/g, '');
-      if (cnpj && cnpj.length !== 14) return res.status(400).json({ error: 'CNPJ precisa ter 14 números' });
+      const cnpj = normalizeCnpj(b.cnpj);
+      if (!cnpj && String(b.cnpj || '').trim()) return res.status(400).json({ error: 'CNPJ inválido. Confira os 14 números' });
       add('cnpj = ?', cnpj || null);
-      // Liga de novo à empresa com esse CNPJ
+      // Liga à empresa com esse CNPJ. Sem nenhuma, só continua na empresa atual se ela não tiver outro CNPJ
       params.push(org.organization_id, cnpj || '-');
-      sets.push(`company_id = (SELECT c.id FROM crm_companies c WHERE c.organization_id = $${params.length - 1} AND regexp_replace(COALESCE(c.cnpj, ''), '[^0-9]', '', 'g') = $${params.length} LIMIT 1)`);
+      const key = `regexp_replace(COALESCE(c.cnpj, ''), '[^0-9]', '', 'g')`;
+      sets.push(`company_id = COALESCE(
+        (SELECT c.id FROM crm_companies c WHERE c.organization_id = $${params.length - 1} AND ${key} = $${params.length} ORDER BY c.created_at LIMIT 1),
+        (SELECT c.id FROM crm_companies c WHERE c.id = crm_prospects.company_id AND ${key} = ''))`);
     }
 
     let newOwnerName = null;

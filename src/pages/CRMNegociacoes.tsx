@@ -223,7 +223,12 @@ export default function CRMNegociacoes() {
                    (cleanSearch !== '' && cleanPhone.includes(cleanSearch));
           });
 
-          return matchesTitle || matchesCompany || matchesContactName || matchesPhone;
+          // CNPJ, código interno e campos adicionais do card, da empresa e do contato
+          const extra = (d.search_extra || "").toLowerCase();
+          const matchesExtra = extra.includes(lowerSearch.trim())
+            || (cleanSearch.length >= 8 && /^[\d\s./-]+$/.test(lowerSearch) && extra.replace(/(\d)[./-](?=\d)/g, "$1").includes(cleanSearch));
+
+          return matchesTitle || matchesCompany || matchesContactName || matchesPhone || matchesExtra;
         });
       }
       
@@ -422,7 +427,7 @@ export default function CRMNegociacoes() {
               <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
               <Input
                 type="search"
-                placeholder="Pesquisar negociações..."
+                placeholder="Nome, telefone, CNPJ, código ou campo adicional"
                 className="pl-9 w-full h-10"
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}

@@ -99,6 +99,7 @@ export default function CRMEmpresas() {
       "Razão Social": company.razao_social || "",
       "Nome Fantasia": company.nome_fantasia || "",
       "CNPJ": company.cnpj || "",
+      "Código interno": company.internal_code || "",
       "Inscrição Estadual": company.inscricao_estadual || "",
       "Inscrição Municipal": company.inscricao_municipal || "",
       "Porte": company.porte || "",
@@ -153,7 +154,7 @@ export default function CRMEmpresas() {
           <div className="relative">
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
             <Input
-              placeholder="Buscar empresas..."
+              placeholder="Nome, CNPJ, código ou campo adicional"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               className="pl-10"
@@ -246,6 +247,7 @@ export default function CRMEmpresas() {
                           </div>
                           <div className="min-w-0">
                             <p className="font-medium truncate">{company.name}</p>
+                            {company.internal_code && <p className="truncate text-xs text-muted-foreground">Cód. {company.internal_code}</p>}
                             {company.city && (
                               <p className="text-sm text-muted-foreground truncate">
                                 {company.city}{company.state ? `, ${company.state}` : ""}

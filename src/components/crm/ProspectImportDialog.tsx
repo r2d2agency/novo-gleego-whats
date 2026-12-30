@@ -38,11 +38,12 @@ const fmt = (n: number) => n.toLocaleString("pt-BR");
 const plural = (n: number, one: string, many: string) => `${fmt(n)} ${n === 1 ? one : many}`;
 
 /** Campos do sistema e os nomes de coluna que cada um reconhece (o primeiro é o preferido) */
-const FIELDS = [
+const FIELDS: { key: string; label: string; aliases: string[]; /** Só com o nome igualzinho */ exact?: string[] }[] = [
   { key: "name", label: "Nome do contato", aliases: ["nome", "nome do contato", "contato", "nome completo", "cliente", "nome do cliente", "name", "responsavel"] },
   { key: "phone", label: "Telefone", aliases: ["telefone", "whatsapp", "celular", "fone", "phone", "mobile", "tel", "numero"] },
   { key: "company_name", label: "Empresa", aliases: ["empresa", "nome da empresa", "nome fantasia", "razao social", "fantasia", "company"] },
   { key: "cnpj", label: "CNPJ", aliases: ["cnpj", "cpf/cnpj", "cnpj/cpf", "documento"] },
+  { key: "internal_code", label: "Código interno", exact: ["codigo", "cod", "cod."], aliases: ["codigo interno", "cod interno", "cod. interno", "codigo do cliente", "cod cliente", "cod. cliente"] },
   { key: "segment", label: "Segmento", aliases: ["segmento", "categoria", "setor", "ramo", "ramo de atividade", "nicho", "area de atuacao", "segment"] },
   { key: "email", label: "E-mail", aliases: ["email", "e-mail", "correio eletronico", "mail"] },
   { key: "source", label: "Origem", aliases: ["origem", "fonte", "canal", "campanha", "source"] },
@@ -67,6 +68,7 @@ function detectColumns(headers: string[], custom: { field_key: string; field_lab
     const h = plain(header);
     if (!h) return;
     for (const f of FIELDS) {
+      if (f.exact?.includes(h)) options.push({ col, field: f.key, score: 260 });
       f.aliases.forEach((alias, i) => {
         const score = h === alias ? 300 : h.startsWith(`${alias} `) ? 200 : alias.length >= 4 && h.includes(alias) ? 100 : 0;
         if (score) options.push({ col, field: f.key, score: score - i });

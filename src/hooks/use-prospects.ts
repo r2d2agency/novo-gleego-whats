@@ -27,9 +27,12 @@ interface CreateProspectData {
   zip_code?: string;
   is_company?: boolean;
   carteira_id?: string;
+  cnpj?: string;
+  company_name?: string;
+  internal_code?: string;
 }
 
-async function createProspect(data: CreateProspectData): Promise<Prospect & { other_carteiras?: string[] }> {
+async function createProspect(data: CreateProspectData): Promise<Prospect & { other_carteiras?: string[]; linked_company_name?: string | null }> {
   const res = await fetch(`${API_URL}/api/crm/prospects`, {
     method: "POST",
     headers: {
@@ -145,7 +148,7 @@ export function useProspects() {
       if (data.other_carteiras?.length) {
         toast.info(`Contato criado. Ele também está na carteira ${data.other_carteiras.join(", ")}`);
       } else {
-        toast.success("Contato criado");
+        toast.success(data.linked_company_name ? `Contato criado e ligado à empresa ${data.linked_company_name}` : "Contato criado");
       }
     },
     onError: (err: Error) => {

@@ -1119,6 +1119,7 @@ ON CONFLICT (key) DO NOTHING;
 // ============================================
 const step11Indexes = `
 CREATE INDEX IF NOT EXISTS idx_crm_prospects_org_created ON crm_prospects(organization_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_crm_prospects_converted_deal ON crm_prospects(converted_deal_id) WHERE converted_deal_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_connections_user_id ON connections(user_id);
 CREATE INDEX IF NOT EXISTS idx_connections_org ON connections(organization_id);
 CREATE INDEX IF NOT EXISTS idx_contact_lists_user_id ON contact_lists(user_id);
@@ -4453,6 +4454,9 @@ const migrationSteps = [
     -- CNPJ do contato e a empresa cadastrada com o mesmo CNPJ (para segmento e histórico)
     ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS cnpj VARCHAR(20);
     ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS company_id UUID REFERENCES crm_companies(id) ON DELETE SET NULL;
+    -- Código do cliente no sistema da empresa (ERP, planilha)
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS internal_code VARCHAR(60);
+    ALTER TABLE crm_companies ADD COLUMN IF NOT EXISTS internal_code VARCHAR(60);
     -- Segmento do próprio contato: vale enquanto ele não tem empresa com segmento
     ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS segment_id UUID REFERENCES crm_segments(id) ON DELETE SET NULL;
     CREATE INDEX IF NOT EXISTS idx_crm_prospects_company ON crm_prospects(company_id);
