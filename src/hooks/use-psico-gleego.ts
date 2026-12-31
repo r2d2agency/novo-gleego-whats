@@ -57,10 +57,11 @@ export function usePsicoConnection(agentId?: string) {
   return { status, connect, disconnect, saveTemplate };
 }
 
-export function usePsicoAgenda(day: string, enabled: boolean) {
+/** Agenda de um dia ou, com lastDay, de um período. */
+export function usePsicoAgenda(day: string, enabled: boolean, lastDay = day) {
   return useQuery({
-    queryKey: ["psico-gleego-agenda", day],
-    queryFn: () => api<{ consultas: PsicoAppointment[] }>(`/api/psico-gleego/me/agenda?inicio=${day}&fim=${day}`),
+    queryKey: ["psico-gleego-agenda", day, lastDay],
+    queryFn: () => api<{ consultas: PsicoAppointment[] }>(`/api/psico-gleego/me/agenda?inicio=${day}&fim=${lastDay}`),
     enabled,
     refetchInterval: 60000,
   });
