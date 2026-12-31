@@ -185,6 +185,7 @@ async function processMessageInternal({
       // If paused_until has expired, clear it
       if (session.paused_until && new Date(session.paused_until) <= new Date()) {
         await query(`UPDATE ai_agent_sessions SET paused_until = NULL WHERE id = $1`, [session.id]);
+        await importHumanStretch(session.id, conversationId, messageContent, messageType);
       }
     }
 
@@ -226,6 +227,12 @@ async function processMessageInternal({
         conversationId,
         contactPhone,
       });
+
+      // Alguém da equipe está conversando pelo celular: a IA não entra no meio
+      if (await phoneReplyActive(conversationId, agent)) {
+        logInfo('ai_agent_processor.phone_reply_active', { conversationId, agentId: agent.id });
+        return { handled: false, reason: 'paused' };
+      }
 
       preloadedAgent = agent;
       // Create a new session
@@ -533,6 +540,13 @@ async function processMessageInternal({
       return await answerAsNextAgent({ session, connection, contactPhone, contactName, organizationId });
     }
 
+    // 11.97 Alguém da equipe respondeu enquanto a IA preparava a resposta: não fala por cima
+    if (await humanInControl(session.id)) {
+      logInfo('ai_agent_processor.reply_dropped_human_answered', { sessionId: session.id, conversationId });
+      await updateAgentStats(agent.id, result.tokensUsed || 0, responseTime, toolCallsExecuted);
+      return { handled: false, reason: 'paused' };
+    }
+
     // 12. Save assistant message
     await saveAgentMessage(session.id, 'assistant', responseText, result.tokensUsed || 0, toolCallsExecuted);
 
@@ -731,6 +745,56 @@ async function saveAgentMessage(sessionId, role, content, totalTokens, toolCalls
      VALUES ($1, $2, $3, $4, $5)`,
     [sessionId, role, content, totalTokens || 0, toolCalls ? JSON.stringify(toolCalls) : null]
   );
+}
+
+/** Alguém da equipe assumiu ou acabou de responder nesta conversa? */
+async function humanInControl(sessionId) {
+  const r = await query(
+    `SELECT 1 FROM ai_agent_sessions
+      WHERE id = $1 AND is_active = true AND (human_takeover = true OR paused_until > NOW())`,
+    [sessionId]
+  );
+  return r.rows.length > 0;
+}
+
+async function phoneReplyActive(conversationId, agent) {
+  const seconds = parseInt(agent.takeover_timeout_seconds, 10) || 300;
+  const r = await query(
+    `SELECT 1 FROM conversations WHERE id = $1 AND phone_reply_at > NOW() - ($2 || ' seconds')::interval`,
+    [conversationId, String(seconds)]
+  );
+  return r.rows.length > 0;
+}
+
+/**
+ * A IA voltou depois de uma pausa: conta a ela o que a equipe e o cliente falaram nesse tempo,
+ * para não perguntar de novo nem contrariar o que foi combinado.
+ */
+async function importHumanStretch(sessionId, conversationId, currentContent, currentType) {
+  try {
+    const r = await query(
+      `SELECT content, from_me FROM chat_messages
+        WHERE conversation_id = $1
+          AND created_at > COALESCE((SELECT MAX(created_at) FROM ai_agent_messages WHERE session_id = $2), NOW())
+          AND COALESCE(content, '') <> '' AND COALESCE(is_deleted, false) = false
+          AND message_type IS DISTINCT FROM 'system'
+          AND ai_agent_name IS NULL AND sender_name IS DISTINCT FROM 'Agente IA'
+        ORDER BY created_at DESC LIMIT 30`,
+      [conversationId, sessionId]
+    );
+    const rows = r.rows;
+    // A mensagem que está sendo respondida agora é gravada logo depois: não repete
+    if (currentType !== 'text') {
+      if (rows[0] && !rows[0].from_me) rows.shift();
+    } else {
+      while (rows[0] && !rows[0].from_me && String(currentContent || '').includes(rows[0].content)) rows.shift();
+    }
+    for (const m of rows.reverse()) {
+      await saveAgentMessage(sessionId, m.from_me ? 'assistant' : 'user', m.content, 0);
+    }
+  } catch (err) {
+    logError('ai_agent_processor.import_human_stretch_error', err);
+  }
 }
 
 async function getSessionHistory(sessionId, contextWindow) {
@@ -1090,6 +1154,11 @@ async function sendAgentMessage(connection, contactPhone, text, sessionId, maxRe
     const baseDelay = i === 0 ? 800 : 2000;
     const typingDelay = Math.min(3500, baseDelay + Math.min(2000, chunk.length * 25));
     await sleep(typingDelay);
+
+    if (await humanInControl(sessionId)) {
+      if (conversationId) setLocalTypingStatus(conversationId, false);
+      return { success: false, error: 'human_in_control' };
+    }
 
     lastResult = await sendSingleAgentMessage(connection, contactPhone, chunk, sessionId, maxRetries);
 
@@ -2624,6 +2693,18 @@ export async function pauseSessionForHumanReply(conversationId, cooldownSeconds 
 }
 
 /**
+ * Alguém da equipe respondeu pelo WhatsApp do celular: mesma pausa de quando responde pelo chat.
+ * @param {boolean} confirmed - a UAZAPI confirmou que a mensagem não saiu pela API; só então a
+ *   pausa vale também para conversas em que a IA ainda não entrou.
+ */
+export async function pauseForPhoneReply(conversationId, { confirmed = false } = {}) {
+  if (confirmed) {
+    await query(`UPDATE conversations SET phone_reply_at = NOW() WHERE id = $1`, [conversationId]);
+  }
+  return pauseSessionForHumanReply(conversationId);
+}
+
+/**
  * Enable/disable human takeover for a conversation's AI agent session.
  * When enabled, the AI completely stops responding until re-enabled.
  */
@@ -2640,7 +2721,8 @@ export async function setHumanTakeover(conversationId, enabled, userId) {
   } else {
     const result = await query(
       `UPDATE ai_agent_sessions 
-       SET human_takeover = false, human_takeover_by = NULL, human_takeover_at = NULL
+       SET human_takeover = false, human_takeover_by = NULL, human_takeover_at = NULL,
+           paused_until = NOW() -- pausa já vencida: na próxima mensagem a IA lê o que foi conversado
        WHERE conversation_id = $1 AND is_active = true RETURNING id, agent_id`,
       [conversationId]
     );

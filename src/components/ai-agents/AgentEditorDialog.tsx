@@ -899,7 +899,7 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
                   {/* Takeover Timeout */}
                   <div className="border-t pt-4 space-y-4">
                     <div className="grid gap-2">
-                      <Label>Takeover (Assumir Controle) - {formData.takeover_timeout_seconds} segundos</Label>
+                      <Label>Takeover (Assumir Controle) - {formData.takeover_timeout_seconds < 60 ? `${formData.takeover_timeout_seconds} segundos` : `${String(formData.takeover_timeout_seconds / 60).replace('.', ',')} min`}</Label>
                       <Slider
                         value={[formData.takeover_timeout_seconds]}
                         onValueChange={([value]) => setFormData(prev => ({ ...prev, takeover_timeout_seconds: value }))}
@@ -908,7 +908,9 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
                         step={30}
                       />
                       <p className="text-xs text-muted-foreground">
-                        Quando você responde pelo WhatsApp, o agente pausa por este tempo
+                        Quando alguém da equipe responde pelo chat ou pelo WhatsApp do celular (UAZAPI), o agente pausa
+                        por este tempo nessa conversa. Cada mensagem recomeça a contagem. Para ele não voltar sozinho,
+                        use o botão Assumir no chat.
                       </p>
                     </div>
                   </div>

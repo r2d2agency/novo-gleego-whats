@@ -78,6 +78,29 @@ function buildHeaders({ token, admintoken } = {}) {
   return h;
 }
 
+// Envios recentes feitos pelo próprio Gleego (IA, chat, fluxo, disparo...). O aviso deles volta pelo
+// webhook como "enviado por mim": serve para não confundir com mensagem digitada no celular.
+const recentApiSends = [];
+const API_SEND_WINDOW_MS = 180000;
+const phoneTail = (value) => String(value || '').split('@')[0].replace(/\D/g, '').slice(-8);
+const plainText = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+
+function rememberApiSend(path, body) {
+  if (!path.startsWith('/send/') || !body || typeof body !== 'object') return;
+  const now = Date.now();
+  while (recentApiSends.length && now - recentApiSends[0].at > API_SEND_WINDOW_MS) recentApiSends.shift();
+  recentApiSends.push({ at: now, phone: phoneTail(body.number), text: path === '/send/text' ? plainText(body.text) : null });
+}
+
+/** O Gleego enviou esta mensagem há pouco? (mídia e botões: basta ser para o mesmo número) */
+export function wasSentByGleego(phone, content, messageType) {
+  const tail = phoneTail(phone);
+  const text = plainText(content);
+  const now = Date.now();
+  return recentApiSends.some((s) => s.phone === tail && now - s.at <= API_SEND_WINDOW_MS
+    && (s.text === null || (messageType === 'text' && s.text === text)));
+}
+
 async function uazapiFetch(baseUrl, path, { method = 'GET', body, token, admintoken, timeout = DEFAULT_TIMEOUT } = {}) {
   const normalizedBase = normalizeBaseUrl(baseUrl);
   if (!normalizedBase) {
@@ -88,6 +111,7 @@ async function uazapiFetch(baseUrl, path, { method = 'GET', body, token, adminto
       error: 'UAZAPI base URL ausente',
     };
   }
+  rememberApiSend(path, body);
   const url = `${normalizedBase}${path}`;
   const opts = {
     method,

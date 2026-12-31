@@ -2677,6 +2677,8 @@ ALTER TABLE ai_agent_sessions ADD COLUMN IF NOT EXISTS followup_at TIMESTAMP WIT
 -- Conversa transferida pela IA para um humano: a IA fica em silêncio nela até o atendimento
 -- ser finalizado ou a IA ser religada à mão na conversa.
 ALTER TABLE conversations ADD COLUMN IF NOT EXISTS ai_handoff_hold BOOLEAN DEFAULT false;
+-- Última vez que alguém da equipe escreveu nesta conversa pelo WhatsApp do celular
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS phone_reply_at TIMESTAMP WITH TIME ZONE;
 -- Assinar as mensagens da IA com o nome do agente (*Nome* na primeira linha)
 ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS sign_messages BOOLEAN DEFAULT false;
 -- Dias e horários do agente em cada conexão (mode = 'scheduled'), no horário de Brasília
