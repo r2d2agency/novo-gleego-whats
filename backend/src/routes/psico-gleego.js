@@ -4,7 +4,7 @@ import { authenticate } from '../middleware/auth.js';
 import { query } from '../db.js';
 import { logError } from '../logger.js';
 import {
-  PsicoError, callPsico, deleteConnection, describeConnection, getConnection, saveConnection, saveReminderTemplate,
+  PsicoError, callPsico, deleteConnection, describeConnection, getConnection, saveConnection, saveMessageTemplate,
 } from '../lib/psico-gleego.js';
 
 const router = Router();
@@ -46,7 +46,7 @@ for (const [path, ownerOf] of [['/agents/:agentId', agentOwner], ['/me', userOwn
 
 router.put('/agents/:agentId/modelo', handle(async (req, org) => {
   const owner = await agentOwner(req, org);
-  await saveReminderTemplate(org, owner.agentId, req.body?.template);
+  await saveMessageTemplate(org, owner.agentId, req.body?.tipo, req.body?.template);
   return describeConnection(org, owner);
 }));
 

@@ -203,6 +203,7 @@ export function AgentTestChatDialog({ open, onOpenChange, agent }: AgentTestChat
                psico_minhas_consultas: `Buscaria as consultas de quem está na conversa (teste)`,
                psico_agendar: `Agendaria ${tc.arguments?.data} às ${tc.arguments?.hora} (teste, nada gravado)`,
                psico_remarcar: `Remarcaria para ${tc.arguments?.data} às ${tc.arguments?.hora} (teste, nada gravado)`,
+               psico_confirmar: `Marcaria a consulta como confirmada (teste, nada gravado)`,
                psico_cancelar: `Cancelaria a consulta (teste, nada gravado)`,
              };
             setMessages(prev => [...prev, {

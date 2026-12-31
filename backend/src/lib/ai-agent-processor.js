@@ -22,7 +22,7 @@ import {
   STALE_MINUTES, STEP_DONE, followupInstruction, isFollowupHour, isSkip, normalizeFollowup, stepMinutes,
 } from './agent-followup.js';
 import { getAgentAIConfig } from './ai-config.js';
-import { buildPsicoPrompt, buildPsicoTools, executePsicoTool, getAgentContext, isPsicoTool } from './psico-gleego.js';
+import { buildPsicoPrompt, buildPsicoTools, executePsicoTool, getAgentContext, getRecentNotices, isPsicoTool } from './psico-gleego.js';
 import {
   getSpecialists, buildSpecialistsPrompt, buildSpecialistTools, consultSpecialist, passToAgent, buildReceivedPrompt, PASS_TOOL,
 } from './specialist-agents.js';
@@ -1340,7 +1340,8 @@ LISTAS AUXILIARES: appbarber_professionals e appbarber_payment_types (tabelas lo
 NUNCA diga "não tem horário" sem ter (1) consultado o dia pedido e (2) tentado os próximos dias quando vier vazio.`;
   }
 
-  prompt += buildPsicoPrompt(await getAgentContext(agent));
+  const psicoContext = await getAgentContext(agent);
+  if (psicoContext) prompt += buildPsicoPrompt(psicoContext, await getRecentNotices(session?.conversation_id));
 
   // Add human-like WhatsApp communication style
   prompt += `\n\nIMPORTANTE - Estilo de comunicação:

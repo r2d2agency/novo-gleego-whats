@@ -2,6 +2,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import type { WelcomeMetaTemplate } from "@/hooks/use-crm-automation";
 
+export type PsicoTemplateKind = "lembrete" | "confirmacao";
+
 export interface PsicoStatus {
   connected: boolean;
   api_url?: string;
@@ -10,7 +12,7 @@ export interface PsicoStatus {
   agendas?: { id: string; nome: string }[];
   error?: string;
   sender?: { name: string; is_meta: boolean } | null;
-  reminder_template?: WelcomeMetaTemplate | null;
+  templates?: Record<PsicoTemplateKind, WelcomeMetaTemplate | null>;
 }
 
 export interface PsicoAppointment {
@@ -44,7 +46,7 @@ export function usePsicoConnection(agentId?: string) {
     onSuccess,
   });
   const saveTemplate = useMutation({
-    mutationFn: (template: WelcomeMetaTemplate | null) => api<PsicoStatus>(`${path}/modelo`, { method: "PUT", body: { template } }),
+    mutationFn: (body: { tipo: PsicoTemplateKind; template: WelcomeMetaTemplate | null }) => api<PsicoStatus>(`${path}/modelo`, { method: "PUT", body }),
     onSuccess,
   });
   return { status, connect, disconnect, saveTemplate };

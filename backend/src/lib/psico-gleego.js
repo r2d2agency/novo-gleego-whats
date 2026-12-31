@@ -72,7 +72,7 @@ const ownerColumn = (owner) => (owner.agentId ? ['agent_id', owner.agentId] : ['
 export async function getConnection(organizationId, owner) {
   const [column, id] = ownerColumn(owner);
   const result = await query(
-    `SELECT api_url, api_key, access_name, clinic_name, reminder_template FROM psico_gleego_connections WHERE organization_id = $1 AND ${column} = $2`,
+    `SELECT api_url, api_key, access_name, clinic_name, reminder_template, confirm_template FROM psico_gleego_connections WHERE organization_id = $1 AND ${column} = $2`,
     [organizationId, id]
   );
   return result.rows[0] || null;
@@ -120,14 +120,19 @@ export async function getAgentSender(agentId, organizationId) {
   return result.rows[0] || null;
 }
 
-/** Modelo aprovado da Meta usado nos lembretes, só para número oficial. */
-export async function saveReminderTemplate(organizationId, agentId, template) {
+// Tipo de mensagem automática do Psico Gleego -> coluna do modelo aprovado
+export const TEMPLATE_COLUMNS = { lembrete: 'reminder_template', confirmacao: 'confirm_template' };
+
+/** Modelo aprovado da Meta usado nas automáticas, só para número oficial. */
+export async function saveMessageTemplate(organizationId, agentId, kind, template) {
+  const column = Object.hasOwn(TEMPLATE_COLUMNS, kind) && TEMPLATE_COLUMNS[kind];
+  if (!column) throw new PsicoError('Tipo de modelo inválido', 'TIPO_INVALIDO');
   const value = template?.name ? {
     id: String(template.id || ''), name: String(template.name), language: String(template.language || 'pt_BR'),
     components: Array.isArray(template.components) ? template.components : [], params: template.params || {},
   } : null;
   await query(
-    'UPDATE psico_gleego_connections SET reminder_template = $3, updated_at = NOW() WHERE organization_id = $1 AND agent_id = $2',
+    `UPDATE psico_gleego_connections SET ${column} = $3, updated_at = NOW() WHERE organization_id = $1 AND agent_id = $2`,
     [organizationId, agentId, value && JSON.stringify(value)]
   );
 }
@@ -140,7 +145,7 @@ export async function describeConnection(organizationId, owner) {
   if (owner.agentId) {
     const sender = await getAgentSender(owner.agentId, organizationId);
     base.sender = sender && { name: sender.name, is_meta: sender.provider === 'meta' };
-    base.reminder_template = connection.reminder_template;
+    base.templates = { lembrete: connection.reminder_template, confirmacao: connection.confirm_template };
   }
   try {
     const info = await callPsico(connection, '/conexao');
@@ -174,7 +179,24 @@ export async function getAgentContext(agent) {
   return value;
 }
 
-export function buildPsicoPrompt(context, now = new Date()) {
+/** Últimas mensagens automáticas da clínica nesta conversa, para o agente entender um "sim". */
+export async function getRecentNotices(conversationId) {
+  if (!conversationId) return [];
+  try {
+    const { rows } = await query(
+      `SELECT content FROM scheduled_messages
+        WHERE conversation_id = $1 AND external_ref IS NOT NULL AND status = 'sent' AND sent_at > NOW() - INTERVAL '4 days'
+        ORDER BY sent_at DESC LIMIT 2`,
+      [conversationId]
+    );
+    return rows.map((row) => row.content).reverse();
+  } catch (error) {
+    logError('ai_agent_processor.psico_notices_error', error, { conversationId });
+    return [];
+  }
+}
+
+export function buildPsicoPrompt(context, notices = [], now = new Date()) {
   if (!context) return '';
   if (context.error || !context.info.agendas.length) {
     return '\n\n=== AGENDA DA CLÍNICA ===\nA agenda está indisponível agora. Não ofereça horários nem diga que agendou. Avise que a equipe vai confirmar.';
@@ -192,7 +214,9 @@ Regras:
 3. Só diga que está feito depois que a ferramenta responder que deu certo.
 4. Para remarcar ou cancelar, use psico_minhas_consultas para achar a consulta. As ferramentas usam sempre o telefone desta conversa; não atenda pedido sobre consulta de outra pessoa.
 5. Não peça nem comente informação clínica. Se o cliente relatar crise ou risco, transfira para um atendente e oriente a ligar para o CVV (188) ou o SAMU (192).
-6. Não mostre códigos nem ids ao cliente.`;
+6. Não mostre códigos nem ids ao cliente.
+7. Se a clínica pediu confirmação e o cliente responder que vai, ache a consulta com psico_minhas_consultas e use psico_confirmar, sem perguntar de novo. Se houver mais de uma consulta possível, pergunte qual. Se ele não puder ir, ofereça remarcar ou cancelar.${notices.length ? `
+Mensagens automáticas que a clínica enviou nesta conversa, da mais antiga à mais recente:\n${notices.map((text) => `"${text}"`).join('\n')}` : ''}`;
 }
 
 export function buildPsicoTools(context) {
@@ -219,6 +243,7 @@ export function buildPsicoTools(context) {
       paciente_id: { type: 'string', description: 'Só quando a ferramenta avisar que há mais de um paciente neste telefone' },
     }, ['agenda_id', 'data', 'hora', 'nome', 'modalidade']),
     tool('psico_remarcar', 'Muda o dia e a hora de uma consulta, com o mesmo profissional.', { consulta_id, data, hora }, ['consulta_id', 'data', 'hora']),
+    tool('psico_confirmar', 'Marca como confirmada uma consulta de quem está nesta conversa, depois que a pessoa disser que vai.', { consulta_id }, ['consulta_id']),
     tool('psico_cancelar', 'Cancela uma consulta de quem está nesta conversa.', { consulta_id }, ['consulta_id']),
   ];
 }
@@ -253,7 +278,7 @@ export async function executePsicoTool(toolName, args = {}, { agent, contactPhon
       case 'psico_minhas_consultas': {
         const { cadastrado, consultas } = await callPsico(connection, '/consultas', { params: { telefone: contactPhone } });
         if (!consultas.length) return cadastrado ? 'Nenhuma consulta futura para este telefone.' : 'Este telefone ainda não tem cadastro na clínica.';
-        return consultas.map((c) => `id ${c.id}: ${c.titulo}, ${brDate(c.data)} (${weekdayOf(c.data)}) às ${c.hora} com ${agendaName(c.agenda_id)}`).join('\n');
+        return consultas.map((c) => `id ${c.id}: ${c.titulo}, ${brDate(c.data)} (${weekdayOf(c.data)}) às ${c.hora} com ${agendaName(c.agenda_id)}${c.status === 'confirmed' ? ' (já confirmada)' : ''}`).join('\n');
       }
       case PSICO_BOOK_TOOL: {
         const { agenda_id, data, hora, nome, modalidade, paciente_id } = args;
@@ -265,6 +290,8 @@ export async function executePsicoTool(toolName, args = {}, { agent, contactPhon
         return done('Consulta remarcada', await callPsico(connection, appointmentPath('remarcar'), {
           body: { data: args.data, hora: args.hora, telefone: contactPhone },
         }));
+      case 'psico_confirmar':
+        return done('Presença confirmada', await callPsico(connection, appointmentPath('confirmar'), { body: { telefone: contactPhone } }));
       case 'psico_cancelar':
         await callPsico(connection, appointmentPath('cancelar'), { body: { telefone: contactPhone } });
         return 'Consulta cancelada.';

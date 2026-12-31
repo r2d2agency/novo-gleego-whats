@@ -7,7 +7,7 @@ import { query } from '../db.js';
 import { logError, logInfo } from '../logger.js';
 import { ensureContactConversation } from './crm-conversation.js';
 import { renderTemplate } from './crm-welcome-message.js';
-import { PSICO_CAPABILITY, callPsico, getAgentSender } from './psico-gleego.js';
+import { PSICO_CAPABILITY, TEMPLATE_COLUMNS, callPsico, getAgentSender } from './psico-gleego.js';
 
 const PARALLEL = 5;
 let running = false;
@@ -53,9 +53,12 @@ async function enqueue(connection, sender, message) {
 
   let template = null;
   if (await needsTemplate(sender, conversationId)) {
-    if (message.tipo !== 'lembrete') throw new Error('O número oficial da Meta só envia mensagem avulsa a quem falou com a clínica nas últimas 24 horas');
-    template = connection.reminder_template;
-    if (!template?.name) throw new Error('O número oficial da Meta precisa de um modelo aprovado para lembretes. Escolha no agente, no Whats Gleego');
+    if (message.tipo === 'avulsa') throw new Error('O número oficial da Meta só envia mensagem avulsa a quem falou com a clínica nas últimas 24 horas');
+    template = connection[TEMPLATE_COLUMNS[message.tipo]];
+    if (!template?.name) {
+      const kind = message.tipo === 'confirmacao' ? 'o pedido de confirmação' : 'o lembrete';
+      throw new Error(`O número oficial da Meta precisa de um modelo aprovado para ${kind}. Escolha no agente, no Whats Gleego`);
+    }
   }
   const params = template && Object.fromEntries(
     Object.entries(template.params || {}).map(([key, value]) => [key, renderTemplate(value, message.variaveis || {})])
@@ -96,7 +99,7 @@ export async function syncPsicoMessages() {
   running = true;
   try {
     const { rows } = await query(
-      `SELECT p.agent_id, p.organization_id, p.api_url, p.api_key, p.reminder_template
+      `SELECT p.agent_id, p.organization_id, p.api_url, p.api_key, p.reminder_template, p.confirm_template
          FROM psico_gleego_connections p JOIN ai_agents a ON a.id = p.agent_id
         WHERE $1 = ANY(a.capabilities::text[])`,
       [PSICO_CAPABILITY]
