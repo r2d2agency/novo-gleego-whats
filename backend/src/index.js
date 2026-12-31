@@ -85,6 +85,7 @@ import { initDatabase, initStatus, isTransientCode, createIndexes } from './init
 import { executeNotifications } from './scheduler.js';
 import { executeCampaignMessages } from './campaign-scheduler.js';
 import { executeScheduledMessages } from './scheduled-messages.js';
+import { syncPsicoMessages } from './lib/psico-messages.js';
 import { syncTodaysDueBoletos, checkPaymentStatusUpdates } from './asaas-auto-sync.js';
 import { executeCRMAutomations } from './crm-automation-scheduler.js';
 import { processEmailQueue } from './email-scheduler.js';
@@ -1350,6 +1351,17 @@ initDatabaseUntilReady().then(() => {
         await executeCampaignMessages();
       } catch (error) {
         console.error('📤 [CRON] Error executing campaign messages:', error);
+      }
+    }, {
+      timezone: 'America/Sao_Paulo'
+    });
+
+    // Mensagens agendadas no Psico Gleego entram na fila de envio
+    cron.schedule('* * * * *', async () => {
+      try {
+        await syncPsicoMessages();
+      } catch (error) {
+        console.error('📅 [CRON] Error syncing Psico Gleego messages:', error);
       }
     }, {
       timezone: 'America/Sao_Paulo'

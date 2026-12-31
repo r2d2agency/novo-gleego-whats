@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
+import type { WelcomeMetaTemplate } from "@/hooks/use-crm-automation";
 
 export interface PsicoStatus {
   connected: boolean;
@@ -8,6 +9,8 @@ export interface PsicoStatus {
   clinic_name?: string;
   agendas?: { id: string; nome: string }[];
   error?: string;
+  sender?: { name: string; is_meta: boolean } | null;
+  reminder_template?: WelcomeMetaTemplate | null;
 }
 
 export interface PsicoAppointment {
@@ -40,7 +43,11 @@ export function usePsicoConnection(agentId?: string) {
     mutationFn: () => api<PsicoStatus>(path, { method: "DELETE" }),
     onSuccess,
   });
-  return { status, connect, disconnect };
+  const saveTemplate = useMutation({
+    mutationFn: (template: WelcomeMetaTemplate | null) => api<PsicoStatus>(`${path}/modelo`, { method: "PUT", body: { template } }),
+    onSuccess,
+  });
+  return { status, connect, disconnect, saveTemplate };
 }
 
 export function usePsicoAgenda(day: string, enabled: boolean) {

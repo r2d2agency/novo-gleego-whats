@@ -4580,6 +4580,14 @@ const migrationSteps = [
     CREATE UNIQUE INDEX IF NOT EXISTS psico_gleego_connections_agent ON psico_gleego_connections(organization_id, agent_id) WHERE agent_id IS NOT NULL;
     CREATE UNIQUE INDEX IF NOT EXISTS psico_gleego_connections_user ON psico_gleego_connections(organization_id, user_id) WHERE user_id IS NOT NULL;
   `, critical: false },
+  { name: 'Mensagens do Psico Gleego', sql: `
+    ALTER TABLE psico_gleego_connections ADD COLUMN IF NOT EXISTS reminder_template JSONB;
+    ALTER TABLE scheduled_messages ADD COLUMN IF NOT EXISTS external_ref TEXT;
+    ALTER TABLE scheduled_messages ADD COLUMN IF NOT EXISTS external_agent_id UUID;
+    ALTER TABLE scheduled_messages ADD COLUMN IF NOT EXISTS external_reported_at TIMESTAMP WITH TIME ZONE;
+    CREATE UNIQUE INDEX IF NOT EXISTS scheduled_messages_external_ref ON scheduled_messages(external_ref) WHERE external_ref IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS scheduled_messages_external_pending ON scheduled_messages(external_agent_id) WHERE external_agent_id IS NOT NULL AND external_reported_at IS NULL;
+  `, critical: false },
   { name: 'Data fix: Thi-Gleego na Geral', sql: dataFixMoveThiGleego, critical: false },
 ];
 

@@ -72,7 +72,7 @@ const ownerColumn = (owner) => (owner.agentId ? ['agent_id', owner.agentId] : ['
 export async function getConnection(organizationId, owner) {
   const [column, id] = ownerColumn(owner);
   const result = await query(
-    `SELECT api_url, api_key, access_name, clinic_name FROM psico_gleego_connections WHERE organization_id = $1 AND ${column} = $2`,
+    `SELECT api_url, api_key, access_name, clinic_name, reminder_template FROM psico_gleego_connections WHERE organization_id = $1 AND ${column} = $2`,
     [organizationId, id]
   );
   return result.rows[0] || null;
@@ -108,11 +108,40 @@ export async function deleteConnection(organizationId, owner) {
   if (owner.agentId) contexts.delete(owner.agentId);
 }
 
+/** Número de WhatsApp por onde o agente atende e envia mensagens agendadas. */
+export async function getAgentSender(agentId, organizationId) {
+  const result = await query(
+    `SELECT c.id, c.name, c.provider FROM ai_agent_connections ac JOIN connections c ON c.id = ac.connection_id
+      WHERE ac.agent_id = $1 AND c.organization_id = $2 AND ac.is_active = true
+        AND COALESCE(c.provider, '') NOT IN ('messenger', 'instagram')
+      ORDER BY ac.priority DESC, ac.created_at LIMIT 1`,
+    [agentId, organizationId]
+  );
+  return result.rows[0] || null;
+}
+
+/** Modelo aprovado da Meta usado nos lembretes, só para número oficial. */
+export async function saveReminderTemplate(organizationId, agentId, template) {
+  const value = template?.name ? {
+    id: String(template.id || ''), name: String(template.name), language: String(template.language || 'pt_BR'),
+    components: Array.isArray(template.components) ? template.components : [], params: template.params || {},
+  } : null;
+  await query(
+    'UPDATE psico_gleego_connections SET reminder_template = $3, updated_at = NOW() WHERE organization_id = $1 AND agent_id = $2',
+    [organizationId, agentId, value && JSON.stringify(value)]
+  );
+}
+
 /** Situação da conexão para a tela, sem a chave. */
 export async function describeConnection(organizationId, owner) {
   const connection = await getConnection(organizationId, owner);
   if (!connection) return { connected: false };
   const base = { connected: true, api_url: connection.api_url, access_name: connection.access_name, clinic_name: connection.clinic_name };
+  if (owner.agentId) {
+    const sender = await getAgentSender(owner.agentId, organizationId);
+    base.sender = sender && { name: sender.name, is_meta: sender.provider === 'meta' };
+    base.reminder_template = connection.reminder_template;
+  }
   try {
     const info = await callPsico(connection, '/conexao');
     return { ...base, access_name: info.acesso, clinic_name: info.clinica, agendas: info.agendas };

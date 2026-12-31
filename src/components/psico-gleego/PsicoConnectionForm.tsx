@@ -4,7 +4,33 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { StageWelcomeTemplate, isWelcomeTemplateIncomplete } from "@/components/crm/StageWelcomeTemplate";
+import type { WelcomeMetaTemplate } from "@/hooks/use-crm-automation";
 import { usePsicoConnection } from "@/hooks/use-psico-gleego";
+
+/** Número oficial da Meta só envia lembrete com modelo aprovado. */
+function ReminderTemplate({ agentId, saved }: { agentId: string; saved?: WelcomeMetaTemplate | null }) {
+  const { saveTemplate } = usePsicoConnection(agentId);
+  const [template, setTemplate] = useState(saved || null);
+  return (
+    <div className="space-y-2 rounded-md border p-3">
+      <p className="text-sm font-medium">Modelo do lembrete de consulta</p>
+      <p className="text-xs text-muted-foreground">
+        Campos disponíveis: {"{primeiro_nome}, {nome}, {profissional}, {dia_semana}, {data}, {hora}, {clinica}"}
+      </p>
+      <StageWelcomeTemplate value={template} onChange={setTemplate} />
+      <Button
+        type="button" size="sm" disabled={saveTemplate.isPending || isWelcomeTemplateIncomplete(template)}
+        onClick={() => saveTemplate.mutate(template, {
+          onSuccess: () => toast.success("Modelo salvo"),
+          onError: (error: Error) => toast.error(error.message),
+        })}
+      >
+        Salvar modelo
+      </Button>
+    </div>
+  );
+}
 
 /** Conecta ou desconecta a agenda do Psico Gleego, do agente ou da pessoa logada. */
 export function PsicoConnectionForm({ agentId }: { agentId?: string }) {
@@ -17,7 +43,7 @@ export function PsicoConnectionForm({ agentId }: { agentId?: string }) {
   if (status.error) return <p className="text-sm text-destructive">{(status.error as Error).message}</p>;
 
   if (status.data?.connected) {
-    const { clinic_name, access_name, agendas = [], error } = status.data;
+    const { clinic_name, access_name, agendas = [], error, sender, reminder_template } = status.data;
     return (
       <div className="space-y-3">
         <div className="space-y-1 text-sm">
@@ -29,7 +55,15 @@ export function PsicoConnectionForm({ agentId }: { agentId?: string }) {
             ? <p className="text-destructive">{error}</p>
             : <p className="text-muted-foreground">Agendas liberadas: {agendas.map((a) => a.nome).join(", ") || "nenhuma"}</p>}
           <p className="text-xs text-muted-foreground">As agendas são escolhidas no Psico Gleego, na tela Whats Gleego.</p>
+          {agentId && (
+            <p className="text-xs text-muted-foreground">
+              {sender
+                ? `Mensagens agendadas no Psico Gleego saem pelo número ${sender.name}.`
+                : "Para enviar mensagens agendadas no Psico Gleego, ligue um número de WhatsApp a este agente."}
+            </p>
+          )}
         </div>
+        {agentId && sender?.is_meta && <ReminderTemplate agentId={agentId} saved={reminder_template} />}
         <Button type="button" variant="outline" size="sm" disabled={disconnect.isPending} onClick={() => disconnect.mutate(undefined, { onError: showError })}>
           Desconectar
         </Button>

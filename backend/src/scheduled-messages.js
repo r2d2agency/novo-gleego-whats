@@ -305,7 +305,8 @@ export async function executeScheduledMessages() {
       );
       const contactName = convInfo.rows[0]?.contact_name || convInfo.rows[0]?.contact_phone || 'Contato';
       
-      try {
+      // Mensagem de integração não tem remetente para avisar
+      if (msg.sender_id) try {
         await query(
           `INSERT INTO user_alerts (user_id, type, title, message, metadata)
            VALUES ($1, 'scheduled_message_sent', $2, $3, $4)`,

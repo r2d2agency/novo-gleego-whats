@@ -4,7 +4,7 @@ import { authenticate } from '../middleware/auth.js';
 import { query } from '../db.js';
 import { logError } from '../logger.js';
 import {
-  PsicoError, callPsico, deleteConnection, describeConnection, getConnection, saveConnection,
+  PsicoError, callPsico, deleteConnection, describeConnection, getConnection, saveConnection, saveReminderTemplate,
 } from '../lib/psico-gleego.js';
 
 const router = Router();
@@ -43,6 +43,12 @@ for (const [path, ownerOf] of [['/agents/:agentId', agentOwner], ['/me', userOwn
     return { connected: false };
   }));
 }
+
+router.put('/agents/:agentId/modelo', handle(async (req, org) => {
+  const owner = await agentOwner(req, org);
+  await saveReminderTemplate(org, owner.agentId, req.body?.template);
+  return describeConnection(org, owner);
+}));
 
 // Agenda da clínica no período, só das agendas liberadas para a pessoa
 router.get('/me/agenda', handle(async (req, org) => {
