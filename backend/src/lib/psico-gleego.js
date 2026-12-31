@@ -72,7 +72,7 @@ const ownerColumn = (owner) => (owner.agentId ? ['agent_id', owner.agentId] : ['
 export async function getConnection(organizationId, owner) {
   const [column, id] = ownerColumn(owner);
   const result = await query(
-    `SELECT api_url, api_key, access_name, clinic_name, reminder_template, confirm_template FROM psico_gleego_connections WHERE organization_id = $1 AND ${column} = $2`,
+    `SELECT api_url, api_key, access_name, clinic_name, reminder_template, confirm_template, charge_template FROM psico_gleego_connections WHERE organization_id = $1 AND ${column} = $2`,
     [organizationId, id]
   );
   return result.rows[0] || null;
@@ -121,7 +121,7 @@ export async function getAgentSender(agentId, organizationId) {
 }
 
 // Tipo de mensagem automática do Psico Gleego -> coluna do modelo aprovado
-export const TEMPLATE_COLUMNS = { lembrete: 'reminder_template', confirmacao: 'confirm_template' };
+export const TEMPLATE_COLUMNS = { lembrete: 'reminder_template', confirmacao: 'confirm_template', cobranca: 'charge_template' };
 
 /** Modelo aprovado da Meta usado nas automáticas, só para número oficial. */
 export async function saveMessageTemplate(organizationId, agentId, kind, template) {
@@ -149,7 +149,7 @@ export async function describeConnection(organizationId, owner) {
   if (owner.agentId) {
     const sender = await getAgentSender(owner.agentId, organizationId);
     base.sender = sender && { name: sender.name, is_meta: sender.provider === 'meta' };
-    base.templates = { lembrete: connection.reminder_template, confirmacao: connection.confirm_template };
+    base.templates = { lembrete: connection.reminder_template, confirmacao: connection.confirm_template, cobranca: connection.charge_template };
   }
   try {
     const info = await callPsico(connection, '/conexao');
@@ -220,8 +220,9 @@ Regras:
 5. Não peça nem comente informação clínica. Se o cliente relatar crise ou risco, transfira para um atendente e oriente a ligar para o CVV (188) ou o SAMU (192).
 6. Não mostre códigos nem ids ao cliente.
 7. Se a clínica pediu confirmação e o cliente responder que vai, ache a consulta com psico_minhas_consultas e use psico_confirmar, sem perguntar de novo. Se houver mais de uma consulta possível, pergunte qual. Se ele não puder ir, ofereça remarcar ou cancelar.
-8. A consulta é sempre do paciente cadastrado com este telefone. Se for para outra pessoa, não agende: transfira para um atendente.${info.pode_cadastrar ? '' : `
-9. Você só agenda para quem já é paciente cadastrado. Antes de oferecer horários, use psico_minhas_consultas para ver se o telefone tem cadastro. Se não tiver, pegue o nome completo e o melhor horário, diga que a equipe vai fazer o cadastro e transfira para um atendente. Se a pessoa disser que já é paciente, pode ter mudado de número: transfira também.`}${notices.length ? `
+8. A consulta é sempre do paciente cadastrado com este telefone. Se for para outra pessoa, não agende: transfira para um atendente.
+9. Sobre cobrança ou pagamento, inclusive resposta a uma cobrança da clínica: não confirme que o pagamento foi recebido, não informe valores nem chave Pix, e não negocie prazo, desconto ou parcelamento. Se o cliente disser que pagou, peça o comprovante. Depois transfira para um atendente.${info.pode_cadastrar ? '' : `
+10. Você só agenda para quem já é paciente cadastrado. Antes de oferecer horários, use psico_minhas_consultas para ver se o telefone tem cadastro. Se não tiver, pegue o nome completo e o melhor horário, diga que a equipe vai fazer o cadastro e transfira para um atendente. Se a pessoa disser que já é paciente, pode ter mudado de número: transfira também.`}${notices.length ? `
 Mensagens automáticas que a clínica enviou nesta conversa, da mais antiga à mais recente:\n${notices.map((text) => `"${text}"`).join('\n')}` : ''}`;
 }
 

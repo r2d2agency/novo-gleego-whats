@@ -11,7 +11,10 @@ import { usePsicoConnection, type PsicoTemplateKind } from "@/hooks/use-psico-gl
 const TEMPLATE_TITLE: Record<PsicoTemplateKind, string> = {
   lembrete: "Modelo do lembrete de consulta",
   confirmacao: "Modelo do pedido de confirmação",
+  cobranca: "Modelo da cobrança",
 };
+const SESSION_FIELDS = "{primeiro_nome}, {nome}, {profissional}, {dia_semana}, {data}, {hora}, {clinica}";
+const CHARGE_FIELDS = "{primeiro_nome}, {nome}, {valor}, {vencimento}, {pix}, {clinica}";
 
 /** Número oficial da Meta só envia mensagem automática com modelo aprovado. */
 function MessageTemplate({ agentId, kind, saved }: { agentId: string; kind: PsicoTemplateKind; saved?: WelcomeMetaTemplate | null }) {
@@ -21,7 +24,7 @@ function MessageTemplate({ agentId, kind, saved }: { agentId: string; kind: Psic
     <div className="space-y-2 rounded-md border p-3">
       <p className="text-sm font-medium">{TEMPLATE_TITLE[kind]}</p>
       <p className="text-xs text-muted-foreground">
-        Campos disponíveis: {"{primeiro_nome}, {nome}, {profissional}, {dia_semana}, {data}, {hora}, {clinica}"}
+        Campos disponíveis: {kind === "cobranca" ? CHARGE_FIELDS : SESSION_FIELDS}
       </p>
       <StageWelcomeTemplate value={template} onChange={setTemplate} />
       <Button
@@ -68,7 +71,7 @@ export function PsicoConnectionForm({ agentId }: { agentId?: string }) {
             </p>
           )}
         </div>
-        {agentId && sender?.is_meta && (["lembrete", "confirmacao"] as const).map((kind) => (
+        {agentId && sender?.is_meta && (["lembrete", "confirmacao", "cobranca"] as const).map((kind) => (
           <MessageTemplate key={kind} agentId={agentId} kind={kind} saved={templates?.[kind]} />
         ))}
         <Button type="button" variant="outline" size="sm" disabled={disconnect.isPending} onClick={() => disconnect.mutate(undefined, { onError: showError })}>

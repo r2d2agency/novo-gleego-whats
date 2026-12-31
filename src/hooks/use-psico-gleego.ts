@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import type { WelcomeMetaTemplate } from "@/hooks/use-crm-automation";
 
-export type PsicoTemplateKind = "lembrete" | "confirmacao";
+export type PsicoTemplateKind = "lembrete" | "confirmacao" | "cobranca";
 
 export interface PsicoStatus {
   connected: boolean;

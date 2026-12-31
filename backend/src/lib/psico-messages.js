@@ -10,6 +10,7 @@ import { renderTemplate } from './crm-welcome-message.js';
 import { PSICO_CAPABILITY, TEMPLATE_COLUMNS, callPsico, getAgentSender } from './psico-gleego.js';
 
 const PARALLEL = 5;
+const KIND_LABEL = { lembrete: 'o lembrete', confirmacao: 'o pedido de confirmação', cobranca: 'a cobrança' };
 let running = false;
 
 const report = (connection, resultados) => callPsico(connection, '/mensagens/resultados', { body: { resultados } });
@@ -56,8 +57,7 @@ async function enqueue(connection, sender, message) {
     if (message.tipo === 'avulsa') throw new Error('O número oficial da Meta só envia mensagem avulsa a quem falou com a clínica nas últimas 24 horas');
     template = connection[TEMPLATE_COLUMNS[message.tipo]];
     if (!template?.name) {
-      const kind = message.tipo === 'confirmacao' ? 'o pedido de confirmação' : 'o lembrete';
-      throw new Error(`O número oficial da Meta precisa de um modelo aprovado para ${kind}. Escolha no agente, no Whats Gleego`);
+      throw new Error(`O número oficial da Meta precisa de um modelo aprovado para ${KIND_LABEL[message.tipo] || 'esta mensagem'}. Escolha no agente, no Whats Gleego`);
     }
   }
   const params = template && Object.fromEntries(
@@ -99,7 +99,7 @@ export async function syncPsicoMessages() {
   running = true;
   try {
     const { rows } = await query(
-      `SELECT p.agent_id, p.organization_id, p.api_url, p.api_key, p.reminder_template, p.confirm_template
+      `SELECT p.agent_id, p.organization_id, p.api_url, p.api_key, p.reminder_template, p.confirm_template, p.charge_template
          FROM psico_gleego_connections p JOIN ai_agents a ON a.id = p.agent_id
         WHERE $1 = ANY(a.capabilities::text[])`,
       [PSICO_CAPABILITY]

@@ -4585,6 +4585,7 @@ const migrationSteps = [
   { name: 'Mensagens do Psico Gleego', sql: `
     ALTER TABLE psico_gleego_connections ADD COLUMN IF NOT EXISTS reminder_template JSONB;
     ALTER TABLE psico_gleego_connections ADD COLUMN IF NOT EXISTS confirm_template JSONB;
+    ALTER TABLE psico_gleego_connections ADD COLUMN IF NOT EXISTS charge_template JSONB;
     ALTER TABLE scheduled_messages ADD COLUMN IF NOT EXISTS external_ref TEXT;
     ALTER TABLE scheduled_messages ADD COLUMN IF NOT EXISTS external_agent_id UUID;
     ALTER TABLE scheduled_messages ADD COLUMN IF NOT EXISTS external_reported_at TIMESTAMP WITH TIME ZONE;
