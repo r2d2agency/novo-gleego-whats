@@ -3,6 +3,8 @@ import { Router } from 'express';
 import { authenticate } from '../middleware/auth.js';
 import { query } from '../db.js';
 import { logError } from '../logger.js';
+import { conversationNumber } from '../lib/chat-template.js';
+import { getUserConnections, getUserOrganization } from '../lib/user-connections.js';
 import {
   PsicoError, callPsico, deleteConnection, describeConnection, getConnection, saveConnection, saveMessageTemplate,
 } from '../lib/psico-gleego.js';
@@ -55,6 +57,67 @@ router.get('/me/agenda', handle(async (req, org) => {
   const connection = await getConnection(org, { userId: req.userId });
   if (!connection) throw new PsicoError('Agenda não conectada', 'NAO_CONECTADO');
   return callPsico(connection, '/agenda', { params: { inicio: String(req.query.inicio || ''), fim: String(req.query.fim || '') } });
+}));
+
+// Horários livres de uma agenda liberada para a pessoa
+router.get('/me/horarios', handle(async (req, org) => callPsico(await myConnection(req, org), '/horarios', {
+  params: { agenda_id: String(req.query.agenda_id || ''), data: String(req.query.data || '') },
+})));
+
+// ==================== AGENDA DENTRO DO CHAT ====================
+
+async function myConnection(req, org) {
+  const connection = await getConnection(org, { userId: req.userId });
+  if (!connection) throw new PsicoError('Agenda não conectada', 'NAO_CONECTADO');
+  return connection;
+}
+
+/** O telefone sai da conversa, e só de conversa que a pessoa acessa. */
+async function conversationPhone(req) {
+  const connectionIds = await getUserConnections(req.userId);
+  const { rows } = await query(
+    'SELECT contact_phone, remote_jid, is_group FROM conversations WHERE id::text = $1 AND connection_id = ANY($2)',
+    [req.params.conversationId, connectionIds]
+  );
+  if (!rows[0]) throw new PsicoError('Conversa não encontrada', 'NAO_ENCONTRADO');
+  const phone = !rows[0].is_group && conversationNumber(rows[0]);
+  if (!phone) throw new PsicoError('Esta conversa não tem um telefone para agendar', 'SEM_TELEFONE');
+  return phone;
+}
+
+/** Supervisor só acompanha: não altera a agenda. */
+async function requireEditor(req) {
+  if ((await getUserOrganization(req.userId))?.role === 'manager') {
+    throw new PsicoError('Seu perfil só permite ver', 'SEM_PERMISSAO');
+  }
+}
+
+router.get('/me/conversas/:conversationId', handle(async (req, org) => {
+  const connection = await myConnection(req, org);
+  return callPsico(connection, '/consultas', { params: { telefone: await conversationPhone(req) } });
+}));
+
+// Paciente cadastrado, pelo nome, nas agendas liberadas para a pessoa
+router.get('/me/pacientes', handle(async (req, org) => callPsico(await myConnection(req, org), '/pacientes', {
+  params: { busca: String(req.query.busca || '') },
+})));
+
+router.post('/me/conversas/:conversationId/consultas', handle(async (req, org) => {
+  await requireEditor(req);
+  const { agenda_id, data, hora, nome, modalidade, paciente_id, novo_paciente } = req.body || {};
+  return callPsico(await myConnection(req, org), '/consultas', {
+    body: { agenda_id, data, hora, nome, modalidade, paciente_id, novo_paciente, telefone: await conversationPhone(req) },
+  });
+}));
+
+router.post('/me/conversas/:conversationId/consultas/:id/:acao', handle(async (req, org) => {
+  const { id, acao } = req.params;
+  if (!['remarcar', 'cancelar', 'confirmar'].includes(acao)) throw new PsicoError('Ação inválida', 'NAO_ENCONTRADO');
+  await requireEditor(req);
+  const { data, hora } = req.body || {};
+  return callPsico(await myConnection(req, org), `/consultas/${encodeURIComponent(id)}/${acao}`, {
+    body: { data, hora, telefone: await conversationPhone(req) },
+  });
 }));
 
 export default router;

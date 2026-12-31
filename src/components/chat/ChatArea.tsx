@@ -114,6 +114,7 @@ import {
  import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
  import { format, isSameDay, parseISO } from "date-fns";
  import { ptBR } from "date-fns/locale";
+import { ChatAgendaButton } from "@/components/psico-gleego/ChatAgendaButton";
 import { exportConversationAsTxt, exportConversationAsPdf } from "@/lib/chat-export";
 import { Download } from "lucide-react";
 
@@ -1166,6 +1167,10 @@ export function ChatArea({
                 ))}
               </DropdownMenuContent>
             </DropdownMenu>
+          )}
+
+          {!conversation.is_group && (
+            <ChatAgendaButton key={conversation.id} conversationId={conversation.id} contactName={conversation.contact_name} readOnly={isViewOnly} className={cn(isMobile ? "h-7 w-7" : "h-8 w-8")} />
           )}
 
           {/* More options menu */}

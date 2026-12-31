@@ -140,7 +140,11 @@ export async function saveMessageTemplate(organizationId, agentId, kind, templat
 /** Situação da conexão para a tela, sem a chave. */
 export async function describeConnection(organizationId, owner) {
   const connection = await getConnection(organizationId, owner);
-  if (!connection) return { connected: false };
+  if (!connection) {
+    // Outra pessoa ou agente já conectou: vale oferecer a conexão nas telas.
+    const { rows } = await query('SELECT 1 FROM psico_gleego_connections WHERE organization_id = $1 LIMIT 1', [organizationId]);
+    return { connected: false, available: rows.length > 0 };
+  }
   const base = { connected: true, api_url: connection.api_url, access_name: connection.access_name, clinic_name: connection.clinic_name };
   if (owner.agentId) {
     const sender = await getAgentSender(owner.agentId, organizationId);
@@ -149,7 +153,7 @@ export async function describeConnection(organizationId, owner) {
   }
   try {
     const info = await callPsico(connection, '/conexao');
-    return { ...base, access_name: info.acesso, clinic_name: info.clinica, agendas: info.agendas };
+    return { ...base, access_name: info.acesso, clinic_name: info.clinica, agendas: info.agendas, can_book: info.pode_agendar === true, can_register: info.pode_cadastrar === true };
   } catch (error) {
     return { ...base, agendas: [], error: error.message };
   }
@@ -215,7 +219,9 @@ Regras:
 4. Para remarcar ou cancelar, use psico_minhas_consultas para achar a consulta. As ferramentas usam sempre o telefone desta conversa; não atenda pedido sobre consulta de outra pessoa.
 5. Não peça nem comente informação clínica. Se o cliente relatar crise ou risco, transfira para um atendente e oriente a ligar para o CVV (188) ou o SAMU (192).
 6. Não mostre códigos nem ids ao cliente.
-7. Se a clínica pediu confirmação e o cliente responder que vai, ache a consulta com psico_minhas_consultas e use psico_confirmar, sem perguntar de novo. Se houver mais de uma consulta possível, pergunte qual. Se ele não puder ir, ofereça remarcar ou cancelar.${notices.length ? `
+7. Se a clínica pediu confirmação e o cliente responder que vai, ache a consulta com psico_minhas_consultas e use psico_confirmar, sem perguntar de novo. Se houver mais de uma consulta possível, pergunte qual. Se ele não puder ir, ofereça remarcar ou cancelar.
+8. A consulta é sempre do paciente cadastrado com este telefone. Se for para outra pessoa, não agende: transfira para um atendente.${info.pode_cadastrar ? '' : `
+9. Você só agenda para quem já é paciente cadastrado. Antes de oferecer horários, use psico_minhas_consultas para ver se o telefone tem cadastro. Se não tiver, pegue o nome completo e o melhor horário, diga que a equipe vai fazer o cadastro e transfira para um atendente. Se a pessoa disser que já é paciente, pode ter mudado de número: transfira também.`}${notices.length ? `
 Mensagens automáticas que a clínica enviou nesta conversa, da mais antiga à mais recente:\n${notices.map((text) => `"${text}"`).join('\n')}` : ''}`;
 }
 
@@ -306,6 +312,9 @@ export async function executePsicoTool(toolName, args = {}, { agent, contactPhon
     }
     if (error.code === 'VARIOS_PACIENTES') {
       return `NÃO GRAVADO: há mais de um paciente neste telefone. Pergunte para quem é e repita com o paciente_id: ${(error.data.pacientes || []).map((p) => `${p.nome} = ${p.id}`).join('; ')}`;
+    }
+    if (error.code === 'PACIENTE_NAO_CADASTRADO') {
+      return 'NÃO GRAVADO: este telefone não tem cadastro na clínica. Pegue o nome completo, diga que a equipe vai fazer o cadastro e transfira para um atendente.';
     }
     return `NÃO GRAVADO: ${error.message}.`;
   }

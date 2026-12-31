@@ -8,6 +8,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Calendar } from "@/components/ui/calendar";
 import { TaskDialog } from "@/components/crm/TaskDialog";
 import { ClinicAgenda } from "@/components/psico-gleego/ClinicAgenda";
+import { usePsicoConnection } from "@/hooks/use-psico-gleego";
 import { useCRMTasks, useCRMTaskMutations, CRMTask } from "@/hooks/use-crm";
 import { useGoogleCalendarStatus, useGoogleCalendarEvents, GoogleCalendarEvent } from "@/hooks/use-google-calendar";
 import { 
@@ -49,7 +50,11 @@ type ViewMode = "month" | "week" | "day" | "clinic";
 
 export default function CRMAgenda() {
   const [currentDate, setCurrentDate] = useState(new Date());
-  const [viewMode, setViewMode] = useState<ViewMode>("month");
+  // Quem conectou a agenda da clínica já começa nela.
+  const { status: psico } = usePsicoConnection();
+  const [chosenView, setViewMode] = useState<ViewMode | null>(null);
+  const viewMode = chosenView ?? (psico.data?.connected ? "clinic" : "month");
+  const usesClinic = psico.data?.connected || psico.data?.available;
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingTask, setEditingTask] = useState<CRMTask | null>(null);
   const [selectedDate, setSelectedDate] = useState<Date | null>(null);
@@ -222,12 +227,19 @@ export default function CRMAgenda() {
       <div className="flex flex-col h-full">
         {/* Header */}
         <div className="flex flex-col gap-4 p-4 border-b">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-4">
               <h1 className="text-2xl font-bold">Agenda</h1>
               
+              {usesClinic && (
+                <div className="flex rounded-md border p-0.5" role="group" aria-label="Qual agenda mostrar">
+                  <Button size="sm" variant={viewMode === "clinic" ? "default" : "ghost"} aria-pressed={viewMode === "clinic"} onClick={() => setViewMode("clinic")}>Clínica</Button>
+                  <Button size="sm" variant={viewMode === "clinic" ? "ghost" : "default"} aria-pressed={viewMode !== "clinic"} onClick={() => viewMode === "clinic" && setViewMode("month")}>Compromissos</Button>
+                </div>
+              )}
+
               {/* View Mode */}
-              <Select value={viewMode} onValueChange={(v) => setViewMode(v as ViewMode)}>
+              {!(usesClinic && viewMode === "clinic") && <Select value={viewMode} onValueChange={(v) => setViewMode(v as ViewMode)}>
                 <SelectTrigger className="w-[130px]">
                   <SelectValue />
                 </SelectTrigger>
@@ -235,9 +247,9 @@ export default function CRMAgenda() {
                   <SelectItem value="month">Mês</SelectItem>
                   <SelectItem value="week">Semana</SelectItem>
                   <SelectItem value="day">Dia</SelectItem>
-                  <SelectItem value="clinic">Clínica</SelectItem>
+                  {!usesClinic && <SelectItem value="clinic">Clínica</SelectItem>}
                 </SelectContent>
-              </Select>
+              </Select>}
             </div>
 
             <div className="flex items-center gap-2">
