@@ -32,7 +32,7 @@ function claimsOnSend(userOrg, conversation) {
 // Quais conversas o usuário enxerga dentro das conexões dele. Usado na lista e
 // nos contadores das abas, para os números baterem com o que aparece.
 // O parâmetro de número `index` recebe o id do usuário; retorno vazio = sem restrição.
-async function getConversationVisibility(userId, userOrg, index) {
+export async function getConversationVisibility(userId, userOrg, index) {
   if (['owner', 'admin'].includes(userOrg?.role)) return '';
 
   if (userOrg) {
