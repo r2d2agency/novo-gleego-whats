@@ -41,6 +41,7 @@ import billingQueueRoutes from './routes/billing-queue.js';
 import transcribeRoutes from './routes/transcribe.js';
 import aiAgentsRoutes from './routes/ai-agents.js';
 import externalFormsRoutes from './routes/external-forms.js';
+import { processRecoveries } from './lib/form-recovery.js';
 import leadDistributionRoutes from './routes/lead-distribution.js';
 import leadWebhooksRoutes from './routes/lead-webhooks.js';
 import leadScoringRoutes from './routes/lead-scoring.js';
@@ -1574,6 +1575,15 @@ initDatabaseUntilReady().then(() => {
       }
     });
     console.log('🤖 AI agent inactivity checker started - checks every minute');
+
+    // Recuperação de leads: chama no WhatsApp quem não terminou o formulário
+    cron.schedule('* * * * *', async () => {
+      try {
+        await processRecoveries();
+      } catch (error) {
+        console.error('📝 [CRON] Error recovering form leads:', error.message);
+      }
+    });
 
     // Wait reply timeout checker - checks every minute
     cron.schedule('* * * * *', async () => {

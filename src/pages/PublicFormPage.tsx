@@ -11,7 +11,8 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Loader2, Send, CheckCircle2, AlertCircle, ArrowRight, ArrowLeft, Star, Plus, X, MessageCircle } from "lucide-react";
-import { getPublicForm, submitPublicForm, validatePublicPhone, ExternalForm, FormField } from "@/hooks/use-external-forms";
+import { fieldOptions, isChoice, pathAnswers, visibleFields } from "@/lib/form-logic";
+import { getPublicForm, resumePartialForm, savePartialForm, submitPublicForm, validatePublicPhone, ExternalForm, FormField } from "@/hooks/use-external-forms";
 
 declare global {
   interface Window {
@@ -19,6 +20,20 @@ declare global {
     gtag?: (...args: any[]) => void;
     dataLayer?: any[];
   }
+}
+
+// Liga o cadastro incompleto ao envio final, mesmo se a pessoa recarregar a página
+function partialToken(slug: string) {
+  const key = `gleego-form:${slug}`;
+  const created = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+  try {
+    const saved = sessionStorage.getItem(key);
+    if (saved) return saved;
+    sessionStorage.setItem(key, created);
+  } catch {
+    // navegador sem armazenamento: vale só para esta visita
+  }
+  return created;
 }
 
 interface ChatMessage {
@@ -100,6 +115,11 @@ export default function PublicFormPage() {
   const [redirectUrl, setRedirectUrl] = useState<string | null>(null);
   const [redirectCountdown, setRedirectCountdown] = useState<number | null>(null);
 
+  const tokenRef = useRef("");
+  // Respostas de quem voltou pelo link da mensagem de recuperação
+  const [savedAnswers, setSavedAnswers] = useState<Record<string, string>>({});
+  const lastPartialRef = useRef("");
+  const partialQueueRef = useRef<Promise<void>>(Promise.resolve());
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -181,6 +201,12 @@ export default function PublicFormPage() {
       return;
     }
     
+    const resumeToken = searchParams.get("c");
+    const answers = resumeToken ? await resumePartialForm(slug, resumeToken) : null;
+    if (resumeToken && answers) {
+      tokenRef.current = resumeToken;
+      setSavedAnswers(answers);
+    }
     setForm(result);
     setLoading(false);
 
@@ -461,17 +487,42 @@ export default function PublicFormPage() {
   const rawMode = String(form.display_mode || "typeform").trim().toLowerCase();
   const mode = ["typeform", "standard", "survey"].includes(rawMode) ? rawMode : "typeform";
 
+  const visitMeta = {
+    utm_source: searchParams.get("utm_source") || undefined,
+    utm_medium: searchParams.get("utm_medium") || undefined,
+    utm_campaign: searchParams.get("utm_campaign") || undefined,
+    referrer: document.referrer || undefined,
+  };
+
+  // Salva sozinho a partir do momento em que há um telefone válido; o servidor confere o nome
+  const savePartial = (answers: Record<string, string>) => {
+    if (!slug || !form.save_partial || submitted || submitting) return;
+    const data = Object.fromEntries(
+      (form.fields || [])
+        .filter((f) => answers[f.field_key]?.trim() && !validateField(answers[f.field_key], f))
+        .map((f) => [f.field_key, answers[f.field_key]]),
+    );
+    const hasPhone = (form.fields || []).some((f) => ["phone", "whatsapp"].includes(f.field_type) && data[f.field_key]);
+    const key = JSON.stringify(data);
+    if (!hasPhone || key === lastPartialRef.current) return;
+    lastPartialRef.current = key;
+    tokenRef.current = tokenRef.current || partialToken(slug);
+    const token = tokenRef.current;
+    partialQueueRef.current = partialQueueRef.current.then(() => savePartialForm(slug, token, data, visitMeta));
+  };
+
   const doSubmit = async (data: Record<string, string>, referrals?: { name: string; phone: string }[]) => {
     if (!slug) return null;
     setSubmitting(true);
     try {
+      // Espera o último salvamento automático para os dois não se cruzarem
+      await Promise.race([partialQueueRef.current, new Promise((resolve) => setTimeout(resolve, 3000))]);
       const result = await submitPublicForm(slug, data, {
-        utm_source: searchParams.get("utm_source") || undefined,
-        utm_medium: searchParams.get("utm_medium") || undefined,
-        utm_campaign: searchParams.get("utm_campaign") || undefined,
-        referrer: document.referrer || undefined,
+        ...visitMeta,
         referrals: referrals && referrals.length > 0 ? referrals : undefined,
+        partial_token: tokenRef.current || undefined,
       });
+      try { sessionStorage.removeItem(`gleego-form:${slug}`); } catch { /* sem armazenamento */ }
       setSubmitted(true);
       setThankYouMessage(result.thank_you_message || form.thank_you_message || "Obrigado!");
 
@@ -515,6 +566,8 @@ export default function PublicFormPage() {
         thankYouMessage={thankYouMessage}
         redirectCountdown={redirectCountdown}
         onSubmit={doSubmit}
+        onPartial={savePartial}
+        savedAnswers={savedAnswers}
         renderRatingStars={renderRatingStars}
         userInput={userInput}
         setUserInput={setUserInput}
@@ -540,6 +593,8 @@ export default function PublicFormPage() {
         thankYouMessage={thankYouMessage}
         redirectCountdown={redirectCountdown}
         onSubmit={doSubmit}
+        onPartial={savePartial}
+        savedAnswers={savedAnswers}
         renderRatingStars={renderRatingStars}
         userInput={userInput}
         setUserInput={setUserInput}
@@ -565,6 +620,8 @@ export default function PublicFormPage() {
         thankYouMessage={thankYouMessage}
         redirectCountdown={redirectCountdown}
         onSubmit={doSubmit}
+        onPartial={savePartial}
+        savedAnswers={savedAnswers}
         renderRatingStars={renderRatingStars}
         userInput={userInput}
         setUserInput={setUserInput}
@@ -751,20 +808,6 @@ export default function PublicFormPage() {
 
 // ============ Shared helpers ============
 
-function normalizeOpts(opts: unknown): string[] {
-  if (!opts) return [];
-  if (Array.isArray(opts)) return opts.map((o) => String(o).trim()).filter(Boolean);
-  if (typeof opts === "string") {
-    try {
-      const parsed = JSON.parse(opts);
-      if (Array.isArray(parsed)) return parsed.map((o) => String(o).trim()).filter(Boolean);
-    } catch {
-      return opts.split("\n").map((s) => s.trim()).filter(Boolean);
-    }
-  }
-  return [];
-}
-
 function validateField(value: string, field: FormField): string | null {
   if (field.is_required && !value.trim()) return "Este campo é obrigatório.";
   if (field.field_type === "email" && value.trim()) {
@@ -801,6 +844,9 @@ interface ViewProps {
   redirectCountdown?: number | null;
   slug: string;
   onSubmit: (data: Record<string, string>, referrals?: { name: string; phone: string }[]) => Promise<any>;
+  /** Respostas até aqui, para salvar o cadastro incompleto */
+  onPartial: (answers: Record<string, string>) => void;
+  savedAnswers: Record<string, string>;
   isSurvey?: boolean;
   renderRatingStars: (value: string | undefined, onChange: (val: string) => void, userInput: string, setUserInput: (v: string) => void) => React.ReactNode;
   userInput: string;
@@ -808,10 +854,18 @@ interface ViewProps {
 }
 
 // ============ TYPEFORM VIEW ============
-function TypeformView({ form, slug, primaryColor, bgColor, textColor, buttonTextColor, fieldBackgroundColor, fieldBorderColor, fieldTextColor, labelColor, submitted, submitting, thankYouMessage, redirectCountdown, onSubmit, isSurvey, renderRatingStars, userInput, setUserInput }: ViewProps) {
-  const fields = form.fields || [];
-  const [index, setIndex] = useState(0);
-  const [values, setValues] = useState<Record<string, string>>({});
+function TypeformView({ form, slug, primaryColor, bgColor, textColor, buttonTextColor, fieldBackgroundColor, fieldBorderColor, fieldTextColor, labelColor, submitted, submitting, thankYouMessage, redirectCountdown, onSubmit, onPartial, savedAnswers, isSurvey, renderRatingStars, userInput, setUserInput }: ViewProps) {
+  const [values, setValues] = useState<Record<string, string>>(savedAnswers);
+  // Quem voltou pelo link começa na primeira pergunta sem resposta
+  const [index, setIndex] = useState(() => {
+    if (Object.keys(savedAnswers).length === 0) return 0;
+    const path = visibleFields(form.fields || [], savedAnswers);
+    const next = path.findIndex((f) => !savedAnswers[f.field_key]?.trim());
+    return next >= 0 ? next : Math.max(0, path.length - 1);
+  });
+  // Só as perguntas do caminho de quem está respondendo
+  const allFields = form.fields || [];
+  const fields = visibleFields(allFields, values);
   const [error, setError] = useState<string | null>(null);
   const [animKey, setAnimKey] = useState(0);
   const [direction, setDirection] = useState<"next" | "prev">("next");
@@ -830,14 +884,16 @@ function TypeformView({ form, slug, primaryColor, bgColor, textColor, buttonText
     setError(null);
   }, [index]);
 
-  const finalizeSubmit = async (referrals: { name: string; phone: string }[]) => {
+  const finalizeSubmit = async (referrals: { name: string; phone: string }[], answers = values) => {
     setSubmittedReferrals(referrals);
-    await onSubmit(values, referrals);
+    await onSubmit(pathAnswers(allFields, answers), referrals);
   };
 
-  const goNext = async () => {
-    if (!current) return;
-    const val = values[current.field_key] || "";
+  // chosen: resposta do botão que acabou de ser clicado e ainda não está em values
+  const goNext = async (chosen?: string) => {
+    if (!current || submitting || checkingPhone) return;
+    const answers = chosen === undefined ? values : { ...values, [current.field_key]: chosen };
+    const val = answers[current.field_key] || "";
     const err = validateField(val, current);
     if (err) { setError(err); return; }
 
@@ -851,13 +907,14 @@ function TypeformView({ form, slug, primaryColor, bgColor, textColor, buttonText
       }
     }
 
-    if (index + 1 >= total) {
+    if (index + 1 >= visibleFields(allFields, answers).length) {
       if (referralEnabled) {
         setShowReferralScreen(true);
       } else {
-        await finalizeSubmit([]);
+        await finalizeSubmit([], answers);
       }
     } else {
+      onPartial(pathAnswers(allFields, answers));
       setDirection("next");
       setIndex(index + 1);
     }
@@ -866,7 +923,7 @@ function TypeformView({ form, slug, primaryColor, bgColor, textColor, buttonText
   const goPrev = () => { if (index > 0) { setDirection("prev"); setIndex(index - 1); } };
 
   const setVal = (v: string) => setValues({ ...values, [current.field_key]: v });
-  const opts = current ? normalizeOpts((current as any).options) : [];
+  const opts = fieldOptions(current);
 
   if (submitted) {
     return (
@@ -968,9 +1025,9 @@ function TypeformView({ form, slug, primaryColor, bgColor, textColor, buttonText
           {current?.field_type === "rating_stars" ? (
             renderRatingStars(values[current.field_key], (val) => {
               setVal(val);
-              setTimeout(goNext, 300);
+              setTimeout(() => goNext(val), 300);
             }, userInput, setUserInput)
-          ) : current?.field_type === "select" && opts.length > 0 ? (
+          ) : isChoice(current) ? (
             <div className="space-y-2">
               {opts.map((opt) => {
                 const selected = values[current.field_key] === opt;
@@ -985,7 +1042,7 @@ function TypeformView({ form, slug, primaryColor, bgColor, textColor, buttonText
                   <button
                     key={opt}
                     type="button"
-                    onClick={() => { setVal(opt); setTimeout(goNext, 200); }}
+                    onClick={() => { setVal(opt); setTimeout(() => goNext(opt), 200); }}
                     className="w-full text-left px-4 py-3 rounded-lg border transition-all hover:scale-[1.01]"
                     style={{
                       borderColor: selected ? primaryColor : `${primaryColor}40`,
@@ -1006,7 +1063,7 @@ function TypeformView({ form, slug, primaryColor, bgColor, textColor, buttonText
                       <button
                         key={opt}
                         type="button"
-                        onClick={() => { setVal(opt); setTimeout(goNext, 200); }}
+                        onClick={() => { setVal(opt); setTimeout(() => goNext(opt), 200); }}
                         className="w-10 h-10 sm:w-12 sm:h-12 flex items-center justify-center rounded-full border-2 transition-all hover:scale-110"
                         style={{
                           borderColor: selected ? primaryColor : `${primaryColor}30`,
@@ -1054,7 +1111,7 @@ function TypeformView({ form, slug, primaryColor, bgColor, textColor, buttonText
               <ArrowLeft className="h-4 w-4 mr-1" /> Voltar
             </Button>
             <Button
-              onClick={goNext}
+              onClick={() => goNext()}
               disabled={submitting || checkingPhone}
               style={{ backgroundColor: primaryColor, color: buttonTextColor }}
               className="gap-2"
@@ -1070,7 +1127,8 @@ function TypeformView({ form, slug, primaryColor, bgColor, textColor, buttonText
         </div>
       </main>
 
-      <footer className="py-3 text-center text-xs opacity-60">
+      <footer className="py-3 px-4 text-center text-xs opacity-60">
+        {form.save_partial && <p className="mb-1">Suas respostas são salvas conforme você avança.</p>}
         {form.organization_name && <span>© {new Date().getFullYear()} {form.organization_name}</span>}
       </footer>
     </div>
@@ -1198,11 +1256,19 @@ function ReferralCollectionScreen({
 }
 
 // ============ STANDARD FORM VIEW (embed-friendly) ============
-function StandardView({ form, slug, primaryColor, bgColor, textColor, buttonTextColor, fieldBackgroundColor, fieldBorderColor, fieldTextColor, labelColor, submitted, submitting, thankYouMessage, redirectCountdown, onSubmit, renderRatingStars, userInput, setUserInput }: ViewProps) {
-  const fields = form.fields || [];
-  const [values, setValues] = useState<Record<string, string>>({});
+function StandardView({ form, slug, primaryColor, bgColor, textColor, buttonTextColor, fieldBackgroundColor, fieldBorderColor, fieldTextColor, labelColor, submitted, submitting, thankYouMessage, redirectCountdown, onSubmit, onPartial, savedAnswers, renderRatingStars, userInput, setUserInput }: ViewProps) {
+  const [values, setValues] = useState<Record<string, string>>(savedAnswers);
+  const allFields = form.fields || [];
+  const fields = visibleFields(allFields, values);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [checkingPhone, setCheckingPhone] = useState(false);
+
+  // Salva quando a pessoa para de digitar
+  useEffect(() => {
+    const timer = setTimeout(() => onPartial(pathAnswers(allFields, values)), 1500);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [values]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1231,7 +1297,7 @@ function StandardView({ form, slug, primaryColor, bgColor, textColor, buttonText
       }
     }
 
-    await onSubmit(values);
+    await onSubmit(pathAnswers(allFields, values));
   };
 
   if (submitted) {
@@ -1263,7 +1329,7 @@ function StandardView({ form, slug, primaryColor, bgColor, textColor, buttonText
         {/* Form */}
         <form onSubmit={handleSubmit} className="space-y-4 border rounded-xl p-6" style={{ borderColor: `${primaryColor}25`, backgroundColor: "#ffffff08" }}>
           {fields.map((f) => {
-            const opts = normalizeOpts((f as any).options);
+            const opts = fieldOptions(f);
             const err = errors[f.field_key];
             return (
               <div key={f.field_key} className="space-y-1">
@@ -1273,7 +1339,24 @@ function StandardView({ form, slug, primaryColor, bgColor, textColor, buttonText
                 </label>
                 {f.field_type === "rating_stars" ? (
                   renderRatingStars(values[f.field_key], (v) => setValues({ ...values, [f.field_key]: v }), userInput, setUserInput)
-                ) : f.field_type === "select" && opts.length > 0 ? (
+                ) : f.field_type === "yes_no" ? (
+                  <div className="grid grid-cols-2 gap-2" role="group" aria-label={f.field_label}>
+                    {opts.map((o) => (
+                      <button
+                        key={o}
+                        type="button"
+                        aria-pressed={values[f.field_key] === o}
+                        onClick={() => setValues({ ...values, [f.field_key]: o })}
+                        className="px-4 py-2.5 rounded-md border text-sm font-medium transition-colors"
+                        style={values[f.field_key] === o
+                          ? { borderColor: primaryColor, backgroundColor: primaryColor, color: buttonTextColor }
+                          : { borderColor: fieldBorderColor, backgroundColor: fieldBackgroundColor, color: fieldTextColor }}
+                      >
+                        {o}
+                      </button>
+                    ))}
+                  </div>
+                ) : isChoice(f) ? (
                   <Select
                     value={values[f.field_key] || ""}
                     onValueChange={(v) => setValues({ ...values, [f.field_key]: v })}
@@ -1316,6 +1399,7 @@ function StandardView({ form, slug, primaryColor, bgColor, textColor, buttonText
           </Button>
         </form>
 
+        {form.save_partial && <p className="text-center text-xs mt-4 opacity-60">Suas respostas são salvas conforme você preenche.</p>}
         {form.organization_name && (
           <p className="text-center text-xs mt-4 opacity-60">© {new Date().getFullYear()} {form.organization_name}</p>
         )}

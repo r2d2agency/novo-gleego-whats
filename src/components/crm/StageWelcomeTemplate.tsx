@@ -15,14 +15,17 @@ export function isWelcomeTemplateIncomplete(template?: WelcomeMetaTemplate | nul
 interface Props {
   value?: WelcomeMetaTemplate | null;
   onChange: (template: WelcomeMetaTemplate | null) => void;
+  /** Mostra só os templates desta conexão */
+  connectionId?: string;
 }
 
-export function StageWelcomeTemplate({ value, onChange }: Props) {
-  const { data: templates = [], isLoading, error } = useQuery({
+export function StageWelcomeTemplate({ value, onChange, connectionId }: Props) {
+  const { data: all = [], isLoading, error } = useQuery({
     queryKey: ["meta-templates-approved"],
     queryFn: () => api<MetaTemplate[]>("/api/meta/_all/templates"),
   });
 
+  const templates = connectionId ? all.filter((t) => t.connection_id === connectionId) : all;
   const components = (value?.components || []) as TemplateComponent[];
   const params = getTemplateParams(components);
   const mediaFormat = getMediaFormat(components);

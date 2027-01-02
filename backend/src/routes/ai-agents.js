@@ -15,25 +15,28 @@ import {
 import { endConnectionAgentSessions, buildTransferTool } from '../lib/ai-agent-processor.js';
 import { getAgentReport } from '../lib/ai-agent-report.js';
 import { followupToSave } from '../lib/agent-followup.js';
+import { TAG_TOOL, buildTagsPrompt, buildTagTool, parseTagRules, setConversationTag } from '../lib/agent-tags.js';
 import { buildDealTool, createDealFromAgent } from '../lib/agent-create-deal.js';
 import { buildPsicoPrompt, buildPsicoTools, executePsicoTool, getAgentContext, isPsicoTool } from '../lib/psico-gleego.js';
 
 const router = Router();
 
 // Campos da aba Handoff que valem para criar e editar
-const BEHAVIOR_FIELDS = ['takeover_timeout_seconds', 'required_variables', 'required_rules', 'inactivity_timeout_minutes', 'inactivity_message', 'followup_config'];
+const BEHAVIOR_FIELDS = ['takeover_timeout_seconds', 'required_variables', 'required_rules', 'inactivity_timeout_minutes', 'inactivity_message', 'followup_config', 'tag_rules'];
 let behaviorColumnReady = false;
 async function ensureBehaviorColumns() {
   if (behaviorColumnReady) return;
   try {
     await query(`ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS required_rules JSONB DEFAULT '{}'`);
     await query(`ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS followup_config JSONB DEFAULT '{}'`);
+    await query(`ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS tag_rules JSONB DEFAULT '[]'`);
     behaviorColumnReady = true;
   } catch (e) {
     logError('ai_agents.ensure_behavior_columns', e);
   }
 }
 const behaviorValue = (field, value, current = null) => {
+  if (field === 'tag_rules') return JSON.stringify(parseTagRules(value));
   if (field === 'followup_config') return JSON.stringify(followupToSave(value, current));
   if (['required_variables', 'required_rules'].includes(field)) return JSON.stringify(value ?? (field === 'required_variables' ? [] : {}));
   if (field === 'inactivity_message') return value || null;
@@ -2072,6 +2075,7 @@ router.post('/:id/test', authenticate, async (req, res) => {
     const specialists = await getSpecialists(agent, userCtx.organization_id);
     systemPrompt += buildSpecialistsPrompt(specialists);
     systemPrompt += buildRequiredFieldsPrompt(agent, session);
+    systemPrompt += await buildTagsPrompt(agent);
     if (passed?.from) systemPrompt += buildReceivedPrompt({ from: passed.from, summary: passed.summary });
     const psicoContext = await getAgentContext(agent);
     systemPrompt += buildPsicoPrompt(psicoContext);
@@ -2105,6 +2109,8 @@ router.post('/:id/test', authenticate, async (req, res) => {
     tools.push(...buildSpecialistTools(specialists));
     const saveDataTool = buildSaveDataTool(agent);
     if (saveDataTool) tools.push(saveDataTool);
+    const tagTool = buildTagTool(agent);
+    if (tagTool) tools.push(tagTool);
     if (capabilities.includes('respond_messages')) tools.push(buildTransferTool());
 
     // CREATE_DEALS tool
@@ -2176,6 +2182,9 @@ router.post('/:id/test', authenticate, async (req, res) => {
         switch (toolName) {
           case SAVE_DATA_TOOL:
             return await saveCustomerData(agent, session, args);
+          case TAG_TOOL:
+            // Teste: confere a regra, mas não grava tag nenhuma
+            return await setConversationTag({ agent, organizationId: userCtx.organization_id, args, dryRun: true });
           case PASS_TOOL:
             return await passToAgent(agent, userCtx.organization_id, session, args);
           case 'transfer_to_human':

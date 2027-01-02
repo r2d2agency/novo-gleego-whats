@@ -7,10 +7,12 @@ import { onDealStageChanged } from '../crm-automation-scheduler.js';
 import { emitLeadEvent } from '../lib/event-bus.js';
 import { executeFlow } from '../lib/flow-executor.js';
 import * as whatsappProvider from '../lib/whatsapp-provider.js';
+import { NEXT_AT, NOT_LEAD_YET, messageProblem, normalizeOnFinish, recoveryToSave, sendFormMessage, sendRecovery } from '../lib/form-recovery.js';
+import { YES_NO, cleanEndings, cleanLogic, findEnding, keepPathAnswers, optionalKeys, visibleFields } from '../lib/form-logic.js';
 
 const router = express.Router();
 const VALID_DISPLAY_MODES = ['chat', 'typeform', 'standard', 'survey'];
-const VALID_FIELD_TYPES = ['text', 'phone', 'whatsapp', 'email', 'select', 'textarea', 'rating_stars', 'cpf', 'cnpj'];
+const VALID_FIELD_TYPES = ['text', 'phone', 'whatsapp', 'email', 'select', 'textarea', 'rating_stars', 'cpf', 'cnpj', 'yes_no'];
 
 // Self-healing for newer external form features on partial deployments.
 (async () => {
@@ -60,6 +62,25 @@ const VALID_FIELD_TYPES = ['text', 'phone', 'whatsapp', 'email', 'select', 'text
     // responsável fixo quando não há rodízio (vazio = quem criou o formulário).
     `ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS crm_stage_id UUID REFERENCES crm_stages(id) ON DELETE SET NULL`,
     `ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS owner_user_id UUID REFERENCES users(id) ON DELETE SET NULL`,
+    // Caminhos: condições por pergunta e finais por resposta (lib/form-logic.js)
+    `ALTER TABLE external_form_fields ADD COLUMN IF NOT EXISTS logic JSONB DEFAULT '{}'`,
+    `ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS endings JSONB DEFAULT '[]'`,
+    // Cadastro incompleto
+    `ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS save_partial BOOLEAN DEFAULT false`,
+    `ALTER TABLE external_form_submissions ADD COLUMN IF NOT EXISTS is_partial BOOLEAN DEFAULT false`,
+    `ALTER TABLE external_form_submissions ADD COLUMN IF NOT EXISTS partial_token VARCHAR(64)`,
+    `ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS recovery JSONB DEFAULT '{}'`,
+    `ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS on_finish JSONB`,
+    `ALTER TABLE external_form_submissions ADD COLUMN IF NOT EXISTS finish_error TEXT`,
+    `ALTER TABLE external_form_submissions ADD COLUMN IF NOT EXISTS recovery_step INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE external_form_submissions ADD COLUMN IF NOT EXISTS recovery_at TIMESTAMPTZ`,
+    `ALTER TABLE external_form_submissions ADD COLUMN IF NOT EXISTS recovery_status VARCHAR(20)`,
+    `ALTER TABLE external_form_submissions ADD COLUMN IF NOT EXISTS recovery_error TEXT`,
+    `ALTER TABLE external_form_submissions ADD COLUMN IF NOT EXISTS recovery_conversation_id UUID`,
+    `ALTER TABLE external_form_submissions ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW()`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_external_form_submissions_token ON external_form_submissions(partial_token)`,
+    `CREATE INDEX IF NOT EXISTS idx_external_form_submissions_partial ON external_form_submissions(form_id, updated_at) WHERE is_partial`,
+    `CREATE INDEX IF NOT EXISTS idx_external_form_submissions_form_phone ON external_form_submissions(form_id, phone)`,
   ];
 
   for (const statement of ddl) {
@@ -152,12 +173,19 @@ function resolveDealTitle(template, values) {
 function mapExternalFieldTypeToCrm(fieldType) {
   switch (String(fieldType || '').toLowerCase()) {
     case 'select':
+    case 'yes_no':
       return 'select';
     case 'rating_stars':
       return 'number';
     default:
       return 'text';
   }
+}
+
+// JSONB precisa de texto JSON: o pg transforma array JS em array do Postgres
+function optionsToSave(field) {
+  if (field.field_type === 'yes_no') return JSON.stringify(YES_NO);
+  return field.options ? JSON.stringify(field.options) : null;
 }
 
 function normalizeFieldOptions(options) {
@@ -178,6 +206,8 @@ function normalizeFieldOptions(options) {
 }
 
 async function ensureCrmDealCustomFieldsForExternalForm(organizationId, fields = []) {
+  // Pergunta que só aparece em um caminho não pode travar o card de quem foi pelo outro
+  const optional = optionalKeys(Array.isArray(fields) ? fields : []);
   const validFields = (Array.isArray(fields) ? fields : [])
     .filter((field) => field?.field_key && field?.field_label)
     .map((field, index) => ({
@@ -186,7 +216,7 @@ async function ensureCrmDealCustomFieldsForExternalForm(organizationId, fields =
       field_type: mapExternalFieldTypeToCrm(field.field_type),
       options: normalizeFieldOptions(field.options),
       position: Number.isFinite(Number(field.position)) ? Number(field.position) : index,
-      is_required: !!field.is_required,
+      is_required: !!field.is_required && !optional.has(field.field_key),
     }));
 
   if (validFields.length === 0) return;
@@ -480,6 +510,111 @@ router.get('/', authenticate, async (req, res) => {
 });
 
 // Get single form with fields
+const RECOVERY_STATUS = `CASE
+  WHEN NOT COALESCE(s.is_partial, false) THEN 'recovered'
+  WHEN s.recovery_status IS NOT NULL THEN s.recovery_status
+  WHEN s.recovery_step > 0 THEN 'sent'
+  ELSE 'waiting' END`;
+
+// Recuperação de leads: quem começou um formulário e não terminou
+router.get('/recovery', authenticate, async (req, res) => {
+  try {
+    const orgIds = await getUserOrgIds(req.userId);
+    if (orgIds.length === 0) return res.status(403).json({ error: 'No organization' });
+
+    const { form_id, status, search } = req.query;
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 25, 1), 100);
+    const offset = (Math.max(parseInt(req.query.page, 10) || 1, 1) - 1) * limit;
+    const term = String(search || '').trim().slice(0, 100).replace(/[\\%_]/g, '\\$&');
+    const digits = term.replace(/\D/g, '');
+    const params = [orgIds, form_id || null, term ? `%${term}%` : null, digits.length >= 3 ? `%${digits}%` : null];
+    // Incompletos que ainda não são lead, e os que terminaram depois de receber mensagem
+    const scope = `s.organization_id = ANY($1)
+      AND ($2::uuid IS NULL OR s.form_id = $2::uuid)
+      AND ($3::text IS NULL OR s.name ILIKE $3 OR s.email ILIKE $3 OR s.phone LIKE $4)
+      AND ((s.is_partial AND (s.recovery_status = 'converted' OR (${NOT_LEAD_YET})))
+        OR (NOT COALESCE(s.is_partial, false) AND s.recovery_step > 0))`;
+
+    const [rows, counts] = await Promise.all([
+      query(
+        `SELECT s.id, s.form_id, s.name, s.phone, s.email, s.data, s.created_at, s.updated_at, s.deal_id, s.prospect_id,
+           s.recovery_step, s.recovery_at, s.recovery_error, f.name AS form_name,
+           ${RECOVERY_STATUS} AS status, COALESCE(jsonb_array_length(f.recovery->'steps'), 0) AS steps_total,
+           CASE WHEN s.is_partial AND s.recovery_status IS NULL AND f.is_active AND f.save_partial AND f.recovery->>'enabled' = 'true'
+             AND (s.recovery_step > 0 OR s.updated_at >= (f.recovery->>'since')::timestamptz)
+             AND ${NEXT_AT} > NOW() - INTERVAL '72 hours' THEN ${NEXT_AT} END AS next_at
+         FROM external_form_submissions s
+         JOIN external_forms f ON f.id = s.form_id
+         WHERE ${scope} AND ($5::text IS NULL OR ${RECOVERY_STATUS} = $5)
+         ORDER BY s.updated_at DESC, s.id LIMIT $6 OFFSET $7`,
+        [...params, status || null, limit, offset]
+      ),
+      query(
+        `SELECT ${RECOVERY_STATUS} AS status, COUNT(*)::int AS total
+           FROM external_form_submissions s WHERE ${scope} GROUP BY 1`,
+        params
+      ),
+    ]);
+    const totals = Object.fromEntries(counts.rows.map((r) => [r.status, r.total]));
+    const total = status ? totals[status] || 0 : Object.values(totals).reduce((sum, n) => sum + n, 0);
+    res.json({ rows: rows.rows, total, totals });
+  } catch (error) {
+    logError('Error listing form recovery:', error);
+    res.status(500).json({ error: 'Não foi possível carregar a recuperação de leads' });
+  }
+});
+
+// send: manda a próxima mensagem agora. convert: vira lead no CRM ou na Carteira. discard/restore: para ou volta a tentar.
+router.post('/recovery/:id/:action(send|convert|discard|restore)', authenticate, async (req, res) => {
+  try {
+    const { id, action } = req.params;
+    const orgIds = await getUserOrgIds(req.userId);
+    const row = (await query(
+      `SELECT s.*, f.name AS form_name, f.slug, f.recovery
+         FROM external_form_submissions s JOIN external_forms f ON f.id = s.form_id
+        WHERE s.id = $1 AND s.organization_id = ANY($2)`,
+      [id, orgIds]
+    )).rows[0];
+    if (!row) return res.status(404).json({ error: 'Cadastro não encontrado' });
+    if (!row.is_partial || row.deal_id || row.prospect_id) {
+      return res.status(409).json({ error: 'Esta pessoa já terminou o cadastro ou já virou lead. Atualize a tela' });
+    }
+
+    if (action === 'send') {
+      const result = await sendRecovery(row);
+      return result.ok ? res.json({ success: true }) : res.status(400).json({ error: result.error });
+    }
+    if (action !== 'convert') {
+      await query(
+        `UPDATE external_form_submissions SET recovery_status = $2, recovery_error = NULL WHERE id = $1 AND is_partial`,
+        [id, action === 'discard' ? 'discarded' : null]
+      );
+      return res.json({ success: true });
+    }
+
+    // Reserva: dois cliques não criam dois cards
+    const claimed = await query(
+      `UPDATE external_form_submissions SET recovery_status = 'converted', routing_error = NULL
+        WHERE id = $1 AND is_partial AND recovery_status IS DISTINCT FROM 'converted' RETURNING id`,
+      [id]
+    );
+    if (claimed.rows.length === 0) return res.status(409).json({ error: 'Este cadastro já está indo para o CRM' });
+    const form = (await query('SELECT * FROM external_forms WHERE id = $1', [row.form_id])).rows[0];
+    const fields = (await query('SELECT * FROM external_form_fields WHERE form_id = $1 ORDER BY position', [row.form_id])).rows;
+    const data = row.data || {};
+    await routeLead({ form, formFields: fields, submission: row, data, contact: extractContact(fields, data), incomplete: true });
+    const after = (await query('SELECT deal_id, prospect_id, routing_error FROM external_form_submissions WHERE id = $1', [id])).rows[0];
+    if (!after?.deal_id && !after?.prospect_id) {
+      await query('UPDATE external_form_submissions SET recovery_status = $2 WHERE id = $1', [id, row.recovery_status]);
+      return res.status(400).json({ error: after?.routing_error || 'Não foi possível criar o lead' });
+    }
+    res.json({ success: true, deal_id: after.deal_id, prospect_id: after.prospect_id });
+  } catch (error) {
+    logError('Error on form recovery action:', error);
+    res.status(500).json({ error: 'Não foi possível concluir. Tente de novo' });
+  }
+});
+
 router.get('/:id', authenticate, async (req, res) => {
   try {
     const orgIds = await getUserOrgIds(req.userId);
@@ -550,6 +685,10 @@ router.post('/', authenticate, async (req, res) => {
       deal_title_template,
       crm_stage_id,
       owner_user_id,
+      endings,
+      save_partial,
+      recovery,
+      on_finish,
       fields
     } = req.body;
 
@@ -570,8 +709,8 @@ router.post('/', authenticate, async (req, res) => {
         lead_target, crm_funnel_id, use_round_robin, round_robin_user_ids,
         referral_enabled, referral_message,
         redirect_delay_seconds, fb_pixel_id, google_ads_conversion_id, google_ads_conversion_label,
-        round_robin_user_flows, deal_title_template, crm_stage_id, owner_user_id
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37)
+        round_robin_user_flows, deal_title_template, crm_stage_id, owner_user_id, endings, save_partial, recovery, on_finish
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41)
       RETURNING *`,
       [
         org.organization_id, name, slug, description, logo_url, logo_size || 48,
@@ -592,6 +731,10 @@ router.post('/', authenticate, async (req, res) => {
         deal_title_template || null,
         crm_stage_id || null,
         owner_user_id || null,
+        JSON.stringify(cleanEndings(endings)),
+        save_partial === true,
+        JSON.stringify(recoveryToSave(recovery)),
+        on_finish ? JSON.stringify(normalizeOnFinish(on_finish)) : null,
       ]
     );
 
@@ -608,12 +751,12 @@ router.post('/', authenticate, async (req, res) => {
     for (let i = 0; i < formFields.length; i++) {
       const field = formFields[i];
       await query(
-        `INSERT INTO external_form_fields (form_id, field_key, field_label, field_type, placeholder, is_required, validation_regex, options, position)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        `INSERT INTO external_form_fields (form_id, field_key, field_label, field_type, placeholder, is_required, validation_regex, options, position, logic)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
         [
           form.id, field.field_key, field.field_label, normalizeFieldType(field.field_type),
           field.placeholder, field.is_required || false, field.validation_regex,
-          field.options ? JSON.stringify(field.options) : null, i
+          optionsToSave(field), i, JSON.stringify(cleanLogic(field.logic))
         ]
       );
     }
@@ -673,9 +816,9 @@ router.post('/:id/duplicate', authenticate, async (req, res) => {
         field_background_color, field_border_color, field_text_color, label_color,
         welcome_message, thank_you_message, redirect_url, trigger_flow_id, connection_id,
         created_by, display_mode, transition_type, lead_target, crm_funnel_id,
-        use_round_robin, round_robin_user_ids, round_robin_last_index, crm_stage_id, owner_user_id
+        use_round_robin, round_robin_user_ids, round_robin_last_index, crm_stage_id, owner_user_id, endings, save_partial, recovery, on_finish
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, -1, $29, $30)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, -1, $29, $30, $31, $32, $33, $34)
       RETURNING *`,
       [
         sourceForm.organization_id,
@@ -708,6 +851,10 @@ router.post('/:id/duplicate', authenticate, async (req, res) => {
         normalizeUuidArray(sourceForm.round_robin_user_ids),
         sourceForm.crm_stage_id || null,
         sourceForm.owner_user_id || null,
+        JSON.stringify(cleanEndings(sourceForm.endings)),
+        sourceForm.save_partial === true,
+        JSON.stringify(recoveryToSave(sourceForm.recovery)),
+        sourceForm.on_finish ? JSON.stringify(normalizeOnFinish(sourceForm.on_finish)) : null,
       ]
     );
 
@@ -717,9 +864,9 @@ router.post('/:id/duplicate', authenticate, async (req, res) => {
       await query(
         `INSERT INTO external_form_fields (
           form_id, field_key, field_label, field_type, placeholder,
-          is_required, validation_regex, options, position
+          is_required, validation_regex, options, position, logic
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
         [
           duplicatedForm.id,
           field.field_key,
@@ -728,8 +875,9 @@ router.post('/:id/duplicate', authenticate, async (req, res) => {
           field.placeholder,
           field.is_required,
           field.validation_regex,
-          field.options,
+          optionsToSave(field),
           field.position,
+          JSON.stringify(cleanLogic(field.logic)),
         ]
       );
     }
@@ -794,6 +942,10 @@ router.put('/:id', authenticate, async (req, res) => {
       deal_title_template,
       crm_stage_id,
       owner_user_id,
+      endings,
+      save_partial,
+      recovery,
+      on_finish,
       fields
     } = req.body;
 
@@ -810,6 +962,11 @@ router.put('/:id', authenticate, async (req, res) => {
     const normalizedRoundRobinUserFlows = round_robin_user_flows && typeof round_robin_user_flows === 'object'
       ? JSON.stringify(round_robin_user_flows)
       : null;
+
+    const currentRecovery = recovery === undefined ? null : (await query(
+      `SELECT recovery FROM external_forms WHERE id = $1 AND organization_id = ANY($2)`,
+      [req.params.id, orgIds]
+    )).rows[0]?.recovery;
 
     // Update form
     const updateResult = await query(
@@ -849,6 +1006,10 @@ router.put('/:id', authenticate, async (req, res) => {
         deal_title_template = $35,
         crm_stage_id = CASE WHEN $37 THEN $36::uuid ELSE crm_stage_id END,
         owner_user_id = CASE WHEN $39 THEN $38::uuid ELSE owner_user_id END,
+        endings = COALESCE($40::jsonb, endings),
+        save_partial = COALESCE($41::boolean, save_partial),
+        recovery = COALESCE($42::jsonb, recovery),
+        on_finish = COALESCE($43::jsonb, on_finish),
         updated_at = NOW()
        WHERE id = $14 AND organization_id = ANY($15)
        RETURNING *`,
@@ -881,6 +1042,10 @@ router.put('/:id', authenticate, async (req, res) => {
         crm_stage_id !== undefined,
         owner_user_id || null,
         owner_user_id !== undefined,
+        endings === undefined ? null : JSON.stringify(cleanEndings(endings)),
+        typeof save_partial === 'boolean' ? save_partial : null,
+        recovery === undefined ? null : JSON.stringify(recoveryToSave(recovery, currentRecovery)),
+        on_finish ? JSON.stringify(normalizeOnFinish(on_finish)) : null,
       ]
     );
 
@@ -911,22 +1076,24 @@ router.put('/:id', authenticate, async (req, res) => {
           await query(
             `UPDATE external_form_fields SET
               field_label = $1, field_type = $2, placeholder = $3,
-              is_required = $4, validation_regex = $5, options = $6, position = $7
+              is_required = $4, validation_regex = $5, options = $6, position = $7,
+              logic = COALESCE($9::jsonb, logic)
              WHERE id = $8`,
             [
               field.field_label, normalizeFieldType(field.field_type), field.placeholder,
               field.is_required, field.validation_regex,
-              field.options ? JSON.stringify(field.options) : null, i, field.id
+              optionsToSave(field), i, field.id,
+              field.logic === undefined ? null : JSON.stringify(cleanLogic(field.logic))
             ]
           );
         } else {
           await query(
-            `INSERT INTO external_form_fields (form_id, field_key, field_label, field_type, placeholder, is_required, validation_regex, options, position)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+            `INSERT INTO external_form_fields (form_id, field_key, field_label, field_type, placeholder, is_required, validation_regex, options, position, logic)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
             [
               req.params.id, field.field_key, field.field_label, normalizeFieldType(field.field_type),
               field.placeholder, field.is_required || false, field.validation_regex,
-              field.options ? JSON.stringify(field.options) : null, i
+              optionsToSave(field), i, JSON.stringify(cleanLogic(field.logic))
             ]
           );
         }
@@ -978,7 +1145,7 @@ router.get('/:id/submissions', authenticate, async (req, res) => {
     if (orgIds.length === 0) return res.status(403).json({ error: 'No organization' });
 
     // Com page: { rows, total }. Sem page: só a lista (formato antigo).
-    const { start, end } = req.query;
+    const { start, end, status } = req.query;
     const isDate = (v) => /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(v))
       && new Date(v).toISOString().slice(0, 10) === v;
     if ((start && !isDate(start)) || (end && !isDate(end))) {
@@ -993,8 +1160,10 @@ router.get('/:id/submissions', authenticate, async (req, res) => {
     // Dias inteiros no horário de Brasília
     const where = `s.form_id = $1 AND s.organization_id = ANY($2)
          AND ($3::date IS NULL OR s.created_at >= ($3::date)::timestamp AT TIME ZONE 'America/Sao_Paulo')
-         AND ($4::date IS NULL OR s.created_at < ($4::date + 1)::timestamp AT TIME ZONE 'America/Sao_Paulo')`;
-    const params = [req.params.id, orgIds, start || null, end || null];
+         AND ($4::date IS NULL OR s.created_at < ($4::date + 1)::timestamp AT TIME ZONE 'America/Sao_Paulo')
+         AND ($5::boolean IS NULL OR COALESCE(s.is_partial, false) = $5::boolean)`;
+    const onlyPartial = { complete: false, incomplete: true }[status] ?? null;
+    const params = [req.params.id, orgIds, start || null, end || null, onlyPartial];
 
     const result = await query(
       `SELECT s.*, p.name as prospect_name, p.converted_at as prospect_converted_at,
@@ -1007,7 +1176,7 @@ router.get('/:id/submissions', authenticate, async (req, res) => {
        LEFT JOIN users u ON u.id = d.owner_id
        WHERE ${where}
        ORDER BY s.created_at DESC, s.id
-       LIMIT $5 OFFSET $6`,
+       LIMIT $6 OFFSET $7`,
       [...params, limit, offset]
     );
     if (!paged) return res.json(result.rows);
@@ -1019,6 +1188,344 @@ router.get('/:id/submissions', authenticate, async (req, res) => {
     res.status(500).json({ error: error.message });
   }
 });
+
+// ============================================
+// LEADS: contato, gravação e destino (CRM ou Carteira)
+// ============================================
+
+const cleanToken = (value) => (/^[\w-]{16,64}$/.test(String(value || '')) ? String(value) : null);
+
+function extractContact(formFields, data) {
+  const text = (value, max) => String(value || '').trim().slice(0, max);
+  // Pergunta de nome criada à mão tem código próprio (field_123): acha pelo título
+  const nameField = formFields.find((f) => f.field_type === 'text' && data[f.field_key]
+    && /\bnome\b/i.test(f.field_label) && !/empresa|fantasia|raz[ãa]o|m[ãa]e|\bpai\b/i.test(f.field_label));
+  const phoneKeys = formFields.filter((f) => ['phone', 'whatsapp'].includes(f.field_type)).map((f) => f.field_key);
+  const rawPhone = [...phoneKeys.map((key) => data[key]), data.phone, data.telefone, data.whatsapp]
+    .find((value) => String(value || '').trim());
+  return {
+    name: text(data.name || data.nome || (nameField && data[nameField.field_key]), 255),
+    phone: text(String(rawPhone || '').replace(/\D/g, ''), 50),
+    email: text(data.email, 255),
+    city: text(data.city || data.cidade, 100),
+    state: text(data.state || data.estado || data.uf, 50),
+  };
+}
+
+/** Grava o envio final. Devolve null se este mesmo envio já tinha sido gravado. */
+async function saveCompleteSubmission({ form, data, contact, token, meta }) {
+  const { name, phone, email, city, state } = contact;
+  // Segunda volta: um salvamento incompleto pode ter entrado entre a busca e a gravação
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const found = await query(
+      `SELECT id, is_partial FROM external_form_submissions
+        WHERE form_id = $1
+          AND (partial_token = $2 OR (is_partial AND phone = NULLIF($3, '') AND created_at > NOW() - INTERVAL '30 days'))
+        ORDER BY (partial_token = $2) DESC NULLS LAST, (deal_id IS NOT NULL OR prospect_id IS NOT NULL) DESC, created_at DESC
+        LIMIT 1`,
+      [form.id, token, phone]
+    );
+    const existing = found.rows[0];
+    if (existing && !existing.is_partial) return null;
+
+    const values = [JSON.stringify(data), name, phone, email, city, state, ...meta, token];
+    const saved = existing
+      ? await query(
+        `UPDATE external_form_submissions SET
+           data = $1, name = $2, phone = $3, email = $4, city = $5, state = $6,
+           ip_address = $7, user_agent = $8, referrer = COALESCE($9, referrer), utm_source = COALESCE($10, utm_source),
+           utm_medium = COALESCE($11, utm_medium), utm_campaign = COALESCE($12, utm_campaign),
+           partial_token = COALESCE($13, partial_token), is_partial = false, updated_at = NOW()
+         WHERE id = $14 AND is_partial
+         RETURNING *`,
+        [...values, existing.id]
+      )
+      : await query(
+        `INSERT INTO external_form_submissions (
+           data, name, phone, email, city, state, ip_address, user_agent, referrer,
+           utm_source, utm_medium, utm_campaign, partial_token, form_id, organization_id
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+         ON CONFLICT (partial_token) DO NOTHING
+         RETURNING *`,
+        [...values, form.id, form.organization_id]
+      );
+    if (saved.rows[0]) {
+      await dropOlderPartials(form.id, phone, saved.rows[0].id);
+      return saved.rows[0];
+    }
+  }
+  return null;
+}
+
+/** Junta tentativas da mesma pessoa que ainda não viraram lead, sem perder as mensagens já enviadas a ela */
+async function dropOlderPartials(formId, phone, keepId) {
+  if (!phone) return;
+  const old = await query(
+    `DELETE FROM external_form_submissions
+      WHERE form_id = $1 AND phone = $2 AND id <> $3 AND is_partial AND deal_id IS NULL AND prospect_id IS NULL
+      RETURNING created_at, recovery_step, recovery_at, recovery_status, recovery_conversation_id`,
+    [formId, phone, keepId]
+  );
+  const last = old.rows
+    .filter((r) => (r.recovery_step > 0 || r.recovery_status === 'discarded') && Date.now() - new Date(r.created_at) < 30 * 86400000)
+    .sort((a, b) => b.recovery_step - a.recovery_step)[0];
+  if (!last) return;
+  await query(
+    `UPDATE external_form_submissions SET recovery_step = $2, recovery_at = $3, recovery_status = $4, recovery_conversation_id = $5
+      WHERE id = $1 AND recovery_step < $2 + 1`,
+    [keepId, last.recovery_step, last.recovery_at, last.recovery_status === 'error' ? null : last.recovery_status, last.recovery_conversation_id]
+  );
+}
+
+/** A pessoa terminou depois que a equipe mandou o incompleto para o CRM: completa o mesmo cadastro. */
+async function completeRoutedLead({ form, submission, data, contact }) {
+  const json = JSON.stringify(data);
+  if (submission.deal_id) {
+    const deal = await query(
+      `UPDATE crm_deals SET custom_fields = COALESCE(custom_fields, '{}'::jsonb) || $2::jsonb,
+         description = CASE WHEN description LIKE 'Cadastro incompleto no formulário%' THEN $3 ELSE description END,
+         updated_at = NOW()
+       WHERE id = $1 RETURNING owner_id`,
+      [submission.deal_id, json, `Lead recebido pelo formulário "${form.name}"`]
+    );
+    return deal.rows[0]?.owner_id || form.created_by || null;
+  }
+  const prospect = await query(
+    `UPDATE crm_prospects SET custom_fields = COALESCE(custom_fields, '{}'::jsonb) || $2::jsonb,
+       email = COALESCE(NULLIF($3, ''), email), city = COALESCE(NULLIF($4, ''), city), state = COALESCE(NULLIF($5, ''), state)
+     WHERE id = $1 RETURNING responsible_user_id`,
+    [submission.prospect_id, json, contact.email, contact.city, contact.state]
+  );
+  return prospect.rows[0]?.responsible_user_id || form.created_by || null;
+}
+
+/** Manda o lead para o CRM ou a Carteira. Devolve o responsável. */
+async function routeLead({ form, formFields, submission, data, contact, incomplete = false }) {
+  const { name, phone, email, city, state } = contact;
+  if (submission.deal_id || submission.prospect_id) {
+    try {
+      return await completeRoutedLead({ form, submission, data, contact });
+    } catch (error) {
+      logError('Error completing routed form lead:', error);
+      return form.created_by || null;
+    }
+  }
+
+  let assignedUserId = form.created_by || null;
+
+  try {
+    if (form.use_round_robin) {
+      if (phone) assignedUserId = await resolveRoundRobinOwnerId(form);
+    } else {
+      assignedUserId = (await resolveFixedOwnerId(form)) || assignedUserId;
+    }
+  } catch (assignmentError) {
+    logError('Error resolving owner for external form:', assignmentError);
+  }
+
+  // Route lead to prospect or directly into CRM
+  const shouldCreateCrmDeal = normalizeLeadTarget(form.lead_target) === 'crm' && !!form.crm_funnel_id;
+  logInfo('External form lead routing decision', {
+    formId: form.id,
+    formLeadTarget: form.lead_target,
+    formCrmFunnelId: form.crm_funnel_id,
+    formUseRoundRobin: form.use_round_robin,
+    shouldCreateCrmDeal,
+  });
+  if (shouldCreateCrmDeal || phone) {
+    try {
+      if (shouldCreateCrmDeal) {
+        await ensureCrmDealCustomFieldsForExternalForm(form.organization_id, formFields);
+
+        // Etapa escolhida no formulário; se não for mais deste funil, a primeira
+        const stageResult = await query(
+          `SELECT id
+           FROM crm_stages
+           WHERE funnel_id = $1
+           ORDER BY (id = $2::uuid) DESC NULLS LAST, position ASC
+           LIMIT 1`,
+          [form.crm_funnel_id, form.crm_stage_id || null]
+        );
+
+        if (stageResult.rows.length === 0) {
+          throw new Error('Funil do CRM sem etapa inicial configurada');
+        }
+
+        const createdByUserId = form.created_by || await getFirstOrgUserId(form.organization_id);
+        const ownerId = assignedUserId || createdByUserId;
+        const companyId = await ensureDefaultCompanyId(form.organization_id, createdByUserId);
+        const contactId = phone
+          ? await findOrCreateCrmContact(form.organization_id, createdByUserId, name, phone, city, state)
+          : null;
+
+        const maxPosResult = await query(
+          `SELECT COALESCE(MAX(position), -1) + 1 AS new_position
+           FROM crm_deals
+           WHERE stage_id = $1 AND organization_id = $2`,
+          [stageResult.rows[0].id, form.organization_id]
+        );
+        const nextPosition = Number(maxPosResult.rows[0]?.new_position ?? 0);
+
+        const dealTitle = resolveDealTitle(form.deal_title_template, { name, phone, email, city, state, ...data }) || name || phone;
+
+        const dealResult = await query(
+          `INSERT INTO crm_deals (
+            organization_id, funnel_id, stage_id, position, company_id, title,
+            description, owner_id, created_by, custom_fields
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+          RETURNING id`,
+          [
+            form.organization_id,
+            form.crm_funnel_id,
+            stageResult.rows[0].id,
+            nextPosition,
+            companyId,
+            dealTitle,
+            incomplete
+                ? `Cadastro incompleto no formulário "${form.name}": a pessoa começou e não terminou`
+                : `Lead recebido pelo formulário "${form.name}"`,
+            ownerId,
+            createdByUserId,
+            JSON.stringify(data || {}),
+          ]
+        );
+
+        if (contactId) {
+          await query(
+            `INSERT INTO crm_deal_contacts (deal_id, contact_id, is_primary)
+             VALUES ($1, $2, true)
+             ON CONFLICT (deal_id, contact_id) DO NOTHING`,
+            [dealResult.rows[0].id, contactId]
+          );
+        }
+
+        // Trace the deal back to the submission it came from, so "Ver Leads"
+        // can show whether each lead actually reached the CRM (and which
+        // card) without anyone having to dig through server logs.
+        await query(
+          `UPDATE external_form_submissions SET deal_id = $1 WHERE id = $2`,
+          [dealResult.rows[0].id, submission.id]
+        );
+
+        emitLeadEvent({
+          organizationId: form.organization_id,
+          dealId: dealResult.rows[0].id,
+          contactPhone: phone || null,
+          eventType: 'lead_created',
+          payload: {
+            source: 'external_form',
+            form_id: form.id,
+            form_name: form.name,
+            funnel_id: form.crm_funnel_id,
+            stage_id: stageResult.rows[0].id,
+          },
+          source: 'external_form',
+        }).catch((err) => logError('emit external form lead_created failed', err));
+
+        setTimeout(() => {
+          onDealStageChanged(dealResult.rows[0].id, stageResult.rows[0].id, form.organization_id)
+            .catch((err) => logError('initial onDealStageChanged from external form failed', err));
+        }, 1500);
+      } else {
+        const prospectResult = await query(
+          `INSERT INTO crm_prospects (
+            organization_id, name, phone, email, city, state, source, custom_fields
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+          ON CONFLICT (carteira_id, phone) DO UPDATE SET
+            name = COALESCE(NULLIF(EXCLUDED.name, ''), crm_prospects.name),
+            email = COALESCE(NULLIF(EXCLUDED.email, ''), crm_prospects.email),
+            city = COALESCE(NULLIF(EXCLUDED.city, ''), crm_prospects.city),
+            state = COALESCE(NULLIF(EXCLUDED.state, ''), crm_prospects.state),
+            custom_fields = crm_prospects.custom_fields || EXCLUDED.custom_fields
+          RETURNING id`,
+          [
+            form.organization_id, name, phone, email, city, state,
+            form.name, JSON.stringify(data)
+          ]
+        );
+
+        const prospectId = prospectResult.rows[0]?.id;
+
+        if (prospectId) {
+          await query(
+            `UPDATE external_form_submissions SET prospect_id = $1 WHERE id = $2`,
+            [prospectId, submission.id]
+          );
+        }
+      }
+
+      if (phone) {
+        try {
+        const chatConnection = await resolveDefaultConnectionForUser(
+          form.organization_id,
+          assignedUserId,
+          form.connection_id || null
+        );
+
+        if (chatConnection?.id) {
+          await query(
+            `INSERT INTO chat_contacts (connection_id, phone, name, created_at, updated_at)
+             VALUES ($1, $2, $3, NOW(), NOW())
+             ON CONFLICT (connection_id, phone) DO UPDATE SET
+               name = COALESCE(NULLIF(EXCLUDED.name, ''), chat_contacts.name),
+               updated_at = NOW()`,
+            [chatConnection.id, await agendaPhone(chatConnection.id, phone), name]
+          );
+        }
+        } catch (chatContactError) {
+          logError('Error creating chat contact from external form:', chatContactError);
+        }
+      }
+
+      // Create notification alert for the form creator
+      if (form.created_by) {
+        try {
+          await query(
+            `INSERT INTO user_alerts (user_id, type, title, message, metadata)
+             VALUES ($1, 'new_lead', $2, $3, $4)`,
+            [
+              form.created_by,
+              incomplete ? '📝 Cadastro incompleto no formulário' : '📝 Novo Lead via Formulário',
+              `${name || 'Novo lead'} ${incomplete ? 'começou e não terminou' : 'preencheu'} o formulário "${form.name}"`,
+              JSON.stringify({
+                source: 'form',
+                form_name: form.name,
+                form_slug: form.slug,
+                lead_name: name,
+                lead_phone: phone,
+                lead_email: email,
+                lead_target: normalizeLeadTarget(form.lead_target),
+                assigned_user_id: assignedUserId,
+              })
+            ]
+          );
+        } catch (alertError) {
+          logError('Error creating alert for form submission:', alertError);
+        }
+      }
+
+    } catch (prospectError) {
+      logError(
+        shouldCreateCrmDeal ? 'Error creating CRM deal from form:' : 'Error creating prospect from form:',
+        prospectError
+      );
+      // Persist the error on the submission itself so "Ver Leads" can show
+      // exactly why a lead didn't reach the CRM, without anyone having to
+      // dig through server logs (which are too noisy on a busy instance).
+      try {
+        await query(
+          `UPDATE external_form_submissions SET routing_error = $1 WHERE id = $2`,
+          [String(prospectError?.message || prospectError).slice(0, 500), submission.id]
+        );
+      } catch (routingErrorSaveError) {
+        logError('Error saving routing_error on submission:', routingErrorSaveError);
+      }
+      // Don't fail the submission, just log the error
+    }
+  }
+
+  return assignedUserId;
+}
 
 // ============================================
 // PUBLIC ROUTES (No auth required)
@@ -1044,6 +1551,7 @@ router.get('/public/:slug', async (req, res) => {
         f.transition_type, f.redirect_url, f.thank_you_message,
         f.referral_enabled, f.referral_message,
         f.redirect_delay_seconds, f.fb_pixel_id, f.google_ads_conversion_id, f.google_ads_conversion_label,
+        f.save_partial,
         o.name as organization_name
        FROM external_forms f
        JOIN organizations o ON o.id = f.organization_id
@@ -1068,7 +1576,7 @@ router.get('/public/:slug', async (req, res) => {
     }
 
     const fieldsResult = await query(
-      `SELECT id, field_key, field_label, field_type, placeholder, is_required, options
+      `SELECT id, field_key, field_label, field_type, placeholder, is_required, options, logic
        FROM external_form_fields 
        WHERE form_id = $1 
        ORDER BY position`,
@@ -1142,10 +1650,79 @@ router.post('/public/:slug/validate-phone', async (req, res) => {
   }
 });
 
+// Link da mensagem de recuperação: devolve as respostas para a pessoa continuar de onde parou
+router.get('/public/:slug/partial/:token', async (req, res) => {
+  try {
+    const token = cleanToken(req.params.token);
+    const found = token ? await query(
+      `UPDATE external_form_submissions s SET updated_at = NOW()
+         FROM external_forms f
+        WHERE f.id = s.form_id AND LOWER(f.slug) = LOWER($1) AND f.is_active
+          AND s.partial_token = $2 AND s.is_partial AND s.created_at > NOW() - INTERVAL '30 days'
+        RETURNING s.data`,
+      [req.params.slug, token]
+    ) : { rows: [] };
+    res.set('Cache-Control', 'no-store');
+    res.json({ data: found.rows[0]?.data || null });
+  } catch (error) {
+    logError('Error resuming form:', error);
+    res.status(500).json({ error: 'Não foi possível continuar o cadastro' });
+  }
+});
+
+// Cadastro incompleto: a página salva sozinha enquanto a pessoa responde
+router.post('/public/:slug/partial', async (req, res) => {
+  try {
+    const token = cleanToken(req.body?.partial_token);
+    const formResult = await query(
+      `SELECT id, organization_id, save_partial, is_active FROM external_forms WHERE LOWER(slug) = LOWER($1) OR id::text = $1`,
+      [req.params.slug]
+    );
+    const form = formResult.rows[0];
+    if (!token || !form?.is_active || !form.save_partial) return res.json({ saved: false });
+
+    const fields = (await query('SELECT * FROM external_form_fields WHERE form_id = $1 ORDER BY position', [form.id])).rows;
+    const sent = req.body.data || {};
+    const answers = Object.fromEntries(fields
+      .filter((f) => String(sent[f.field_key] ?? '').trim())
+      .map((f) => [f.field_key, String(sent[f.field_key]).slice(0, 5000)]));
+    const data = keepPathAnswers(fields, answers);
+    const contact = extractContact(fields, data);
+    // Só vira cadastro com nome e WhatsApp
+    if (!contact.name || !isValidBrazilianPhone(contact.phone)) return res.json({ saved: false });
+
+    const { utm_source, utm_medium, utm_campaign, referrer } = req.body;
+    const short = (v) => (v ? String(v).slice(0, 100) : null);
+    const ip = req.headers['x-forwarded-for']?.split(',')[0] || req.socket.remoteAddress;
+    const saved = await query(
+      `INSERT INTO external_form_submissions (
+         form_id, organization_id, data, name, phone, email, city, state, ip_address, user_agent, referrer,
+         utm_source, utm_medium, utm_campaign, partial_token, is_partial, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, true, NOW())
+       ON CONFLICT (partial_token) DO UPDATE SET
+         data = EXCLUDED.data, name = EXCLUDED.name, phone = EXCLUDED.phone, email = EXCLUDED.email,
+         city = EXCLUDED.city, state = EXCLUDED.state, updated_at = NOW()
+       WHERE external_form_submissions.is_partial AND external_form_submissions.form_id = EXCLUDED.form_id
+       RETURNING id`,
+      [
+        form.id, form.organization_id, JSON.stringify(data),
+        contact.name, contact.phone, contact.email, contact.city, contact.state,
+        ip, req.headers['user-agent'], referrer || null, short(utm_source), short(utm_medium), short(utm_campaign), token,
+      ]
+    );
+    if (saved.rows[0]) await dropOlderPartials(form.id, contact.phone, saved.rows[0].id);
+    res.json({ saved: saved.rows.length > 0 });
+  } catch (error) {
+    logError('Error saving partial form:', error);
+    res.status(500).json({ error: 'Não foi possível salvar' });
+  }
+});
+
 // Submit form (public)
 router.post('/public/:slug/submit', async (req, res) => {
   try {
-    const { data, utm_source, utm_medium, utm_campaign, referrer, referrals } = req.body;
+    const { utm_source, utm_medium, utm_campaign, referrer, referrals } = req.body;
+    const token = cleanToken(req.body.partial_token);
 
     // Get form
     const formResult = await query(
@@ -1162,7 +1739,7 @@ router.post('/public/:slug/submit', async (req, res) => {
 
     const form = formResult.rows[0];
     const fieldsResult = await query(
-      `SELECT field_key, field_label, field_type, is_required, options, position
+      `SELECT field_key, field_label, field_type, is_required, options, position, logic
        FROM external_form_fields
        WHERE form_id = $1
        ORDER BY position`,
@@ -1170,7 +1747,17 @@ router.post('/public/:slug/submit', async (req, res) => {
     );
     const formFields = fieldsResult.rows;
 
-    for (const field of formFields) {
+    // Só valem as respostas do caminho que a pessoa percorreu
+    const data = keepPathAnswers(formFields, req.body.data || {});
+    const ending = findEnding(form.endings, data);
+    const finalResponse = {
+      success: true,
+      thank_you_message: ending?.message || form.thank_you_message,
+      redirect_url: ending ? ending.redirect_url || null : form.redirect_url,
+      redirect_delay_seconds: form.redirect_delay_seconds,
+    };
+
+    for (const field of visibleFields(formFields, data)) {
       const rawValue = String(data?.[field.field_key] || '').trim();
       if (field.field_type === 'whatsapp' && rawValue && !isValidBrazilianWhatsApp(rawValue)) {
         return res.status(400).json({ error: `Informe um número de WhatsApp válido para "${field.field_label}".` });
@@ -1180,41 +1767,22 @@ router.post('/public/:slug/submit', async (req, res) => {
       }
     }
 
-    // Extract standard fields
-    const name = data.name || data.nome || '';
-    const phoneFieldKeys = formFields
-      .filter((field) => ['phone', 'whatsapp'].includes(field.field_type))
-      .map((field) => field.field_key);
-    const rawPhone = [
-      ...phoneFieldKeys.map((fieldKey) => data?.[fieldKey]),
-      data.phone,
-      data.telefone,
-      data.whatsapp,
-    ].find((value) => String(value || '').trim());
-    const phone = String(rawPhone || '').replace(/\D/g, '');
-    const email = data.email || '';
-    const city = data.city || data.cidade || '';
-    const state = data.state || data.estado || data.uf || '';
+    const contact = extractContact(formFields, data);
+    const { name, phone, email, city, state } = contact;
 
     // Get IP and user agent
     const ip = req.headers['x-forwarded-for']?.split(',')[0] || req.socket.remoteAddress;
     const userAgent = req.headers['user-agent'];
 
-    // Create submission
-    const submissionResult = await query(
-      `INSERT INTO external_form_submissions (
-        form_id, organization_id, data, name, phone, email, city, state,
-        ip_address, user_agent, referrer, utm_source, utm_medium, utm_campaign
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-      RETURNING *`,
-      [
-        form.id, form.organization_id, JSON.stringify(data),
-        name, phone, email, city, state,
-        ip, userAgent, referrer, utm_source, utm_medium, utm_campaign
-      ]
-    );
-
-    const submission = submissionResult.rows[0];
+    // Aproveita o cadastro incompleto da mesma pessoa, se houver
+    const submission = await saveCompleteSubmission({
+      form, data, contact, token,
+      meta: [ip, userAgent, referrer, utm_source, utm_medium, utm_campaign],
+    });
+    if (!submission) {
+      // Mesmo envio repetido (clique duplo ou nova tentativa): já está salvo
+      return res.json(finalResponse);
+    }
 
     // Referral ("indicação"): optional, never blocks the submission. Invalid
     // entries (empty name or an unparseable Brazilian WhatsApp number) are
@@ -1249,216 +1817,7 @@ router.post('/public/:slug/submit', async (req, res) => {
       }
     }
 
-    let assignedUserId = form.created_by || null;
-
-    try {
-      if (form.use_round_robin) {
-        if (phone) assignedUserId = await resolveRoundRobinOwnerId(form);
-      } else {
-        assignedUserId = (await resolveFixedOwnerId(form)) || assignedUserId;
-      }
-    } catch (assignmentError) {
-      logError('Error resolving owner for external form:', assignmentError);
-    }
-
-    // Route lead to prospect or directly into CRM
-    const shouldCreateCrmDeal = normalizeLeadTarget(form.lead_target) === 'crm' && !!form.crm_funnel_id;
-    logInfo('External form lead routing decision', {
-      formId: form.id,
-      formLeadTarget: form.lead_target,
-      formCrmFunnelId: form.crm_funnel_id,
-      formUseRoundRobin: form.use_round_robin,
-      shouldCreateCrmDeal,
-    });
-    if (shouldCreateCrmDeal || phone) {
-      try {
-        if (shouldCreateCrmDeal) {
-          await ensureCrmDealCustomFieldsForExternalForm(form.organization_id, formFields);
-
-          // Etapa escolhida no formulário; se não for mais deste funil, a primeira
-          const stageResult = await query(
-            `SELECT id
-             FROM crm_stages
-             WHERE funnel_id = $1
-             ORDER BY (id = $2::uuid) DESC NULLS LAST, position ASC
-             LIMIT 1`,
-            [form.crm_funnel_id, form.crm_stage_id || null]
-          );
-
-          if (stageResult.rows.length === 0) {
-            throw new Error('Funil do CRM sem etapa inicial configurada');
-          }
-
-          const createdByUserId = form.created_by || await getFirstOrgUserId(form.organization_id);
-          const ownerId = assignedUserId || createdByUserId;
-          const companyId = await ensureDefaultCompanyId(form.organization_id, createdByUserId);
-          const contactId = phone
-            ? await findOrCreateCrmContact(form.organization_id, createdByUserId, name, phone, city, state)
-            : null;
-
-          const maxPosResult = await query(
-            `SELECT COALESCE(MAX(position), -1) + 1 AS new_position
-             FROM crm_deals
-             WHERE stage_id = $1 AND organization_id = $2`,
-            [stageResult.rows[0].id, form.organization_id]
-          );
-          const nextPosition = Number(maxPosResult.rows[0]?.new_position ?? 0);
-
-          const dealTitle = resolveDealTitle(form.deal_title_template, { name, phone, email, city, state, ...data }) || name || phone;
-
-          const dealResult = await query(
-            `INSERT INTO crm_deals (
-              organization_id, funnel_id, stage_id, position, company_id, title,
-              description, owner_id, created_by, custom_fields
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-            RETURNING id`,
-            [
-              form.organization_id,
-              form.crm_funnel_id,
-              stageResult.rows[0].id,
-              nextPosition,
-              companyId,
-              dealTitle,
-              `Lead recebido pelo formulário "${form.name}"`,
-              ownerId,
-              createdByUserId,
-              JSON.stringify(data || {}),
-            ]
-          );
-
-          if (contactId) {
-            await query(
-              `INSERT INTO crm_deal_contacts (deal_id, contact_id, is_primary)
-               VALUES ($1, $2, true)
-               ON CONFLICT (deal_id, contact_id) DO NOTHING`,
-              [dealResult.rows[0].id, contactId]
-            );
-          }
-
-          // Trace the deal back to the submission it came from, so "Ver Leads"
-          // can show whether each lead actually reached the CRM (and which
-          // card) without anyone having to dig through server logs.
-          await query(
-            `UPDATE external_form_submissions SET deal_id = $1 WHERE id = $2`,
-            [dealResult.rows[0].id, submission.id]
-          );
-
-          emitLeadEvent({
-            organizationId: form.organization_id,
-            dealId: dealResult.rows[0].id,
-            contactPhone: phone || null,
-            eventType: 'lead_created',
-            payload: {
-              source: 'external_form',
-              form_id: form.id,
-              form_name: form.name,
-              funnel_id: form.crm_funnel_id,
-              stage_id: stageResult.rows[0].id,
-            },
-            source: 'external_form',
-          }).catch((err) => logError('emit external form lead_created failed', err));
-
-          setTimeout(() => {
-            onDealStageChanged(dealResult.rows[0].id, stageResult.rows[0].id, form.organization_id)
-              .catch((err) => logError('initial onDealStageChanged from external form failed', err));
-          }, 1500);
-        } else {
-          const prospectResult = await query(
-            `INSERT INTO crm_prospects (
-              organization_id, name, phone, email, city, state, source, custom_fields
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-            ON CONFLICT (carteira_id, phone) DO UPDATE SET
-              name = COALESCE(NULLIF(EXCLUDED.name, ''), crm_prospects.name),
-              email = COALESCE(NULLIF(EXCLUDED.email, ''), crm_prospects.email),
-              city = COALESCE(NULLIF(EXCLUDED.city, ''), crm_prospects.city),
-              state = COALESCE(NULLIF(EXCLUDED.state, ''), crm_prospects.state),
-              custom_fields = crm_prospects.custom_fields || EXCLUDED.custom_fields
-            RETURNING id`,
-            [
-              form.organization_id, name, phone, email, city, state,
-              form.name, JSON.stringify(data)
-            ]
-          );
-
-          const prospectId = prospectResult.rows[0]?.id;
-
-          if (prospectId) {
-            await query(
-              `UPDATE external_form_submissions SET prospect_id = $1 WHERE id = $2`,
-              [prospectId, submission.id]
-            );
-          }
-        }
-
-        if (phone) {
-          try {
-          const chatConnection = await resolveDefaultConnectionForUser(
-            form.organization_id,
-            assignedUserId,
-            form.connection_id || null
-          );
-
-          if (chatConnection?.id) {
-            await query(
-              `INSERT INTO chat_contacts (connection_id, phone, name, created_at, updated_at)
-               VALUES ($1, $2, $3, NOW(), NOW())
-               ON CONFLICT (connection_id, phone) DO UPDATE SET
-                 name = COALESCE(NULLIF(EXCLUDED.name, ''), chat_contacts.name),
-                 updated_at = NOW()`,
-              [chatConnection.id, await agendaPhone(chatConnection.id, phone), name]
-            );
-          }
-          } catch (chatContactError) {
-            logError('Error creating chat contact from external form:', chatContactError);
-          }
-        }
-
-        // Create notification alert for the form creator
-        if (form.created_by) {
-          try {
-            await query(
-              `INSERT INTO user_alerts (user_id, type, title, message, metadata)
-               VALUES ($1, 'new_lead', $2, $3, $4)`,
-              [
-                form.created_by,
-                '📝 Novo Lead via Formulário',
-                `${name || 'Novo lead'} preencheu o formulário "${form.name}"`,
-                JSON.stringify({
-                  source: 'form',
-                  form_name: form.name,
-                  form_slug: form.slug,
-                  lead_name: name,
-                  lead_phone: phone,
-                  lead_email: email,
-                  lead_target: normalizeLeadTarget(form.lead_target),
-                  assigned_user_id: assignedUserId,
-                })
-              ]
-            );
-          } catch (alertError) {
-            logError('Error creating alert for form submission:', alertError);
-          }
-        }
-
-      } catch (prospectError) {
-        logError(
-          shouldCreateCrmDeal ? 'Error creating CRM deal from form:' : 'Error creating prospect from form:',
-          prospectError
-        );
-        // Persist the error on the submission itself so "Ver Leads" can show
-        // exactly why a lead didn't reach the CRM, without anyone having to
-        // dig through server logs (which are too noisy on a busy instance).
-        try {
-          await query(
-            `UPDATE external_form_submissions SET routing_error = $1 WHERE id = $2`,
-            [String(prospectError?.message || prospectError).slice(0, 500), submission.id]
-          );
-        } catch (routingErrorSaveError) {
-          logError('Error saving routing_error on submission:', routingErrorSaveError);
-        }
-        // Don't fail the submission, just log the error
-      }
-    }
+    const assignedUserId = await routeLead({ form, formFields, submission, data, contact });
 
     // Increment submission count
     await query(
@@ -1472,15 +1831,30 @@ router.post('/public/:slug/submit', async (req, res) => {
     // form's generic trigger_flow_id, so the message can be tailored per
     // salesperson (e.g. "Hi, I'm João, thanks for signing up...").
     const sellerFlowId = form.round_robin_user_flows?.[assignedUserId] || null;
-    const flowIdToTrigger = sellerFlowId || form.trigger_flow_id;
+    // Sem on_finish: formulário salvo antes desta opção, continua como era
+    const onFinish = normalizeOnFinish(form.on_finish) || { type: 'flow', connection_mode: 'seller' };
+    const flowIdToTrigger = sellerFlowId || (onFinish.type === 'flow' ? form.trigger_flow_id : null);
 
-    if (flowIdToTrigger && phone) {
+    // O cadastro já está salvo: a pessoa não precisa esperar o envio
+    res.json(finalResponse);
+
+    if ((flowIdToTrigger || ['text', 'template'].includes(onFinish.type)) && phone) {
       try {
-        const flowConnection = await resolveDefaultConnectionForUser(
-          form.organization_id,
-          assignedUserId,
-          form.connection_id || null
-        );
+        const flowConnection = onFinish.connection_mode === 'fixed'
+          ? (await query(
+            'SELECT * FROM connections WHERE id = $1 AND organization_id = $2',
+            [form.connection_id, form.organization_id]
+          )).rows[0]
+          : await resolveDefaultConnectionForUser(form.organization_id, assignedUserId, form.connection_id || null);
+
+        if (!flowIdToTrigger) {
+          const message = { text: onFinish.text, template: onFinish.template };
+          const problem = messageProblem(flowConnection, message);
+          if (problem) throw new Error(problem);
+          await sendFormMessage({ connection: flowConnection, phone, rawName: name, formName: form.name, ...message });
+          await query('UPDATE external_form_submissions SET processed_at = NOW() WHERE id = $1', [submission.id]);
+          return;
+        }
 
         if (!flowConnection?.id) {
           throw new Error('Nenhuma conexão ativa encontrada para disparar o fluxo');
@@ -1536,6 +1910,9 @@ router.post('/public/:slug/submit', async (req, res) => {
         });
       } catch (flowError) {
         logError('Error triggering flow from form:', flowError);
+        await query('UPDATE external_form_submissions SET finish_error = $1 WHERE id = $2', [
+          String(flowError?.message || flowError).slice(0, 300), submission.id,
+        ]).catch(() => {});
       }
     }
 
@@ -1545,15 +1922,9 @@ router.post('/public/:slug/submit', async (req, res) => {
       phone
     });
 
-    res.json({
-      success: true,
-      thank_you_message: form.thank_you_message,
-      redirect_url: form.redirect_url,
-      redirect_delay_seconds: form.redirect_delay_seconds
-    });
   } catch (error) {
     logError('Error submitting form:', error);
-    res.status(500).json({ error: error.message });
+    if (!res.headersSent) res.status(500).json({ error: error.message });
   }
 });
 

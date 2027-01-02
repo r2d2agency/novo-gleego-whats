@@ -139,6 +139,7 @@ const getNavSections = (hasConnections: boolean): NavSection[] => [
       { name: "Campanhas", href: "/campanhas", icon: Send, pageKey: 'campanhas' },
       { name: "Sequências", href: "/sequencias", icon: RefreshCw, pageKey: 'sequencias', adminOnly: true },
       { name: "Fluxos Externos", href: "/fluxos-externos", icon: FileText, pageKey: 'fluxos_externos', adminOnly: true },
+      { name: "Recuperação de Leads", href: "/recuperacao-leads", icon: RefreshCw, pageKey: 'recuperacao_leads', adminOnly: true },
       { name: "Pesquisas", href: "/pesquisas", icon: Star, pageKey: 'pesquisas' },
       { name: "Integrações Meta", href: "/integracoes-meta", icon: Facebook, pageKey: 'integracoes_meta', adminOnly: true },
       { name: "Meta Lead Ads", href: "/meta-lead-ads", icon: Facebook, pageKey: 'meta_lead_ads', adminOnly: true },

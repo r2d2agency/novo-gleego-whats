@@ -27,13 +27,14 @@ import {
   Sparkles, X, Plus, Save, Loader2, Phone, BellRing, CalendarDays, Scissors,
   RefreshCw, Trash2, Package, CheckCircle2, XCircle, ShieldCheck, Users, CreditCard
 } from 'lucide-react';
-import { useAIAgents, AIAgent, AgentCapability, AIModels, CallAgentConfig, CallAgentRule, AppBarberService, AppBarberProfessional, AppBarberPaymentType, RequiredField, RequiredRules } from '@/hooks/use-ai-agents';
+import { useAIAgents, AIAgent, AgentCapability, AIModels, CallAgentConfig, CallAgentRule, AppBarberService, AppBarberProfessional, AppBarberPaymentType, RequiredField, RequiredRules, TagRule } from '@/hooks/use-ai-agents';
 import { useAuth } from '@/contexts/AuthContext';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/api';
 import { toast } from 'sonner';
 import { RequiredFieldsEditor } from './RequiredFieldsEditor';
 import { DealFunnelPicker } from './DealFunnelPicker';
+import { TagRulesEditor, tagRulesError } from './TagRulesEditor';
 import { FollowupEditor, defaultFollowup, followupError, parseFollowup } from './FollowupEditor';
 import { PsicoConnectionForm } from '@/components/psico-gleego/PsicoConnectionForm';
 
@@ -150,6 +151,7 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
     required_variables: [] as RequiredField[],
     required_rules: { max_attempts: 3 } as RequiredRules,
     followup_config: defaultFollowup(),
+    tag_rules: [] as TagRule[],
     inactivity_timeout_minutes: 0,
     inactivity_message: 'Como não recebi sua resposta, vou encerrar nosso atendimento por aqui. Se precisar, é só me chamar novamente! 😊',
     call_agent_config: { allow_all: true, allowed_agent_ids: [], rules: [] } as CallAgentConfig,
@@ -202,6 +204,7 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
           required_variables: Array.isArray((agent as any).required_variables) ? (agent as any).required_variables : [],
           required_rules: { max_attempts: 3, ...(agent.required_rules || {}) },
           followup_config: parseFollowup(agent.followup_config),
+          tag_rules: agent.tag_rules || [],
           inactivity_timeout_minutes: normalizeNumber((agent as any).inactivity_timeout_minutes, 0),
           inactivity_message: (agent as any).inactivity_message || 'Como não recebi sua resposta, vou encerrar nosso atendimento por aqui. Se precisar, é só me chamar novamente! 😊',
           call_agent_config: { ...defaultCallAgentConfig, ...parsedConfig },
@@ -241,6 +244,7 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
           required_variables: [],
           required_rules: { max_attempts: 3 },
           followup_config: defaultFollowup(),
+          tag_rules: [],
           inactivity_timeout_minutes: 0,
           inactivity_message: 'Como não recebi sua resposta, vou encerrar nosso atendimento por aqui. Se precisar, é só me chamar novamente! 😊',
           call_agent_config: defaultCallAgentConfig,
@@ -306,9 +310,9 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
       toast.error('Nome é obrigatório');
       return;
     }
-    const followupProblem = followupError(formData.followup_config);
-    if (followupProblem) {
-      toast.error(followupProblem);
+    const problem = followupError(formData.followup_config) || tagRulesError(formData.tag_rules);
+    if (problem) {
+      toast.error(problem);
       return;
     }
 
@@ -653,6 +657,11 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
                     </Fragment>
                   ))}
                 </div>
+
+                <TagRulesEditor
+                  rules={formData.tag_rules}
+                  onChange={(tag_rules) => setFormData(prev => ({ ...prev, tag_rules }))}
+                />
 
                 {/* Schedule User Selector - shown when schedule_meetings or google_calendar is enabled */}
                 {(formData.capabilities.includes('schedule_meetings') || formData.capabilities.includes('google_calendar')) && (

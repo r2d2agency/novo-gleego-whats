@@ -29,6 +29,7 @@ import {
 import {
   SAVE_DATA_TOOL, buildRequiredFieldsPrompt, buildSaveDataTool, saveCustomerData, blockIfMissing, canTransfer, describeCollectedData,
 } from './agent-required-fields.js';
+import { TAG_TOOL, buildTagsPrompt, buildTagTool, setConversationTag } from './agent-tags.js';
 import { isRegularLinkInSchedule, isGlobalActivationInSchedule } from './agent-schedule.js';
 import { setLocalTypingStatus } from '../routes/evolution.js';
 
@@ -1431,6 +1432,7 @@ NUNCA diga "não tem horário" sem ter (1) consultado o dia pedido e (2) tentado
   }
 
   prompt += buildRequiredFieldsPrompt(agent, session);
+  prompt += await buildTagsPrompt(agent, session?.conversation_id);
 
   return prompt;
 }
@@ -1493,6 +1495,9 @@ async function buildToolsForAgent(agent, capabilities, organizationId) {
 
   const saveDataTool = buildSaveDataTool(agent);
   if (saveDataTool) tools.push(saveDataTool);
+
+  const tagTool = buildTagTool(agent);
+  if (tagTool) tools.push(tagTool);
 
   // Always allow transfer to human if requested by capabilities or if it's a core function
   if (capabilities.includes('respond_messages')) {
@@ -2042,6 +2047,8 @@ function createToolExecutor(organizationId, userId, agent, session, connection, 
     switch (toolName) {
       case SAVE_DATA_TOOL:
         return saveCustomerData(agent, session, args);
+      case TAG_TOOL:
+        return setConversationTag({ agent, organizationId, conversationId: session?.conversation_id, args });
       case PASS_TOOL:
         return passToAgent(agent, organizationId, session, args);
       case 'transfer_to_human':

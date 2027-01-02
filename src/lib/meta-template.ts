@@ -14,6 +14,7 @@ export interface MetaTemplate {
   category?: string;
   status?: string;
   connection_name?: string;
+  connection_id?: string;
   components: TemplateComponent[] | null;
 }
 

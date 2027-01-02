@@ -2736,6 +2736,9 @@ EXCEPTION WHEN duplicate_column THEN null; END $$;
 -- Tentativas quando o cliente para de responder (lib/agent-followup.js)
 ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS followup_config JSONB DEFAULT '{}';
 
+-- Tags automáticas (lib/agent-tags.js): [{"tag": "Quente", "when": "..."}]
+ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS tag_rules JSONB DEFAULT '[]';
+
 -- AppBarber integration columns
 DO $$ BEGIN
   ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS appbarber_api_key TEXT;
@@ -3077,6 +3080,27 @@ DO $$ BEGIN
     ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS round_robin_user_flows JSONB DEFAULT '{}'::jsonb;
     ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS deal_title_template VARCHAR(255);
 EXCEPTION WHEN duplicate_column THEN null; END $$;
+
+-- Caminhos do fluxo externo (lib/form-logic.js): condições por pergunta e finais por resposta
+ALTER TABLE external_form_fields ADD COLUMN IF NOT EXISTS logic JSONB DEFAULT '{}';
+ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS endings JSONB DEFAULT '[]';
+
+-- Cadastro incompleto: salvo assim que tem nome e WhatsApp; o token liga ao envio final
+ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS save_partial BOOLEAN DEFAULT false;
+ALTER TABLE external_form_submissions ADD COLUMN IF NOT EXISTS is_partial BOOLEAN DEFAULT false;
+ALTER TABLE external_form_submissions ADD COLUMN IF NOT EXISTS partial_token VARCHAR(64);
+ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS recovery JSONB DEFAULT '{}';
+ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS on_finish JSONB;
+ALTER TABLE external_form_submissions ADD COLUMN IF NOT EXISTS finish_error TEXT;
+ALTER TABLE external_form_submissions ADD COLUMN IF NOT EXISTS recovery_step INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE external_form_submissions ADD COLUMN IF NOT EXISTS recovery_at TIMESTAMPTZ;
+ALTER TABLE external_form_submissions ADD COLUMN IF NOT EXISTS recovery_status VARCHAR(20);
+ALTER TABLE external_form_submissions ADD COLUMN IF NOT EXISTS recovery_error TEXT;
+ALTER TABLE external_form_submissions ADD COLUMN IF NOT EXISTS recovery_conversation_id UUID;
+ALTER TABLE external_form_submissions ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
+CREATE UNIQUE INDEX IF NOT EXISTS idx_external_form_submissions_token ON external_form_submissions(partial_token);
+CREATE INDEX IF NOT EXISTS idx_external_form_submissions_partial ON external_form_submissions(form_id, updated_at) WHERE is_partial;
+CREATE INDEX IF NOT EXISTS idx_external_form_submissions_form_phone ON external_form_submissions(form_id, phone);
 `;
 
 // ============================================

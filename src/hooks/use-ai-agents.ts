@@ -86,6 +86,12 @@ export interface RequiredField {
   before?: 'transfer' | 'advance';
 }
 
+/** Tag que a IA coloca na conversa e quando */
+export interface TagRule {
+  tag: string;
+  when: string;
+}
+
 export interface RequiredRules {
   /** Tentativas até liberar sem o dado. 0 = nunca libera */
   max_attempts?: number;
@@ -151,6 +157,7 @@ export interface AIAgent {
   inactivity_timeout_minutes: number;
   inactivity_message: string;
   followup_config?: FollowupConfig;
+  tag_rules?: TagRule[];
   default_department_id: string | null;
   default_user_id: string | null;
   lead_scoring_criteria: Record<string, unknown>;

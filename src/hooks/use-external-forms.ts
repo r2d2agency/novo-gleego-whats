@@ -1,17 +1,85 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api, API_URL } from "@/lib/api";
 import { toast } from "sonner";
+import type { WelcomeMetaTemplate } from "@/hooks/use-crm-automation";
+
+/** Condição sobre a resposta de uma pergunta */
+export interface FieldRule {
+  field_key: string;
+  op: "eq" | "neq" | "contains" | "filled" | "empty";
+  value: string;
+}
+
+export interface FieldLogic {
+  match: "all" | "any";
+  /** Quando a pergunta aparece; vazio = sempre */
+  rules: FieldRule[];
+  /** Respostas que encerram o formulário nesta pergunta */
+  finish_on: string[];
+}
+
+/** Mensagem e link finais de quem deu uma certa resposta */
+export interface FormEnding extends FieldRule {
+  message: string;
+  redirect_url?: string;
+}
 
 export interface FormField {
   id?: string;
   field_key: string;
   field_label: string;
-  field_type: "text" | "phone" | "whatsapp" | "email" | "select" | "textarea" | "rating_stars" | "cpf" | "cnpj";
+  field_type: "text" | "phone" | "whatsapp" | "email" | "select" | "textarea" | "rating_stars" | "cpf" | "cnpj" | "yes_no";
   placeholder?: string;
   is_required: boolean;
   validation_regex?: string;
   options?: string[];
   position?: number;
+  logic?: Partial<FieldLogic> | null;
+}
+
+export interface RecoveryStep {
+  every: number;
+  unit: "minutes" | "hours" | "days";
+  text: string;
+  template?: WelcomeMetaTemplate | null;
+}
+
+/** Mensagem no WhatsApp para quem não terminou o formulário */
+export interface FormRecovery {
+  enabled: boolean;
+  connection_id: string | null;
+  link_base?: string | null;
+  start: string;
+  end: string;
+  steps: RecoveryStep[];
+}
+
+/** Mensagem no WhatsApp ao terminar o cadastro */
+export interface OnFinish {
+  type: "none" | "flow" | "text" | "template";
+  /** fixed: a conexão escolhida no formulário. seller: a do vendedor que recebeu o lead */
+  connection_mode: "fixed" | "seller";
+  text: string;
+  template?: WelcomeMetaTemplate | null;
+}
+
+export type RecoveryStatus = "waiting" | "sent" | "replied" | "recovered" | "converted" | "discarded" | "error";
+
+export interface RecoveryLead {
+  id: string;
+  form_id: string;
+  form_name: string;
+  name: string;
+  phone: string;
+  email?: string;
+  data: Record<string, string>;
+  updated_at: string;
+  status: RecoveryStatus;
+  recovery_step: number;
+  recovery_at?: string | null;
+  recovery_error?: string | null;
+  steps_total: number;
+  next_at?: string | null;
 }
 
 export interface ExternalForm {
@@ -39,6 +107,11 @@ export interface ExternalForm {
   // Post-submission
   thank_you_message: string;
   redirect_url?: string;
+  endings?: FormEnding[];
+  /** Salva quem informou nome e WhatsApp e não terminou */
+  save_partial?: boolean;
+  recovery?: FormRecovery;
+  on_finish?: OnFinish | null;
   trigger_flow_id?: string;
   connection_id?: string;
   lead_target?: "prospect" | "crm";
@@ -99,6 +172,8 @@ export interface FormSubmission {
   stage_name?: string;
   deal_owner_name?: string;
   routing_error?: string;
+  is_partial?: boolean;
+  finish_error?: string | null;
   referrals?: { name: string; phone: string }[];
   utm_source?: string;
   utm_medium?: string;
@@ -173,11 +248,12 @@ export function useExternalForms() {
   /** Uma página de leads; start/end (AAAA-MM-DD) são dias no horário de Brasília */
   const getSubmissions = (
     formId: string,
-    opts: { page: number; limit: number; start?: string; end?: string }
+    opts: { page: number; limit: number; start?: string; end?: string; status?: "complete" | "incomplete" }
   ) => {
     const params = new URLSearchParams({ page: String(opts.page), limit: String(opts.limit) });
     if (opts.start) params.set("start", opts.start);
     if (opts.end) params.set("end", opts.end);
+    if (opts.status) params.set("status", opts.status);
     return api<{ rows: FormSubmission[]; total: number }>(`/api/external-forms/${formId}/submissions?${params}`);
   };
 
@@ -241,6 +317,36 @@ export async function validatePublicPhone(
   return { valid: true, checked: false };
 }
 
+/** Respostas de quem voltou pelo link da mensagem; null se já terminou ou o link venceu */
+export async function resumePartialForm(slug: string, token: string): Promise<Record<string, string> | null> {
+  for (const base of new Set([API_URL, window.location.origin].filter(Boolean))) {
+    try {
+      const res = await fetch(`${base}/api/external-forms/public/${slug}/partial/${encodeURIComponent(token)}`);
+      if (res.ok) return (await res.json()).data || null;
+    } catch {
+      // tenta o próximo endereço
+    }
+  }
+  return null;
+}
+
+/** Salva o cadastro incompleto. Nunca atrapalha quem está respondendo. */
+export async function savePartialForm(slug: string, token: string, data: Record<string, string>, meta: Record<string, string | undefined>) {
+  for (const base of new Set([API_URL, window.location.origin].filter(Boolean))) {
+    try {
+      const res = await fetch(`${base}/api/external-forms/public/${slug}/partial`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ data, partial_token: token, ...meta }),
+        keepalive: true,
+      });
+      if (res.ok) return;
+    } catch {
+      // tenta o próximo endereço
+    }
+  }
+}
+
 export async function submitPublicForm(
   slug: string,
   data: Record<string, string>,
@@ -250,6 +356,7 @@ export async function submitPublicForm(
     utm_campaign?: string;
     referrer?: string;
     referrals?: { name: string; phone: string }[];
+    partial_token?: string;
   }
 ): Promise<{ success: boolean; thank_you_message?: string; redirect_url?: string; redirect_delay_seconds?: number }> {
   const baseUrls = [API_URL, window.location.origin].filter(Boolean);

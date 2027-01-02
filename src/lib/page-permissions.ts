@@ -36,6 +36,7 @@ export const PAGE_PERMISSIONS = [
   { key: 'campanhas', label: 'Campanhas', section: 'Disparos', icon: 'Send' },
   { key: 'sequencias', label: 'Sequências', section: 'Disparos', icon: 'RefreshCw' },
   { key: 'fluxos_externos', label: 'Fluxos Externos', section: 'Disparos', icon: 'FileText' },
+  { key: 'recuperacao_leads', label: 'Recuperação de Leads', section: 'Disparos', icon: 'RefreshCw' },
   { key: 'webhooks', label: 'Webhooks', section: 'Disparos', icon: 'Webhook' },
   { key: 'ctwa_analytics', label: 'CTWA Analytics', section: 'Disparos', icon: 'MousePointerClick' },
   { key: 'integracoes_meta', label: 'Integrações Meta', section: 'Disparos', icon: 'Facebook' },
