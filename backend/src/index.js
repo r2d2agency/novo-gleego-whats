@@ -32,6 +32,8 @@ import crmRoutes from './routes/crm.js';
 import { phoneVariants } from './lib/crm-conversation.js';
 import crmCarteiraRoutes from './routes/crm-carteira.js';
 import apiTokensRoutes from './routes/api-tokens.js';
+import { panel as cybercorePanel, machine as cybercoreMachine } from './routes/cybercore.js';
+import { startCybercoreSync } from './lib/cybercore.js';
 import mcpRoutes, { setInternalApiBase } from './mcp/mcp-server.js';
 import crmAutomationRoutes from './routes/crm-automation.js';
 import emailRoutes from './routes/email.js';
@@ -1157,6 +1159,8 @@ app.use('/api/departments', departmentsRoutes);
 app.use('/api/flows', flowsRoutes);
 app.use('/api/api-tokens', apiTokensRoutes);
 app.use('/api/mcp', mcpRoutes);
+app.use('/api/cybercore', cybercorePanel);
+app.use('/api/integrations/cybercore', cybercoreMachine);
 app.use('/api/crm/carteira', crmCarteiraRoutes);
 app.use('/api/crm', crmRoutes);
 app.use('/api/crm/automation', crmAutomationRoutes);
@@ -1319,6 +1323,7 @@ async function retryFailedSteps() {
 }
 
 initDatabaseUntilReady().then(() => {
+    startCybercoreSync();
   retryFailedSteps()
     .catch((err) => console.error('🛑 Error retrying database steps:', err))
     .then(createIndexes);

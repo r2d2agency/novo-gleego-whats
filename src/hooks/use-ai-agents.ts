@@ -74,7 +74,8 @@ export type AgentCapability =
   | 'qualify_leads'
   | 'call_agent'
   | 'transcribe_audio'
-  | 'appbarber';
+  | 'appbarber'
+  | 'it_support';
 
 export interface RequiredField {
   name: string;

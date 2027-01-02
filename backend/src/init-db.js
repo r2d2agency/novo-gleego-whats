@@ -2465,6 +2465,7 @@ DO $$ BEGIN ALTER TYPE agent_capability ADD VALUE IF NOT EXISTS 'call_agent'; EX
 DO $$ BEGIN ALTER TYPE agent_capability ADD VALUE IF NOT EXISTS 'transcribe_audio'; EXCEPTION WHEN duplicate_object THEN null; END $$;
 DO $$ BEGIN ALTER TYPE agent_capability ADD VALUE IF NOT EXISTS 'analyze_images'; EXCEPTION WHEN duplicate_object THEN null; END $$;
 DO $$ BEGIN ALTER TYPE agent_capability ADD VALUE IF NOT EXISTS 'appbarber'; EXCEPTION WHEN duplicate_object THEN null; END $$;
+DO $$ BEGIN ALTER TYPE agent_capability ADD VALUE IF NOT EXISTS 'it_support'; EXCEPTION WHEN duplicate_object THEN null; END $$;
 
 -- AI Agents main table
 CREATE TABLE IF NOT EXISTS ai_agents (
@@ -4503,6 +4504,36 @@ const migrationSteps = [
         created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
     );
     CREATE INDEX IF NOT EXISTS idx_user_api_tokens_user ON user_api_tokens (user_id);
+  `, critical: false },
+  { name: 'cyberCore', sql: `
+    CREATE TABLE IF NOT EXISTS cybercore_integrations (
+        organization_id UUID PRIMARY KEY REFERENCES organizations(id) ON DELETE CASCADE,
+        token_hash VARCHAR(64) NOT NULL UNIQUE,
+        token_prefix VARCHAR(16) NOT NULL,
+        created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+        secret_enc TEXT,
+        company_id UUID,
+        company_name TEXT,
+        connected_at TIMESTAMP WITH TIME ZONE
+    );
+    CREATE TABLE IF NOT EXISTS cybercore_tickets (
+        ticket_id UUID PRIMARY KEY,
+        organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+        conversation_id UUID NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        ticket_number INTEGER NOT NULL,
+        live BOOLEAN NOT NULL DEFAULT false,
+        held BOOLEAN NOT NULL DEFAULT false,
+        live_at TIMESTAMP WITH TIME ZONE,
+        synced_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_cybercore_tickets_live ON cybercore_tickets (synced_at) WHERE live;
+    CREATE TABLE IF NOT EXISTS cybercore_deliveries (
+        id UUID PRIMARY KEY,
+        organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+        state VARCHAR(10) NOT NULL,
+        updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+    );
   `, critical: false },
   { name: 'Access Groups', sql: `
     CREATE TABLE IF NOT EXISTS access_groups (

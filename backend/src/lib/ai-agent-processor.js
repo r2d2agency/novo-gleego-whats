@@ -25,6 +25,7 @@ import {
   SAVE_DATA_TOOL, buildRequiredFieldsPrompt, buildSaveDataTool, saveCustomerData, blockIfMissing, canTransfer, describeCollectedData,
 } from './agent-required-fields.js';
 import { isRegularLinkInSchedule, isGlobalActivationInSchedule } from './agent-schedule.js';
+import { buildITPrompt, buildITTools, executeITTool, IT_TOOLS } from './cybercore.js';
 import { setLocalTypingStatus } from '../routes/evolution.js';
 
 // ==================== MESSAGE BATCHING ====================
@@ -1126,7 +1127,7 @@ function splitIntoHumanChunks(text) {
   return chunks;
 }
 
-async function sendSingleAgentMessage(connection, contactPhone, text, sessionId, maxRetries = 3) {
+export async function sendSingleAgentMessage(connection, contactPhone, text, sessionId, maxRetries = 3, label = null) {
   let lastError = null;
 
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
@@ -1159,7 +1160,7 @@ async function sendSingleAgentMessage(connection, contactPhone, text, sessionId,
                LEFT JOIN ai_agents a ON a.id = s.agent_id WHERE s.id = $1`,
             [sessionId]
           ).catch(() => ({ rows: [] }));
-          const aiAgentName = agentRow.rows[0]?.name || 'IA';
+          const aiAgentName = label || agentRow.rows[0]?.name || 'IA';
           if (echoed.rows.length === 0) {
             // sender_name 'Agente IA' marca a linha até o aviso do envio chegar (o webhook
             // reconhece pela marca quando o id do aviso é diferente do id da resposta).
@@ -1353,6 +1354,7 @@ NUNCA diga "não tem horário" sem ter (1) consultado o dia pedido e (2) tentado
     prompt += `\n\nSe o cliente pedir para falar com um humano ou atendente, responda educadamente que irá transferir.`;
   }
 
+  prompt += await buildITPrompt(agentCapabilitiesList, organizationId, session, session?.contact_phone);
   prompt += buildRequiredFieldsPrompt(agent, session);
 
   return prompt;
@@ -1417,6 +1419,8 @@ async function buildToolsForAgent(agent, capabilities, organizationId) {
      tools.push(buildAppBarberAppointmentTool());
      tools.push(buildAppBarberHistoryTool());
    }
+
+  tools.push(...await buildITTools(capabilities, organizationId));
 
   const specialists = await getSpecialists(agent, organizationId);
   tools.push(...buildSpecialistTools(specialists));
@@ -1989,6 +1993,7 @@ function createToolExecutor(organizationId, userId, agent, session, connection, 
     if (session?._passedTo) return 'O cliente já foi passado para outro agente. Não escreva mais nada.';
     const blocked = await blockIfMissing(agent, session, toolName, args);
     if (blocked) return blocked;
+    if (IT_TOOLS.includes(toolName)) return executeITTool(toolName, args, { organizationId, session, contactPhone });
 
     switch (toolName) {
       case SAVE_DATA_TOOL:

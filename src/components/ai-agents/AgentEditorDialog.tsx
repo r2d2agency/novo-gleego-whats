@@ -56,6 +56,7 @@ const ALL_CAPABILITIES: { id: AgentCapability; label: string; description: strin
   { id: 'qualify_leads', label: 'Qualificar Leads', description: 'Scoring automático baseado em dados' },
   { id: 'call_agent', label: 'Trabalhar com Outros Agentes', description: 'Consulta os agentes que você escolher ou passa o cliente para eles' },
   { id: 'appbarber', label: 'AppBarber (Agendamento)', description: 'Integra com AppBarber para consultar serviços, horários e agendar clientes' },
+  { id: 'it_support', label: 'Suporte de TI (cyberCore)', description: 'Consulta a máquina da pessoa, abre e confirma chamados. Conecte antes em Configurações > IA' },
 ];
 
 const DEFAULT_SYSTEM_PROMPT = `Você é um assistente virtual profissional e prestativo. Seu objetivo é ajudar os clientes de forma clara, objetiva e amigável.
