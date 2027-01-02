@@ -46,12 +46,14 @@ import {
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/contexts/AuthContext";
 import { useCRMSegments } from "@/hooks/use-crm-config";
+import { readSpreadsheet } from "@/lib/read-spreadsheet";
 import { segmentKey } from "@/lib/segment-match";
 import { CompanyImportSegments, SegmentRow, buildSegmentRows, isSegmentRowPending } from "./CompanyImportSegments";
 
 interface ImportedCompany {
   name: string;
   cnpj?: string;
+  internal_code?: string;
   email?: string;
   phone?: string;
   city?: string;
@@ -74,6 +76,7 @@ interface ImportedCompany {
 interface ColumnMapping {
   name: string;
   cnpj?: string;
+  internal_code?: string;
   email?: string;
   phone?: string;
   city?: string;
@@ -116,26 +119,13 @@ const ZERO: Totals = { done: 0, imported: 0, updated: 0, skipped: 0, failed: 0 }
 const fmt = (n: number) => n.toLocaleString("pt-BR");
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** Lê a planilha num worker (não trava a tela) */
-function readSpreadsheet(file: File): Promise<{ headers: string[]; rows: string[][] }> {
-  return new Promise((resolve, reject) => {
-    const worker = new Worker(new URL("../../workers/spreadsheet.worker.ts", import.meta.url), { type: "module" });
-    worker.onmessage = (e) => {
-      worker.terminate();
-      if (e.data?.ok) resolve({ headers: e.data.headers, rows: e.data.rows });
-      else reject(new Error(e.data?.error || "Erro ao ler a planilha"));
-    };
-    worker.onerror = (e) => { worker.terminate(); reject(new Error(e.message || "Erro ao ler a planilha")); };
-    file.arrayBuffer().then((buf) => worker.postMessage(buf, [buf]), reject);
-  });
-}
-
 // Nomes de coluna que cada campo reconhece (o primeiro é o preferido)
 const FIELD_ALIASES: Record<keyof ColumnMapping, string[]> = {
   name: ["nome fantasia", "nome", "fantasia", "nome da empresa", "empresa", "company", "name", "organizacao", "razao social"],
   razao_social: ["razao social", "nome empresarial"],
   nome_fantasia: ["nome fantasia", "fantasia"],
   cnpj: ["cnpj", "cpf/cnpj", "cnpj/cpf", "documento", "tax id", "ein"],
+  internal_code: ["codigo interno", "cod interno", "cod. interno"],
   email: ["e-mail", "email", "correio eletronico"],
   phone: ["telefone", "fone", "phone", "telefone principal", "tel"],
   city: ["cidade", "municipio", "city"],
@@ -168,7 +158,7 @@ function detectColumnMapping(headers: string[]): ColumnMapping {
   const options: { field: keyof ColumnMapping; header: string; score: number }[] = [];
   for (const header of headers) {
     const h = normalizeText(header);
-    if (!h || /^(codigo|cod\.?|id)\b/.test(h)) continue;
+    if (!h || (/^(codigo|cod\.?|id)\b/.test(h) && !/^cod(igo|\.)? interno/.test(h))) continue;
     for (const [field, aliases] of Object.entries(FIELD_ALIASES) as [keyof ColumnMapping, string[]][]) {
       aliases.forEach((alias, i) => {
         let score = 0;
@@ -318,7 +308,7 @@ export function CompanyImportDialog({
 
     const col = (h?: string) => (h ? headers.indexOf(h) : -1);
     const idx = {
-      name: col(mapping.name), cnpj: col(mapping.cnpj), email: col(mapping.email), phone: col(mapping.phone), city: col(mapping.city),
+      name: col(mapping.name), cnpj: col(mapping.cnpj), internal_code: col(mapping.internal_code), email: col(mapping.email), phone: col(mapping.phone), city: col(mapping.city),
       state: col(mapping.state), address: col(mapping.address), website: col(mapping.website), notes: col(mapping.notes), segment: col(mapping.segment),
       razao_social: col(mapping.razao_social), nome_fantasia: col(mapping.nome_fantasia), zip_code: col(mapping.zip_code), owner: col(mapping.owner),
       street: col(mapping.street), number: col(mapping.number), complement: col(mapping.complement), district: col(mapping.district),
@@ -341,6 +331,7 @@ export function CompanyImportDialog({
     const mappedCompanies: ImportedCompany[] = rawRows.map((r) => ({
       name: get(r, idx.name) || get(r, idx.nome_fantasia) || get(r, idx.razao_social) || "Sem nome",
       cnpj: idx.cnpj >= 0 ? normalizeValue(r[idx.cnpj], "cnpj") || undefined : undefined,
+      internal_code: get(r, idx.internal_code),
       email: get(r, idx.email),
       phone: idx.phone >= 0 ? normalizeValue(r[idx.phone], "phone") || undefined : undefined,
       city: get(r, idx.city),
@@ -441,7 +432,7 @@ export function CompanyImportDialog({
       if (!c.selected || !c.name) continue;
       const row = segmentByKey.get(segmentKey(c.segment || ""));
       payload.push({
-        name: c.name, cnpj: c.cnpj, email: c.email, phone: c.phone, city: c.city, state: c.state,
+        name: c.name, cnpj: c.cnpj, internal_code: c.internal_code, email: c.email, phone: c.phone, city: c.city, state: c.state,
         address: c.address, website: c.website, notes: c.notes,
         razao_social: c.razao_social, nome_fantasia: c.nome_fantasia, zip_code: c.zip_code, owner: c.owner, custom_fields: c.custom_fields,
         segment_id: row?.choice === "link" ? row.segmentId || undefined : undefined,
@@ -464,6 +455,7 @@ export function CompanyImportDialog({
     { key: "razao_social", label: "Razão Social" },
     { key: "nome_fantasia", label: "Nome Fantasia" },
     { key: "cnpj", label: "CNPJ" },
+    { key: "internal_code", label: "Código interno" },
     { key: "email", label: "E-mail" },
     { key: "phone", label: "Telefone" },
     { key: "city", label: "Cidade" },
@@ -561,13 +553,14 @@ export function CompanyImportDialog({
 
           {/* Mapping Step */}
           {step === "mapping" && (
-            <div className="space-y-4 overflow-auto">
-              <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
+            <div className="flex min-h-0 flex-1 flex-col">
+              <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain pr-1">
+              <div className="grid grid-cols-2 md:grid-cols-3 gap-x-4 gap-y-3">
                 {/* Required field */}
-                <div className="space-y-2">
-                  <Label>Nome da Empresa *</Label>
+                <div className="min-w-0 space-y-1">
+                  <Label className="text-xs">Nome da Empresa *</Label>
                   <Select value={mapping.name} onValueChange={(v) => setMapping((m) => ({ ...m, name: v }))}>
-                    <SelectTrigger>
+                    <SelectTrigger className="h-9">
                       <SelectValue placeholder="Selecione a coluna" />
                     </SelectTrigger>
                     <SelectContent>
@@ -579,8 +572,8 @@ export function CompanyImportDialog({
 
                 {/* Optional fields */}
                 {OPTIONAL_FIELDS.map((field) => (
-                  <div key={field.key} className="space-y-2">
-                    <Label>{field.label}</Label>
+                  <div key={field.key} className="min-w-0 space-y-1">
+                    <Label className="text-xs">{field.label}</Label>
                     <Select
                       value={mapping[field.key] ?? UNMAPPED_VALUE}
                       onValueChange={(v) =>
@@ -590,7 +583,7 @@ export function CompanyImportDialog({
                         }))
                       }
                     >
-                      <SelectTrigger>
+                      <SelectTrigger className="h-9">
                         <SelectValue placeholder="Selecione a coluna" />
                       </SelectTrigger>
                       <SelectContent>
@@ -640,7 +633,8 @@ export function CompanyImportDialog({
                 </p>
               </div>
 
-              <div className="flex justify-between pt-4">
+              </div>
+              <div className="flex shrink-0 justify-between border-t pt-3">
                 <Button variant="outline" onClick={() => setStep("upload")}>Voltar</Button>
                 <Button onClick={applyMapping} disabled={!!mapping.segment && loadingSegments}>Continuar</Button>
               </div>

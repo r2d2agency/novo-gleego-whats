@@ -25,6 +25,7 @@ import { format, formatDistanceToNow } from "date-fns";
 import { ptBR } from "date-fns/locale";
 import SecretaryDiagnosticPanel from "@/components/secretaria/SecretaryDiagnosticPanel";
 import SecretaryFollowupsPanel from "@/components/secretaria/SecretaryFollowupsPanel";
+import { GEMINI_MODELS, OPENAI_MODELS } from '@/lib/ai-models';
 
 export default function SecretariaGrupos() {
   const {
@@ -906,18 +907,10 @@ export default function SecretariaGrupos() {
                       <SelectContent>
                         <SelectItem value="default">Padrão da organização</SelectItem>
                         {(config.ai_provider === 'openai' || (!config.ai_provider || config.ai_provider === 'default')) && (
-                          <>
-                            <SelectItem value="gpt-4o">GPT-4o (Recomendado)</SelectItem>
-                            <SelectItem value="gpt-4o-mini">GPT-4o Mini</SelectItem>
-                            <SelectItem value="gpt-4-turbo">GPT-4 Turbo</SelectItem>
-                          </>
+                          OPENAI_MODELS.map((m) => <SelectItem key={m.id} value={m.id}>{m.name}</SelectItem>)
                         )}
                         {(config.ai_provider === 'gemini' || (!config.ai_provider || config.ai_provider === 'default')) && (
-                          <>
-                            <SelectItem value="gemini-1.5-flash">Gemini 1.5 Flash (Recomendado)</SelectItem>
-                            <SelectItem value="gemini-1.5-pro">Gemini 1.5 Pro</SelectItem>
-                            <SelectItem value="gemini-2.0-flash">Gemini 2.0 Flash</SelectItem>
-                          </>
+                          GEMINI_MODELS.map((m) => <SelectItem key={m.id} value={m.id}>{m.name}</SelectItem>)
                         )}
                       </SelectContent>
                     </Select>

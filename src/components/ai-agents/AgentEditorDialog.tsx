@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { Fragment, useState, useEffect, useCallback } from 'react';
 import {
   Dialog,
   DialogContent,
@@ -27,12 +27,16 @@ import {
   Sparkles, X, Plus, Save, Loader2, Phone, BellRing, CalendarDays, Scissors,
   RefreshCw, Trash2, Package, CheckCircle2, XCircle, ShieldCheck, Users, CreditCard
 } from 'lucide-react';
-import { useAIAgents, AIAgent, AgentCapability, AIModels, CallAgentConfig, CallAgentRule, AppBarberService, AppBarberProfessional, AppBarberPaymentType, RequiredField, RequiredRules } from '@/hooks/use-ai-agents';
+import { useAIAgents, AIAgent, AgentCapability, AIModels, CallAgentConfig, CallAgentRule, AppBarberService, AppBarberProfessional, AppBarberPaymentType, RequiredField, RequiredRules, TagRule } from '@/hooks/use-ai-agents';
 import { useAuth } from '@/contexts/AuthContext';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/api';
 import { toast } from 'sonner';
 import { RequiredFieldsEditor } from './RequiredFieldsEditor';
+import { DealFunnelPicker } from './DealFunnelPicker';
+import { TagRulesEditor, tagRulesError } from './TagRulesEditor';
+import { FollowupEditor, defaultFollowup, followupError, parseFollowup } from './FollowupEditor';
+import { PsicoConnectionForm } from '@/components/psico-gleego/PsicoConnectionForm';
 
 interface AgentEditorDialogProps {
   open: boolean;
@@ -57,6 +61,7 @@ const ALL_CAPABILITIES: { id: AgentCapability; label: string; description: strin
   { id: 'call_agent', label: 'Trabalhar com Outros Agentes', description: 'Consulta os agentes que você escolher ou passa o cliente para eles' },
   { id: 'appbarber', label: 'AppBarber (Agendamento)', description: 'Integra com AppBarber para consultar serviços, horários e agendar clientes' },
   { id: 'it_support', label: 'Suporte de TI (cyberCore)', description: 'Consulta a máquina da pessoa, abre e confirma chamados. Conecte antes em Configurações > IA' },
+  { id: 'psico_gleego', label: 'Psico Gleego (Agenda da clínica)', description: 'Consulta horários, agenda, remarca e cancela nas agendas liberadas pela clínica' },
 ];
 
 const DEFAULT_SYSTEM_PROMPT = `Você é um assistente virtual profissional e prestativo. Seu objetivo é ajudar os clientes de forma clara, objetiva e amigável.
@@ -129,7 +134,7 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
     description: '',
     avatar_url: '',
     ai_provider: 'openai' as 'openai' | 'gemini' | 'openrouter',
-    ai_model: 'gpt-4o-mini',
+    ai_model: 'gpt-6-luna',
     ai_api_key: '',
     system_prompt: DEFAULT_SYSTEM_PROMPT,
     personality_traits: [] as string[],
@@ -146,6 +151,8 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
     takeover_timeout_seconds: 300,
     required_variables: [] as RequiredField[],
     required_rules: { max_attempts: 3 } as RequiredRules,
+    followup_config: defaultFollowup(),
+    tag_rules: [] as TagRule[],
     inactivity_timeout_minutes: 0,
     inactivity_message: 'Como não recebi sua resposta, vou encerrar nosso atendimento por aqui. Se precisar, é só me chamar novamente! 😊',
     call_agent_config: { allow_all: true, allowed_agent_ids: [], rules: [] } as CallAgentConfig,
@@ -156,6 +163,8 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
     notify_external_summary: true,
     default_user_id: '' as string,
     default_department_id: '' as string,
+    auto_create_deal_funnel_id: '',
+    auto_create_deal_stage_id: '',
     appbarber_api_key: '',
     appbarber_establishment_code: '',
   });
@@ -195,6 +204,8 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
           takeover_timeout_seconds: normalizeNumber((agent as any).takeover_timeout_seconds, 300),
           required_variables: Array.isArray((agent as any).required_variables) ? (agent as any).required_variables : [],
           required_rules: { max_attempts: 3, ...(agent.required_rules || {}) },
+          followup_config: parseFollowup(agent.followup_config),
+          tag_rules: agent.tag_rules || [],
           inactivity_timeout_minutes: normalizeNumber((agent as any).inactivity_timeout_minutes, 0),
           inactivity_message: (agent as any).inactivity_message || 'Como não recebi sua resposta, vou encerrar nosso atendimento por aqui. Se precisar, é só me chamar novamente! 😊',
           call_agent_config: { ...defaultCallAgentConfig, ...parsedConfig },
@@ -205,6 +216,8 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
           notify_external_summary: (agent as any).notify_external_summary !== false,
           default_user_id: agent.default_user_id || '',
           default_department_id: agent.default_department_id || '',
+          auto_create_deal_funnel_id: agent.auto_create_deal_funnel_id || '',
+          auto_create_deal_stage_id: agent.auto_create_deal_stage_id || '',
           appbarber_api_key: agent.appbarber_api_key || '',
           appbarber_establishment_code: agent.appbarber_establishment_code || '',
         });
@@ -214,7 +227,7 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
           description: '',
           avatar_url: '',
           ai_provider: 'openai',
-          ai_model: 'gpt-4o-mini',
+          ai_model: 'gpt-6-luna',
           ai_api_key: '',
           system_prompt: DEFAULT_SYSTEM_PROMPT,
           personality_traits: [],
@@ -231,6 +244,8 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
           takeover_timeout_seconds: 300,
           required_variables: [],
           required_rules: { max_attempts: 3 },
+          followup_config: defaultFollowup(),
+          tag_rules: [],
           inactivity_timeout_minutes: 0,
           inactivity_message: 'Como não recebi sua resposta, vou encerrar nosso atendimento por aqui. Se precisar, é só me chamar novamente! 😊',
           call_agent_config: defaultCallAgentConfig,
@@ -241,6 +256,8 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
           notify_external_summary: true,
           default_user_id: '',
           default_department_id: '',
+          auto_create_deal_funnel_id: '',
+          auto_create_deal_stage_id: '',
           appbarber_api_key: '',
           appbarber_establishment_code: '',
         });
@@ -292,6 +309,11 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
   const handleSave = async () => {
     if (!formData.name.trim()) {
       toast.error('Nome é obrigatório');
+      return;
+    }
+    const problem = followupError(formData.followup_config) || tagRulesError(formData.tag_rules);
+    if (problem) {
+      toast.error(problem);
       return;
     }
 
@@ -466,7 +488,7 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
                       <Select
                         value={formData.ai_provider}
                         onValueChange={(value: 'openai' | 'gemini' | 'openrouter') => {
-                          const defaultModel = value === 'openai' ? 'gpt-4o-mini' : value === 'gemini' ? 'gemini-2.5-flash' : 'openai/gpt-4o-mini';
+                          const defaultModel = value === 'openai' ? 'gpt-6-luna' : value === 'gemini' ? 'gemini-3.5-flash-lite' : 'openai/gpt-6-luna';
                           setFormData(prev => ({
                             ...prev,
                             ai_provider: value,
@@ -601,8 +623,8 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
               <TabsContent value="capabilities" className="space-y-2 mt-0">
                 <div className="grid gap-2">
                   {ALL_CAPABILITIES.map((cap) => (
+                    <Fragment key={cap.id}>
                     <div
-                      key={cap.id}
                       className={`flex items-center justify-between p-3 rounded-lg border cursor-pointer transition-colors ${
                         formData.capabilities.includes(cap.id)
                           ? 'border-primary bg-primary/5'
@@ -622,8 +644,25 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
                         onClick={(e) => e.stopPropagation()}
                       />
                     </div>
+                    {cap.id === 'create_deals' && formData.capabilities.includes('create_deals') && (
+                      <DealFunnelPicker
+                        funnelId={formData.auto_create_deal_funnel_id}
+                        stageId={formData.auto_create_deal_stage_id}
+                        onChange={(funnelId, stageId) => setFormData(prev => ({
+                          ...prev,
+                          auto_create_deal_funnel_id: funnelId,
+                          auto_create_deal_stage_id: stageId,
+                        }))}
+                      />
+                    )}
+                    </Fragment>
                   ))}
                 </div>
+
+                <TagRulesEditor
+                  rules={formData.tag_rules}
+                  onChange={(tag_rules) => setFormData(prev => ({ ...prev, tag_rules }))}
+                />
 
                 {/* Schedule User Selector - shown when schedule_meetings or google_calendar is enabled */}
                 {(formData.capabilities.includes('schedule_meetings') || formData.capabilities.includes('google_calendar')) && (
@@ -667,6 +706,18 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
                   />
                 )}
 
+
+                {formData.capabilities.includes('psico_gleego') && (
+                  <div className="mt-4 space-y-3 border-t pt-4">
+                    <div className="flex items-center gap-2">
+                      <CalendarDays className="h-4 w-4 text-primary" />
+                      <h4 className="font-medium text-sm">Agenda do Psico Gleego</h4>
+                    </div>
+                    {agent?.id
+                      ? <PsicoConnectionForm agentId={agent.id} />
+                      : <p className="text-sm text-muted-foreground">Salve o agente e abra de novo para conectar a agenda.</p>}
+                  </div>
+                )}
 
                 {formData.capabilities.includes('call_agent') && (
                   <div className="mt-4 space-y-3 border-t pt-4">
@@ -858,7 +909,7 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
                   {/* Takeover Timeout */}
                   <div className="border-t pt-4 space-y-4">
                     <div className="grid gap-2">
-                      <Label>Takeover (Assumir Controle) - {formData.takeover_timeout_seconds} segundos</Label>
+                      <Label>Takeover (Assumir Controle) - {formData.takeover_timeout_seconds < 60 ? `${formData.takeover_timeout_seconds} segundos` : `${String(formData.takeover_timeout_seconds / 60).replace('.', ',')} min`}</Label>
                       <Slider
                         value={[formData.takeover_timeout_seconds]}
                         onValueChange={([value]) => setFormData(prev => ({ ...prev, takeover_timeout_seconds: value }))}
@@ -867,7 +918,9 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
                         step={30}
                       />
                       <p className="text-xs text-muted-foreground">
-                        Quando você responde pelo WhatsApp, o agente pausa por este tempo
+                        Quando alguém da equipe responde pelo chat ou pelo WhatsApp do celular (UAZAPI), o agente pausa
+                        por este tempo nessa conversa. Cada mensagem recomeça a contagem. Para ele não voltar sozinho,
+                        use o botão Assumir no chat.
                       </p>
                     </div>
                   </div>
@@ -879,10 +932,15 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
                     onRulesChange={(required_rules) => setFormData(prev => ({ ...prev, required_rules }))}
                   />
 
+                  <FollowupEditor
+                    value={formData.followup_config}
+                    onChange={(followup_config) => setFormData(prev => ({ ...prev, followup_config }))}
+                  />
+
                   {/* Inactivity Timeout */}
                   <div className="border-t pt-4 space-y-4">
                     <div className="grid gap-2">
-                      <Label>Timeout de Inatividade - {formData.inactivity_timeout_minutes} minutos</Label>
+                      <Label>Encerrar por inatividade - {formData.inactivity_timeout_minutes} minutos</Label>
                       <Slider
                         value={[formData.inactivity_timeout_minutes]}
                         onValueChange={([value]) => setFormData(prev => ({ ...prev, inactivity_timeout_minutes: value }))}
@@ -891,7 +949,8 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
                         step={5}
                       />
                       <p className="text-xs text-muted-foreground">
-                        Envia uma mensagem de encerramento se o usuário parar de responder. 0 = desabilitado.
+                        Envia uma mensagem de encerramento se o cliente parar de responder. 0 = desabilitado.
+                        {formData.followup_config.enabled && ' Só conta depois da última tentativa acima.'}
                       </p>
                     </div>
 

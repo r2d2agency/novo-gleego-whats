@@ -125,9 +125,9 @@ function inferProviderFromKey(apiKey, fallbackProvider = null) {
 }
 
 function defaultModelForProvider(provider) {
-  if (provider === 'gemini') return 'gemini-2.5-flash';
-  if (provider === 'openrouter') return 'openai/gpt-4o-mini';
-  return 'gpt-4o-mini';
+  if (provider === 'gemini') return 'gemini-3.5-flash-lite';
+  if (provider === 'openrouter') return 'openai/gpt-6-luna';
+  return 'gpt-6-luna';
 }
 
 function getEnvKeyForProvider(provider) {

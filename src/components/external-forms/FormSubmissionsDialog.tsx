@@ -27,6 +27,7 @@ import { useExternalForms, ExternalForm, FormSubmission } from "@/hooks/use-exte
 
 const PAGE_SIZE = 25;
 
+type Status = "all" | "complete" | "incomplete";
 type Period = "all" | "today" | "yesterday" | "last_7" | "last_30" | "this_month" | "custom";
 const ymd = (d: Date) => format(d, "yyyy-MM-dd");
 
@@ -75,6 +76,8 @@ export function FormSubmissionsDialog({
   const [page, setPage] = useState(1);
   const [period, setPeriod] = useState<Period>("all");
   const [range, setRange] = useState({ start: "", end: "" });
+  const [status, setStatus] = useState<Status>("all");
+  const filters = { ...range, status: status === "all" ? undefined : status };
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
@@ -90,7 +93,7 @@ export function FormSubmissionsDialog({
     let current = true; // ignora a resposta de um filtro que já mudou
     setLoading(true);
     setError(null);
-    getSubmissions(form.id, { page, limit: PAGE_SIZE, ...range })
+    getSubmissions(form.id, { page, limit: PAGE_SIZE, ...filters })
       .then((data) => {
         if (!current) return;
         setSubmissions(data.rows);
@@ -100,7 +103,7 @@ export function FormSubmissionsDialog({
       .finally(() => { if (current) setLoading(false); });
     return () => { current = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, form.id, page, range.start, range.end, invalidRange, reloadKey]);
+  }, [open, form.id, page, range.start, range.end, status, invalidRange, reloadKey]);
 
   const changeRange = (next: { start: string; end: string }) => {
     setRange(next);
@@ -118,7 +121,7 @@ export function FormSubmissionsDialog({
     try {
       const all = new Map<string, FormSubmission>();
       for (let p = 1; ; p++) {
-        const data = await getSubmissions(form.id, { page: p, limit: 1000, ...range });
+        const data = await getSubmissions(form.id, { page: p, limit: 1000, ...filters });
         data.rows.forEach((r) => all.set(r.id, r));
         if (data.rows.length < 1000) break;
       }
@@ -134,14 +137,14 @@ export function FormSubmissionsDialog({
 
       const header = [
         "Data", "Nome", "Telefone", "E-mail", "Cidade", "UF", ...questions.values(),
-        "Status", "Funil", "Etapa", "Dono", "Erro", "Indicações", "UTM origem", "UTM mídia", "UTM campanha",
+        "Cadastro", "Mensagem ao terminar", "Status", "Funil", "Etapa", "Dono", "Erro", "Indicações", "UTM origem", "UTM mídia", "UTM campanha",
       ];
       const rows = [...all.values()].map((s) => [
         formatDateTime(s.created_at),
         s.name || s.data?.name, s.phone || s.data?.phone, s.email || s.data?.email,
         s.city || s.data?.city, s.state || s.data?.state,
         ...[...questions.keys()].map((k) => s.data?.[k]),
-        statusLabel(s), s.funnel_name, s.stage_name, s.deal_owner_name, s.routing_error,
+        s.is_partial ? "Incompleto" : "Completo", s.finish_error ? `Não enviada: ${s.finish_error}` : "", statusLabel(s), s.funnel_name, s.stage_name, s.deal_owner_name, s.routing_error,
         Array.isArray(s.referrals) ? s.referrals.map((r) => `${r.name} (${r.phone})`).join("; ") : "",
         s.utm_source, s.utm_medium, s.utm_campaign,
       ].map(asText));
@@ -207,6 +210,17 @@ export function FormSubmissionsDialog({
               </div>
             </>
           )}
+          <div className="grid gap-1.5 w-full sm:w-40">
+            <Label>Cadastro</Label>
+            <Select value={status} onValueChange={(v) => { setStatus(v as Status); setPage(1); }}>
+              <SelectTrigger aria-label="Cadastro"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">Todos</SelectItem>
+                <SelectItem value="complete">Completos</SelectItem>
+                <SelectItem value="incomplete">Incompletos</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
           <div className="flex gap-2 sm:ml-auto">
             <Button variant="outline" size="sm" onClick={navigateToProspects}>
               <ExternalLink className="h-4 w-4 mr-2" />
@@ -236,9 +250,9 @@ export function FormSubmissionsDialog({
           <div className="flex flex-col items-center justify-center py-12 text-center">
             <Users className="h-12 w-12 text-muted-foreground mb-4" />
             <p className="text-muted-foreground">
-              {range.start || range.end ? "Nenhum lead nesse período" : "Nenhum lead capturado ainda"}
+              {range.start || range.end || status !== "all" ? "Nenhum lead com esse filtro" : "Nenhum lead capturado ainda"}
             </p>
-            {!range.start && !range.end && (
+            {!range.start && !range.end && status === "all" && (
               <p className="text-sm text-muted-foreground">
                 Compartilhe o link do formulário para começar a receber leads
               </p>
@@ -262,6 +276,12 @@ export function FormSubmissionsDialog({
                     <TableRow key={sub.id}>
                       <TableCell className="font-medium">
                         {sub.name || sub.data?.name || "-"}
+                        {sub.is_partial && (
+                          <Badge variant="outline" className="ml-2 border-amber-500 text-amber-600">Incompleto</Badge>
+                        )}
+                        {sub.finish_error && (
+                          <p className="text-xs font-normal text-destructive">Mensagem não enviada: {sub.finish_error}</p>
+                        )}
                       </TableCell>
                       <TableCell>
                         {sub.phone || sub.data?.phone || "-"}

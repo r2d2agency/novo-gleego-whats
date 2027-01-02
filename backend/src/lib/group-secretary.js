@@ -11,6 +11,8 @@ import { logInfo, logError } from '../logger.js';
 import * as whatsappProvider from './whatsapp-provider.js';
 import { recordSecretaryEvent } from './group-secretary-diagnostic.js';
 import { normalizeBrazilDateTime } from './timezone.js';
+import { GEMINI_DEFAULT, geminiText, requestGemini } from './gemini.js';
+import { OPENAI_DEFAULT, readOpenAI, requestOpenAI } from './openai.js';
 
 /**
  * Analyze a group message with AI to detect requests and identify mentioned members
@@ -464,7 +466,7 @@ export async function getAIConfig(organizationId, config) {
   if (config.ai_api_key && config.ai_provider) {
     return {
       provider: config.ai_provider,
-      model: config.ai_model || (config.ai_provider === 'openai' ? 'gpt-4o-mini' : 'gemini-1.5-flash'),
+      model: config.ai_model || (config.ai_provider === 'openai' ? OPENAI_DEFAULT : GEMINI_DEFAULT),
       apiKey: config.ai_api_key,
     };
   }
@@ -480,7 +482,7 @@ export async function getAIConfig(organizationId, config) {
 
   return {
     provider: org.ai_provider,
-    model: org.ai_model || (org.ai_provider === 'openai' ? 'gpt-4o-mini' : 'gemini-1.5-flash'),
+    model: org.ai_model || (org.ai_provider === 'openai' ? OPENAI_DEFAULT : GEMINI_DEFAULT),
     apiKey: org.ai_api_key,
   };
 }
@@ -493,39 +495,14 @@ async function callAI(config, systemPrompt, userPrompt) {
     let response;
 
     if (config.provider === 'openai') {
-      response = await fetch('https://api.openai.com/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${config.apiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          model: config.model || 'gpt-4o-mini',
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: userPrompt },
-          ],
-          temperature: 0.3,
-          max_tokens: 500,
-          response_format: { type: 'json_object' },
-        }),
-      });
+      response = await requestOpenAI(config, [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ], { temperature: 0.3, maxTokens: 500, responseFormat: { type: 'json_object' } });
     } else if (config.provider === 'gemini') {
-      response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${config.model || 'gemini-2.0-flash'}:generateContent?key=${config.apiKey}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: `${systemPrompt}\n\n${userPrompt}` }] }],
-            generationConfig: {
-              temperature: 0.3,
-              maxOutputTokens: 500,
-              responseMimeType: 'application/json',
-            },
-          }),
-        }
-      );
+      response = await requestGemini(config, {
+        contents: [{ role: 'user', parts: [{ text: `${systemPrompt}\n\n${userPrompt}` }] }],
+      }, { temperature: 0.3, maxTokens: 500, responseFormat: { type: 'json_object' } });
     } else {
       logError('group_secretary', new Error(`Unsupported AI provider: ${config.provider}`));
       return null;
@@ -541,9 +518,9 @@ async function callAI(config, systemPrompt, userPrompt) {
     let content;
 
     if (config.provider === 'openai') {
-      content = data.choices?.[0]?.message?.content;
+      content = readOpenAI(data).content;
     } else {
-      content = data.candidates?.[0]?.content?.parts?.[0]?.text;
+      content = geminiText(data);
     }
 
     if (!content) return null;
@@ -850,39 +827,14 @@ async function callAINarrative(config, systemPrompt, userPrompt) {
   try {
     let response;
     if (config.provider === 'openai') {
-      response = await fetch('https://api.openai.com/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${config.apiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          model: config.model || 'gpt-4o-mini',
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: userPrompt },
-          ],
-          temperature: 0.4,
-          max_tokens: 1800,
-          response_format: { type: 'json_object' },
-        }),
-      });
+      response = await requestOpenAI(config, [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ], { temperature: 0.4, maxTokens: 1800, responseFormat: { type: 'json_object' } });
     } else if (config.provider === 'gemini') {
-      response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${config.model || 'gemini-2.0-flash'}:generateContent?key=${config.apiKey}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: `${systemPrompt}\n\n${userPrompt}` }] }],
-            generationConfig: {
-              temperature: 0.4,
-              maxOutputTokens: 1800,
-              responseMimeType: 'application/json',
-            },
-          }),
-        }
-      );
+      response = await requestGemini(config, {
+        contents: [{ role: 'user', parts: [{ text: `${systemPrompt}\n\n${userPrompt}` }] }],
+      }, { temperature: 0.4, maxTokens: 1800, responseFormat: { type: 'json_object' } });
     } else {
       return null;
     }
@@ -893,8 +845,8 @@ async function callAINarrative(config, systemPrompt, userPrompt) {
     }
     const data = await response.json();
     const content = config.provider === 'openai'
-      ? data.choices?.[0]?.message?.content
-      : data.candidates?.[0]?.content?.parts?.[0]?.text;
+      ? readOpenAI(data).content
+      : geminiText(data);
     if (!content) return null;
     return JSON.parse(content);
   } catch (e) {

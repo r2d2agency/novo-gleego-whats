@@ -3,6 +3,8 @@ import bcrypt from 'bcryptjs';
 import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
 import { cleanAIKey, getOrganizationAIConfig } from '../lib/ai-config.js';
+import { currentGeminiModel, requestGemini } from '../lib/gemini.js';
+import { currentOpenAIModel, requestOpenAI } from '../lib/openai.js';
 
 const router = Router();
 router.use(authenticate);
@@ -542,7 +544,7 @@ router.post('/:id/members', async (req, res) => {
 router.patch('/:id/members/:userId', async (req, res) => {
   try {
     const { id, userId } = req.params;
-    const { role, connection_ids, department_ids, is_active, permission_template_id } = req.body;
+    const { role, connection_ids, department_ids, is_active, permission_template_id, crm_view_all_deals } = req.body;
 
     // Check if user is admin/owner
     const memberCheck = await query(
@@ -578,6 +580,14 @@ router.patch('/:id/members/:userId', async (req, res) => {
       await query(
         `UPDATE organization_members SET permission_template_id = $1 WHERE organization_id = $2 AND user_id = $3`,
         [permission_template_id || null, id, userId]
+      );
+    }
+
+    // Ver todas as negociações do CRM, sem precisar ser gestor
+    if (typeof crm_view_all_deals === 'boolean') {
+      await query(
+        `UPDATE organization_members SET crm_view_all_deals = $1 WHERE organization_id = $2 AND user_id = $3`,
+        [crm_view_all_deals, id, userId]
       );
     }
 
@@ -932,30 +942,16 @@ router.post('/ai-config/test', async (req, res) => {
     // Test the connection based on provider
     let testResponse;
     if (resolvedProvider === 'openai') {
-      testResponse = await fetch('https://api.openai.com/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${actualApiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          model: resolvedModel || 'gpt-4o-mini',
-          messages: [{ role: 'user', content: 'Diga apenas "OK"' }],
-          max_tokens: 5,
-        }),
-      });
+      testResponse = await requestOpenAI(
+        { apiKey: actualApiKey, model: resolvedModel },
+        [{ role: 'user', content: 'Diga apenas "OK"' }],
+        { maxTokens: 16 }
+      );
     } else if (resolvedProvider === 'gemini') {
-      const geminiModel = resolvedModel || 'gemini-1.5-flash';
-      testResponse = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${actualApiKey}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: 'Diga apenas "OK"' }] }],
-            generationConfig: { maxOutputTokens: 5 },
-          }),
-        }
+      testResponse = await requestGemini(
+        { apiKey: actualApiKey, model: resolvedModel },
+        { contents: [{ role: 'user', parts: [{ text: 'Diga apenas "OK"' }] }] },
+        { maxTokens: 16 }
       );
     } else if (resolvedProvider === 'openrouter') {
       testResponse = await fetch('https://openrouter.ai/api/v1/chat/completions', {
@@ -967,9 +963,9 @@ router.post('/ai-config/test', async (req, res) => {
           'X-Title': 'Glee-go Whats',
         },
         body: JSON.stringify({
-          model: resolvedModel || 'openai/gpt-4o-mini',
+          model: currentGeminiModel(currentOpenAIModel(resolvedModel, 'openai/gpt-6-luna')),
           messages: [{ role: 'user', content: 'Diga apenas "OK"' }],
-          max_tokens: 5,
+          max_tokens: 16,
         }),
       });
     } else {

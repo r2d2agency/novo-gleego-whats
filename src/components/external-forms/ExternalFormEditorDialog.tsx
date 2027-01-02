@@ -36,7 +36,11 @@ import {
   Settings,
   MessageSquare,
 } from "lucide-react";
-import { useExternalForms, ExternalForm, FormField } from "@/hooks/use-external-forms";
+import { useExternalForms, ExternalForm, FormEnding, FormField } from "@/hooks/use-external-forms";
+import { describeLogic, isChoice, logicError, logicOf, tidyFields } from "@/lib/form-logic";
+import { EndingsEditor, FieldLogicEditor } from "./FieldLogicEditor";
+import { FinishMessageEditor, finishError, parseOnFinish } from "./FinishMessageEditor";
+import { RecoveryEditor, parseRecovery, recoveryError } from "./RecoveryEditor";
 import { useFlows } from "@/hooks/use-flows";
 import { useConnectionStatus } from "@/hooks/use-connection-status";
 import { useAuth } from "@/contexts/AuthContext";
@@ -69,6 +73,7 @@ const FIELD_TYPES = [
   { value: "cpf", label: "CPF" },
   { value: "cnpj", label: "CNPJ" },
   { value: "textarea", label: "Texto longo" },
+  { value: "yes_no", label: "Sim ou Não" },
   { value: "select", label: "Seleção" },
 ];
 
@@ -121,9 +126,13 @@ export function ExternalFormEditorDialog({
     google_ads_conversion_id: "",
     google_ads_conversion_label: "",
     deal_title_template: "",
+    save_partial: true,
   });
 
   const [fields, setFields] = useState<FormField[]>(DEFAULT_FIELDS);
+  const [endings, setEndings] = useState<FormEnding[]>([]);
+  const [recovery, setRecovery] = useState(parseRecovery());
+  const [onFinish, setOnFinish] = useState(parseOnFinish());
 
   const { createForm, updateForm, getForm } = useExternalForms();
   const { getFlows } = useFlows();
@@ -213,8 +222,12 @@ export function ExternalFormEditorDialog({
         google_ads_conversion_id: fullForm.google_ads_conversion_id || "",
         google_ads_conversion_label: fullForm.google_ads_conversion_label || "",
         deal_title_template: fullForm.deal_title_template || "",
+        save_partial: !!fullForm.save_partial,
       });
       setFields(fullForm.fields || DEFAULT_FIELDS);
+      setEndings(fullForm.endings || []);
+      setRecovery(parseRecovery(fullForm.recovery));
+      setOnFinish(parseOnFinish(fullForm));
     }
   };
 
@@ -252,8 +265,12 @@ export function ExternalFormEditorDialog({
       google_ads_conversion_id: "",
       google_ads_conversion_label: "",
       deal_title_template: "",
+      save_partial: true,
     });
+    setRecovery(parseRecovery());
+    setOnFinish(parseOnFinish());
     setFields(DEFAULT_FIELDS);
+    setEndings([]);
     setActiveTab("fields");
   };
 
@@ -283,18 +300,42 @@ export function ExternalFormEditorDialog({
       return;
     }
 
+    const finalFields = tidyFields(fields);
+    const pathProblem = logicError(finalFields, endings);
+    if (pathProblem) {
+      toast.error(pathProblem);
+      return;
+    }
+
+    const finishProblem = finishError(onFinish, formData.trigger_flow_id, formData.connection_id, connections);
+    if (finishProblem) {
+      toast.error(finishProblem);
+      return;
+    }
+
+    const recoveryOn = formData.save_partial && recovery.enabled;
+    const recoveryProblem = recoveryOn ? recoveryError(recovery, connections) : null;
+    if (recoveryProblem) {
+      toast.error(recoveryProblem);
+      return;
+    }
+
     setLoading(true);
     
     try {
       const payload = {
         ...formData,
         display_mode: formData.display_mode, // Explicitly ensure it's included
-        trigger_flow_id: formData.trigger_flow_id || undefined,
+        trigger_flow_id: (onFinish.type === "flow" && formData.trigger_flow_id) || undefined,
+        on_finish: onFinish,
         connection_id: formData.connection_id || undefined,
         crm_funnel_id: formData.crm_funnel_id || undefined,
         crm_stage_id: formData.lead_target === "crm" ? formData.crm_stage_id || null : null,
         owner_user_id: !formData.use_round_robin ? formData.owner_user_id || null : null,
-        fields: fields.map((f, idx) => ({ ...f, position: idx })),
+        endings,
+        // O link da mensagem usa o endereço em que o sistema está aberto
+        recovery: { ...recovery, enabled: recoveryOn, link_base: window.location.origin },
+        fields: finalFields.map((f, idx) => ({ ...f, position: idx })),
       };
 
       if (form?.id) {
@@ -322,6 +363,23 @@ export function ExternalFormEditorDialog({
         is_required: false,
       },
     ]);
+  };
+
+  /** Pergunta que só aparece com esta resposta, depois das que já estão no mesmo caminho */
+  const addPathField = (index: number, answer: string) => {
+    const source = fields[index];
+    let at = index + 1;
+    while (at < fields.length && logicOf(fields[at]).rules.some((r) => r.field_key === source.field_key)) at++;
+    const next = [...fields];
+    next.splice(at, 0, {
+      field_key: `field_${Date.now()}`,
+      field_label: "Nova pergunta",
+      field_type: "text",
+      is_required: false,
+      logic: { match: "all", rules: [{ field_key: source.field_key, op: "eq", value: answer }], finish_on: [] },
+    });
+    setFields(next);
+    toast.success(`Pergunta ${at + 1} criada para quem responder "${answer}"`);
   };
 
   const updateField = (index: number, updates: Partial<FormField>) => {
@@ -430,10 +488,13 @@ export function ExternalFormEditorDialog({
 
                   <div className="space-y-3">
                     {fields.map((field, index) => (
-                      <Card key={field.id || index} className="relative">
+                      <Card key={field.field_key} className={logicOf(field).rules.length > 0 ? "relative ml-4 sm:ml-8 border-l-4 border-l-primary" : "relative"}>
                         <CardContent className="p-4">
-                          <div className="flex items-start gap-3">
-                            <div className="flex flex-col gap-1 mt-2">
+                          {logicOf(field).rules.length > 0 && (
+                            <p className="text-xs text-primary mb-2 break-words">Só aparece se {describeLogic(field, fields)}</p>
+                          )}
+                          <div className="flex items-start gap-1 sm:gap-3">
+                            <div className="flex flex-col gap-1 mt-2 shrink-0">
                               <Button
                                 variant="ghost"
                                 size="icon"
@@ -455,7 +516,7 @@ export function ExternalFormEditorDialog({
                               </Button>
                             </div>
 
-                            <div className="flex-1 grid gap-3">
+                            <div className="flex-1 min-w-0 grid gap-3">
                               <div className="grid sm:grid-cols-2 gap-3">
                                 <div className="space-y-1">
                                   <Label className="text-xs">Pergunta</Label>
@@ -494,7 +555,7 @@ export function ExternalFormEditorDialog({
                                     placeholder="Ex: Digite aqui..."
                                   />
                                 </div>
-                                <div className="flex items-center gap-4 pt-5">
+                                <div className="flex flex-wrap items-center gap-x-4 gap-y-2 min-w-0 sm:pt-5">
                                   <div className="flex items-center gap-2">
                                     <Switch
                                       checked={field.is_required}
@@ -502,7 +563,7 @@ export function ExternalFormEditorDialog({
                                     />
                                     <Label className="text-xs">Obrigatório</Label>
                                   </div>
-                                  <Badge variant="outline" className="text-xs">
+                                  <Badge variant="outline" className="text-xs max-w-full break-all">
                                     {field.field_key}
                                   </Badge>
                                 </div>
@@ -531,12 +592,22 @@ export function ExternalFormEditorDialog({
                                   />
                                 </div>
                               )}
+
+                              {(index > 0 || isChoice(field)) && (
+                                <FieldLogicEditor
+                                  fields={fields}
+                                  index={index}
+                                  onChange={(logic) => updateField(index, { logic })}
+                                  onAddPath={(answer) => addPathField(index, answer)}
+                                />
+                              )}
                             </div>
 
                             <Button
                               variant="ghost"
                               size="icon"
-                              className="text-destructive hover:text-destructive"
+                              className="shrink-0 text-destructive hover:text-destructive"
+                              aria-label={`Apagar a pergunta ${index + 1}`}
                               onClick={() => removeField(index)}
                             >
                               <Trash2 className="h-4 w-4" />
@@ -884,6 +955,8 @@ export function ExternalFormEditorDialog({
                   </div>
                 )}
 
+                <EndingsEditor fields={fields} endings={endings} onChange={setEndings} />
+
                 <div className="grid gap-3 border rounded-lg p-4">
                   <div>
                     <Label className="text-sm font-medium">Rastreamento de conversão</Label>
@@ -927,62 +1000,34 @@ export function ExternalFormEditorDialog({
           <TabsContent value="actions" className="mt-4 flex-1 min-h-0">
             <ScrollArea className="h-[calc(90vh-280px)] min-h-[250px]">
               <div className="pr-4 space-y-4">
-                <div className="grid gap-2">
-                  <Label>Disparar Fluxo Automático (opcional)</Label>
-                  <Select
-                    value={formData.trigger_flow_id || "__none__"}
-                    onValueChange={(value) =>
-                      setFormData({
-                        ...formData,
-                        trigger_flow_id: value === "__none__" ? "" : value,
-                      })
-                    }
-                  >
-                    <SelectTrigger>
-                      <SelectValue placeholder="Selecione um fluxo..." />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="__none__">Nenhum</SelectItem>
-                      {flows
-                        .filter((flow) => flow.id && String(flow.id).trim() !== "")
-                        .map((flow) => (
-                        <SelectItem key={flow.id} value={flow.id}>
-                          {flow.name}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  <p className="text-xs text-muted-foreground">
-                    Inicia automaticamente um fluxo de automação após o envio
-                  </p>
-                </div>
-
-                {formData.trigger_flow_id && (
-                  <div className="grid gap-2">
-                    <Label>Conexão para Disparo</Label>
-                    <Select
-                      value={formData.connection_id || "__none__"}
-                      onValueChange={(value) => setFormData({ ...formData, connection_id: value === "__none__" ? "" : value })}
-                    >
-                      <SelectTrigger>
-                        <SelectValue placeholder="Selecione uma conexão..." />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="__none__">Nenhuma</SelectItem>
-                        {connections
-                          .filter((conn) => conn.id && String(conn.id).trim() !== "")
-                          .map((conn) => (
-                          <SelectItem key={conn.id} value={conn.id}>
-                            {conn.name}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                    <p className="text-xs text-muted-foreground">
-                      Conexão WhatsApp usada para enviar mensagens do fluxo
+                <div className="border rounded-lg p-4 space-y-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <Label htmlFor="save-partial" className="text-sm font-medium">Salvar cadastro incompleto</Label>
+                    <p className="text-xs text-muted-foreground mt-1">
+                      Quem informar nome e WhatsApp e não terminar vai para a tela Recuperação de Leads. Só vira negociação
+                      quando a pessoa terminar ou quando você mandar. Deixe nome e WhatsApp nas primeiras perguntas.
                     </p>
                   </div>
-                )}
+                  <Switch
+                    id="save-partial"
+                    checked={formData.save_partial}
+                    onCheckedChange={(save_partial) => setFormData({ ...formData, save_partial })}
+                  />
+                </div>
+                {formData.save_partial && <RecoveryEditor value={recovery} onChange={setRecovery} connections={connections} />}
+                </div>
+
+                <FinishMessageEditor
+                  value={onFinish}
+                  onChange={setOnFinish}
+                  flowId={formData.trigger_flow_id}
+                  onFlowChange={(trigger_flow_id) => setFormData({ ...formData, trigger_flow_id })}
+                  connectionId={formData.connection_id}
+                  onConnectionChange={(connection_id) => setFormData({ ...formData, connection_id })}
+                  flows={flows}
+                  connections={connections}
+                />
 
                 <div className="border rounded-lg p-4 space-y-4">
                   <div className="space-y-2">

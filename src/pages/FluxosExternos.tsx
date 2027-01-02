@@ -1,4 +1,5 @@
 import { useState, useMemo } from "react";
+import { Link } from "react-router-dom";
 import { MainLayout } from "@/components/layout/MainLayout";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -108,10 +109,15 @@ export default function FluxosExternos() {
               Crie formulários públicos para captura de leads via chat conversacional
             </p>
           </div>
-          <Button onClick={handleNewForm}>
-            <Plus className="h-4 w-4 mr-2" />
-            Novo Formulário
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" asChild>
+              <Link to="/recuperacao-leads">Recuperação de Leads</Link>
+            </Button>
+            <Button onClick={handleNewForm}>
+              <Plus className="h-4 w-4 mr-2" />
+              Novo Formulário
+            </Button>
+          </div>
         </div>
 
         {/* Stats */}

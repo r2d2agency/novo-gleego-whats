@@ -10,7 +10,7 @@ import { logError } from '../logger.js';
 // Limites das colunas de crm_companies
 const FIELDS = {
   name: 255, cnpj: 20, email: 255, phone: 50, website: 500, address: 5000, city: 100, state: 50, notes: 10000,
-  razao_social: 255, nome_fantasia: 255, zip_code: 20,
+  razao_social: 255, nome_fantasia: 255, zip_code: 20, internal_code: 60,
 };
 const MAX_EXTRA_KEYS = 80;
 
@@ -30,6 +30,36 @@ export const MAX_BATCH = 2000;
 const INSERT_CHUNK = 500;
 
 const digits = (v) => String(v || '').replace(/\D/g, '');
+
+/** CNPJ com 14 números. A planilha costuma comer os zeros da frente: devolve se o dígito verificador bater. Igual ao src/lib/cnpj.ts */
+export function normalizeCnpj(v) {
+  const d = digits(v);
+  if (d.length === 14) return /^(\d)\1+$/.test(d) ? '' : d;
+  if (d.length !== 12 && d.length !== 13) return '';
+  const full = d.padStart(14, '0');
+  const check = (n) => {
+    let sum = 0;
+    for (let i = 0; i < n; i++) sum += Number(full[i]) * (((n - 1 - i) % 8) + 2);
+    return sum % 11 < 2 ? 0 : 11 - (sum % 11);
+  };
+  return check(12) === Number(full[12]) && check(13) === Number(full[13]) ? full : '';
+}
+
+/** Empresas já cadastradas com estes CNPJs */
+export async function findCompaniesByCnpj(organizationId, cnpjs) {
+  const list = [...new Set(cnpjs.map(normalizeCnpj).filter(Boolean))];
+  if (!list.length) return [];
+  await ensureImportIndexes();
+  const r = await query(
+    `SELECT DISTINCT ON (${CNPJ_KEY_SQL}) ${CNPJ_KEY_SQL} AS cnpj, id, name, city,
+            (SELECT s.name FROM crm_segments s WHERE s.id = crm_companies.segment_id) AS segment_name
+       FROM crm_companies
+      WHERE organization_id = $1 AND ${CNPJ_KEY_SQL} = ANY($2::text[])
+      ORDER BY ${CNPJ_KEY_SQL}, created_at`,
+    [organizationId, list]
+  );
+  return r.rows;
+}
 
 /** Igual ao segmentKey do frontend (src/lib/segment-match.ts): ignora acento, caixa, pontuação e plural em "s". */
 export function segmentKey(name) {
@@ -105,22 +135,8 @@ async function loadCandidates(organizationId, rows) {
   return index;
 }
 
-/**
- * companies: campos de FIELDS + segment_id (existente) ou segment_name (a cadastrar).
- * duplicates: o que fazer com a empresa que já existe (no banco ou repetida na planilha)
- *   'skip'   ignora (conta em skipped)
- *   'update' completa só os campos vazios da que já existe
- *   'allow'  cadastra de novo
- * (updateExisting=true equivale a 'update' e false a 'allow', como era antes.)
- * Lança erro com .status quando nada pode ser importado.
- */
-export async function importCompanies({ companies, updateExisting, duplicates, canCreateSegments, organizationId, userId }) {
-  const mode = ['skip', 'update', 'allow'].includes(duplicates) ? duplicates : updateExisting ? 'update' : 'allow';
-  if (companies.length > MAX_BATCH) {
-    throw Object.assign(new Error(`Envie no máximo ${MAX_BATCH} empresas por vez`), { status: 413 });
-  }
-  await ensureImportIndexes();
-
+/** Segmentos das linhas: confere os que já existem e cadastra os novos (segment_name) */
+export async function resolveImportSegments({ items, canCreateSegments, organizationId }) {
   const segments = (await query(
     `SELECT id, name FROM crm_segments WHERE is_global = true OR organization_id = $1
       ORDER BY is_active DESC, is_global DESC, created_at`,
@@ -131,7 +147,7 @@ export async function importCompanies({ companies, updateExisting, duplicates, c
   for (const s of segments) if (!segmentByKey.has(segmentKey(s.name))) segmentByKey.set(segmentKey(s.name), s.id);
 
   const missing = new Map();
-  for (const c of companies) {
+  for (const c of items) {
     const name = typeof c?.segment_name === 'string' ? c.segment_name.trim().slice(0, 100) : '';
     const key = segmentKey(name);
     if (!c?.segment_id && key && !segmentByKey.has(key) && !missing.has(key)) missing.set(key, name);
@@ -146,8 +162,31 @@ export async function importCompanies({ companies, updateExisting, duplicates, c
     );
     segmentByKey.set(key, created.rows[0].id);
   }
+  return { segmentIds, segmentByKey, created: missing.size };
+}
 
-  const result = { imported: 0, updated: 0, skipped: 0, failed: 0, segments_created: missing.size };
+/**
+ * companies: campos de FIELDS + segment_id (existente) ou segment_name (a cadastrar).
+ * duplicates: o que fazer com a empresa que já existe (no banco ou repetida na planilha)
+ *   'skip'   ignora (conta em skipped)
+ *   'update' completa só os campos vazios da que já existe
+ *   'allow'  cadastra de novo
+ * Quando a pessoa confirmou pelo CNPJ (importação da Carteira):
+ *   'overwrite' mesmo CNPJ: troca pelos dados da planilha
+ *   'keep'      mesmo CNPJ: não mexe
+ *   nos dois, a que só tem o mesmo nome é completada, nunca trocada
+ * (updateExisting=true equivale a 'update' e false a 'allow', como era antes.)
+ * Lança erro com .status quando nada pode ser importado.
+ */
+export async function importCompanies({ companies, updateExisting, duplicates, canCreateSegments, organizationId, userId }) {
+  const mode = ['skip', 'update', 'allow', 'overwrite', 'keep'].includes(duplicates) ? duplicates : updateExisting ? 'update' : 'allow';
+  if (companies.length > MAX_BATCH) {
+    throw Object.assign(new Error(`Envie no máximo ${MAX_BATCH} empresas por vez`), { status: 413 });
+  }
+  await ensureImportIndexes();
+  const { segmentIds, segmentByKey, created: segmentsCreated } = await resolveImportSegments({ items: companies, canCreateSegments, organizationId });
+
+  const result = { imported: 0, updated: 0, skipped: 0, failed: 0, segments_created: segmentsCreated };
 
   // Usuário responsável: acha pelo nome ou e-mail de quem é da empresa
   const ownerByKey = new Map();
@@ -174,6 +213,7 @@ export async function importCompanies({ companies, updateExisting, duplicates, c
     if (!row.name) { result.failed++; continue; }
     row.custom_fields = cleanExtras(raw.custom_fields);
     row.owner_id = ownerOf(raw.owner);
+    row.rename = raw.rename === true;
     row.segment_id = raw.segment_id
       ? (segmentIds.has(raw.segment_id) ? raw.segment_id : null)
       : segmentByKey.get(segmentKey(raw.segment_name)) || null;
@@ -190,18 +230,22 @@ export async function importCompanies({ companies, updateExisting, duplicates, c
       if (index) addToIndex(index, { id: null, name: row.name, cnpj: row.cnpj, phone: row.phone, city: row.city });
       continue;
     }
-    if (mode === 'skip' || !existing.id) { result.skipped++; continue; }
+    const sameCnpj = Boolean(digits(row.cnpj)) && digits(existing.cnpj) === digits(row.cnpj);
+    if (mode === 'skip' || !existing.id || (mode === 'keep' && sameCnpj)) { result.skipped++; continue; }
+    const overwrite = mode === 'overwrite' && sameCnpj;
     try {
-      // Só preenche o que está vazio: nunca sobrescreve o que já foi cadastrado
+      // Só preenche o que está vazio, a não ser que a pessoa tenha pedido para trocar (célula vazia nunca apaga)
+      const pick = (col, val) => (overwrite ? `COALESCE(${val}, ${col})` : `COALESCE(${col}, ${val})`);
       await query(
         `UPDATE crm_companies
-            SET ${COLUMNS.slice(1).map((f, i) => `${f} = COALESCE(NULLIF(${f}, ''), $${i + 1})`).join(', ')},
-                segment_id = COALESCE(segment_id, $${COLUMNS.length}),
+            SET ${COLUMNS.slice(1).map((f, i) => `${f} = ${overwrite ? `COALESCE($${i + 1}, ${f})` : `COALESCE(NULLIF(${f}, ''), $${i + 1})`}`).join(', ')},
+                segment_id = ${pick('segment_id', `$${COLUMNS.length}`)},${overwrite && row.rename ? ` name = $${COLUMNS.length + 4},` : ''}
                 owner_id = COALESCE(owner_id, $${COLUMNS.length + 2}),
                 custom_fields = COALESCE($${COLUMNS.length + 3}::jsonb, '{}'::jsonb) || COALESCE(custom_fields, '{}'::jsonb),
                 updated_at = NOW()
           WHERE id = $${COLUMNS.length + 1}`,
-        [...COLUMNS.slice(1).map((f) => row[f]), row.segment_id, existing.id, row.owner_id, row.custom_fields ? JSON.stringify(row.custom_fields) : null]
+        [...COLUMNS.slice(1).map((f) => row[f]), row.segment_id, existing.id, row.owner_id, row.custom_fields ? JSON.stringify(row.custom_fields) : null,
+          ...(overwrite && row.rename ? [row.name] : [])]
       );
       for (const f of ['cnpj', 'phone', 'city']) existing[f] = existing[f] || row[f];
       if (digits(row.cnpj)) index.byCnpj.set(digits(row.cnpj), existing);

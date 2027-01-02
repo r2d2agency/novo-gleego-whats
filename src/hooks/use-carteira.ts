@@ -97,7 +97,14 @@ export interface CarteiraProspect {
   city?: string | null;
   state?: string | null;
   is_company?: boolean;
+  address?: string | null;
+  zip_code?: string | null;
   cnpj?: string | null;
+  /** Campos extras: colunas da planilha, formulários */
+  custom_fields?: Record<string, unknown> | null;
+  internal_code?: string | null;
+  /** Código da empresa ligada, quando o contato não tem um */
+  company_internal_code?: string | null;
   company_id?: string | null;
   linked_company_name?: string | null;
   segment_id?: string | null;
@@ -169,10 +176,15 @@ export interface CarteiraFilters {
   name?: string;
   company?: string;
   cnpj?: string;
+  code?: string;
+  /** Campo extra (importado) e o texto que ele deve conter */
+  field?: string;
+  field_value?: string;
   segment?: string;
   state?: string;
   city?: string;
   limit?: number;
+  offset?: number;
 }
 
 function toQuery(f: CarteiraFilters) {
@@ -190,6 +202,15 @@ export function useCarteira(filters: CarteiraFilters) {
     queryFn: () => api<CarteiraList>(`/api/crm/carteira${toQuery(filters)}`),
     refetchInterval: 60000,
     placeholderData: (prev) => prev,
+  });
+}
+
+/** Campos extras que os contatos têm: planilha importada, formulários */
+export function useCarteiraFields() {
+  return useQuery({
+    queryKey: ["carteira", "campos"],
+    queryFn: () => api<Array<{ key: string; label: string }>>("/api/crm/carteira/campos"),
+    staleTime: 60000,
   });
 }
 

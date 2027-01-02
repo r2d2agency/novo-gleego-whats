@@ -161,7 +161,7 @@ export function sendCrmTemplate({ connection, phone, template, vars, contact, co
  * Persist the outbound message in chat history so it shows up in the
  * conversation panel for the lead.
  */
-async function persistChatMessage({ connectionId, phone, contactName, content, externalMessageId }) {
+export async function persistChatMessage({ connectionId, phone, contactName, content, externalMessageId }) {
   try {
     const convId = await ensureContactConversation(connectionId, phone, contactName);
 

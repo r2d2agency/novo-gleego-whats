@@ -21,10 +21,11 @@ import { useAdminSettings } from '@/hooks/use-branding';
 import { useUpload } from '@/hooks/use-upload';
 import { BrandingTab } from '@/components/admin/BrandingTab';
 import { toast } from 'sonner';
-import { Shield, Building2, Users, Plus, Trash2, Loader2, Pencil, Crown, Image, Package, CalendarIcon, UserPlus, Eye, MessageSquare, Receipt, Wifi, Upload, Palette, Bot, Clock, Briefcase, Search, AlertTriangle, Mail, Sparkles, Key, Server, Lock, Facebook } from 'lucide-react';
+import { Shield, Building2, Users, Plus, Trash2, Loader2, Pencil, Crown, Image, Package, CalendarIcon, UserPlus, Eye, MessageSquare, Receipt, Wifi, Upload, Palette, Bot, Clock, Briefcase, Search, AlertTriangle, Mail, Sparkles, Key, Server, Lock, Facebook, Globe } from 'lucide-react';
 import { WapiInstancesTab } from '@/components/admin/WapiInstancesTab';
 import { UazapiInstancesTab } from '@/components/admin/UazapiInstancesTab';
 import { GlobalAgentsTab } from '@/components/admin/GlobalAgentsTab';
+import { SiteLeadsTab } from '@/components/admin/SiteLeadsTab';
 import { api } from '@/lib/api';
 import { useNavigate } from 'react-router-dom';
 import { format } from 'date-fns';
@@ -822,7 +823,7 @@ export default function Admin() {
         </div>
 
         <Tabs defaultValue="plans" className="space-y-6">
-          <TabsList className="grid w-full max-w-[900px] grid-cols-4 md:grid-cols-8">
+          <TabsList className="grid w-full max-w-[1080px] h-auto grid-cols-2 sm:grid-cols-3 lg:grid-cols-9">
             <TabsTrigger value="plans" className="flex items-center gap-2">
               <Package className="h-4 w-4" />
               Planos
@@ -850,6 +851,10 @@ export default function Admin() {
             <TabsTrigger value="integrations" className="flex items-center gap-2">
               <Key className="h-4 w-4" />
               Integrações
+            </TabsTrigger>
+            <TabsTrigger value="site-leads" className="flex items-center gap-2">
+              <Globe className="h-4 w-4" />
+              Site
             </TabsTrigger>
             <TabsTrigger value="branding" className="flex items-center gap-2">
               <Palette className="h-4 w-4" />
@@ -2133,6 +2138,11 @@ export default function Admin() {
 
           {/* Global Agents Tab */}
           <GlobalAgentsTab />
+
+          {/* Pedidos do site */}
+          <TabsContent value="site-leads" className="space-y-4">
+            <SiteLeadsTab />
+          </TabsContent>
 
           {/* Branding Tab */}
           <BrandingTab />

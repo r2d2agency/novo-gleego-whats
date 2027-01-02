@@ -46,6 +46,7 @@ export function CompanyDialog({ company, open, onOpenChange, onCreated }: Compan
     razao_social: "",
     nome_fantasia: "",
     cnpj: "",
+    internal_code: "",
     inscricao_estadual: "",
     inscricao_municipal: "",
     porte: "",
@@ -129,6 +130,7 @@ export function CompanyDialog({ company, open, onOpenChange, onCreated }: Compan
         razao_social: company.razao_social || "",
         nome_fantasia: company.nome_fantasia || "",
         cnpj: company.cnpj || "",
+        internal_code: company.internal_code || "",
         inscricao_estadual: company.inscricao_estadual || "",
         inscricao_municipal: company.inscricao_municipal || "",
         porte: company.porte || "",
@@ -156,6 +158,7 @@ export function CompanyDialog({ company, open, onOpenChange, onCreated }: Compan
         razao_social: "",
         nome_fantasia: "",
         cnpj: "",
+        internal_code: "",
         inscricao_estadual: "",
         inscricao_municipal: "",
         porte: "",
@@ -386,6 +389,16 @@ export function CompanyDialog({ company, open, onOpenChange, onCreated }: Compan
                   value={formData.phone}
                   onChange={(e) => handleChange("phone", e.target.value)}
                   placeholder="(00) 00000-0000"
+                />
+              </div>
+              <div className="col-span-2 space-y-2">
+                <Label htmlFor="company-code">Código interno</Label>
+                <Input
+                  id="company-code"
+                  value={formData.internal_code}
+                  onChange={(e) => handleChange("internal_code", e.target.value)}
+                  placeholder="Código deste cliente no seu sistema"
+                  maxLength={60}
                 />
               </div>
             </div>

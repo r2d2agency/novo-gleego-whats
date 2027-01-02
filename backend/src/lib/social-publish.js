@@ -56,6 +56,7 @@ export function checkPublishable(post, media, targets) {
   if (targets.includes('instagram')) {
     if (media.some((m) => !isVideo(m) && !isJpeg(m))) return 'O Instagram só aceita imagens em JPG. Exporte a arte em JPG e troque no post.';
     if (post.format === 'reels' && !isVideo(media[0])) return 'Reels precisa de um vídeo.';
+    if (post.format === 'reels' && media[0].cover_url && !isJpeg({ url: media[0].cover_url })) return 'O Instagram só aceita a capa do vídeo em JPG. Troque a capa no post.';
     if (post.format === 'story' && media.length !== 1) return 'Story tem uma imagem ou um vídeo só.';
     if (post.format === 'carousel' && (media.length < 2 || media.length > 10)) return 'No Instagram o carrossel tem de 2 a 10 itens.';
     if (String(post.caption || '').length > 2200) return 'A legenda passa de 2.200 caracteres, o limite do Instagram.';
@@ -82,7 +83,10 @@ async function publishInstagram(post, media, asset) {
   const caption = post.caption || '';
   let creation;
   if (post.format === 'reels') {
-    creation = (await graph(`/${ig}/media`, token, { media_type: 'REELS', video_url: publicUrl(media[0].url), caption, share_to_feed: 'true' })).id;
+    creation = (await graph(`/${ig}/media`, token, {
+      media_type: 'REELS', video_url: publicUrl(media[0].url), caption, share_to_feed: 'true',
+      ...(media[0].cover_url ? { cover_url: publicUrl(media[0].cover_url) } : {}),
+    })).id;
     await waitContainer(creation, token);
   } else if (post.format === 'story') {
     // Story não tem legenda
@@ -161,7 +165,7 @@ export async function publishPost(postId) {
   }
   const board = (await query(`SELECT * FROM task_boards WHERE id = $1`, [post.board_id])).rows[0];
   await cleanPostMedia(postId);
-  const media = (await query(`SELECT url, mimetype FROM social_post_media WHERE post_id = $1 ORDER BY position`, [postId])).rows;
+  const media = (await query(`SELECT url, mimetype, cover_url FROM social_post_media WHERE post_id = $1 ORDER BY position`, [postId])).rows;
   const targets = (post.publish_targets || []).filter((t) => PUBLISH_TARGETS.includes(t));
   const result = { ...(post.publish_result || {}) };
   let error = null;

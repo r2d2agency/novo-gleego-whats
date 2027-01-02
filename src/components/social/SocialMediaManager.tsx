@@ -17,10 +17,10 @@ import {
 import { CategoryTag, SocialSettingsDialog } from "./SocialSettingsDialog";
 import type { TaskBoard } from "@/hooks/use-task-boards";
 import {
-  InstagramPreview, PostThumb, SocialEvent, SocialFormat, SocialMedia, SocialPost, SocialProfile, SocialStage, StatusPill,
+  InstagramPreview, MediaThumb, PostThumb, SocialEvent, SocialFormat, SocialMedia, SocialPost, SocialProfile, SocialStage, StatusPill,
   STAGE_COLOR, STAGE_LABEL, STAGES, isVideo, mediaUrl,
 } from "./InstagramPreview";
-import { ImageMark, ImageMarks, filledMarks, openMarks } from "./ImageMarks";
+import { ImageMark, ImageMarks, canMarkMedia, filledMarks, openMarks } from "./ImageMarks";
 import { api } from "@/lib/api";
 import { useQueryClient } from "@tanstack/react-query";
 import {
@@ -224,10 +224,11 @@ function ReadyPanel({ board, post }: { board: Board; post: SocialPost }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [url, setUrl] = useState("");
-  const dl = async (ids: string[]) => {
-    setBusy(ids.length > 1 ? "all" : ids[0]);
+  const covers = post.media.filter((m) => m.id && m.cover_url).map((m) => m.id!);
+  const dl = async (ids: string[], cover = false) => {
+    setBusy(cover ? "cover" : ids.length > 1 ? "all" : ids[0]);
     try {
-      for (const id of ids) await downloadSocialMedia(id);
+      for (const id of ids) await downloadSocialMedia(id, cover);
     } catch (e) {
       toast.error(errMsg(e));
     } finally {
@@ -262,6 +263,11 @@ function ReadyPanel({ board, post }: { board: Board; post: SocialPost }) {
             {busy === "all" ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Download className="mr-2 h-4 w-4" />}
             {ids.length > 1 ? `Baixar os ${ids.length} arquivos` : post.format === "reels" ? "Baixar vídeo" : "Baixar imagem"}
           </Button>
+          {covers.length > 0 && (
+            <Button size="sm" variant="outline" className="bg-background" onClick={() => dl(covers, true)} disabled={!!busy}>
+              {busy === "cover" ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <ImageIcon className="mr-2 h-4 w-4" />}{covers.length > 1 ? "Baixar capas" : "Baixar capa"}
+            </Button>
+          )}
         </div>
       )}
       {(stage === "to_schedule" || stage === "scheduled") && !post.media_purged_at && <PublishBox board={board} post={post} />}
@@ -302,7 +308,7 @@ function ReadyPanel({ board, post }: { board: Board; post: SocialPost }) {
           {post.media.map((m, i) => m.id && (
             <button key={m.id} type="button" onClick={() => dl([m.id!])} disabled={!!busy} title={`Baixar item ${i + 1}`}
               className="group relative h-16 w-14 overflow-hidden rounded border bg-muted">
-              {isVideo(m) ? <video src={`${mediaUrl(m.url)}#t=0.1`} muted preload="metadata" className="h-full w-full object-cover" /> : <img src={mediaUrl(m.url)} alt="" className="h-full w-full object-cover" />}
+              <MediaThumb media={m} />
               <span className="absolute inset-0 flex items-center justify-center bg-black/40 text-white opacity-0 transition group-hover:opacity-100">
                 {busy === m.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
               </span>
@@ -328,7 +334,7 @@ function MarksPanel({ post }: { post: SocialPost }) {
   const savedKey = JSON.stringify(saved);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => setMarks(saved), [savedKey]);
-  const images = post.media.some((m) => !isVideo(m));
+  const images = post.media.some(canMarkMedia);
   if (!images) return null;
   const dirty = JSON.stringify(filledMarks(marks).map(({ id, x, y, text, done }) => [id, x, y, text, !!done]))
     !== JSON.stringify(saved.map(({ id, x, y, text, done }) => [id, x, y, text, !!done]));
@@ -437,10 +443,37 @@ function StageActions({ board, post, members, onDone }: { board: Board; post: So
 
 // ---------------- Editor ----------------
 
+/** Capa em JPG (o Instagram só aceita esse formato), com no máximo 1920 px */
+async function toJpeg(file: File): Promise<File> {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const scale = Math.min(1, 1920 / Math.max(img.naturalWidth, img.naturalHeight));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(img.naturalWidth * scale);
+    canvas.height = Math.round(img.naturalHeight * scale);
+    const c = canvas.getContext("2d")!;
+    c.fillStyle = "#fff";
+    c.fillRect(0, 0, canvas.width, canvas.height);
+    c.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise<Blob | null>((ok) => canvas.toBlob(ok, "image/jpeg", 0.92));
+    if (!blob) throw new Error();
+    return new File([blob], "capa.jpg", { type: "image/jpeg" });
+  } catch {
+    throw new Error("Não deu para abrir essa imagem. Use JPG ou PNG.");
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
 function Editor({ board, post, members, onClose }: { board: Board; post: SocialPost | null; members: Member[]; onClose: () => void }) {
   const { create, update, remove } = useSocialPostMutations(board.id);
   const { uploadFileMeta, isUploading } = useUpload();
   const fileRef = useRef<HTMLInputElement>(null);
+  const coverRef = useRef<HTMLInputElement>(null);
+  const coverFor = useRef<string | null>(null);
   const [title, setTitle] = useState(post?.title || "");
   const [brief, setBrief] = useState(post?.brief || "");
   const [assignee, setAssignee] = useState(post?.assigned_to || "");
@@ -467,7 +500,21 @@ function Editor({ board, post, members, onClose }: { board: Board; post: SocialP
     if (!out.length) return;
     if (format === "carousel") setMedia((m) => [...m, ...out].slice(0, 20));
     else if (out.length > 1 && format === "image") { setFormat("carousel"); setMedia(out.slice(0, 20)); toast.info("Várias imagens: virou carrossel"); }
-    else setMedia([out[0]]);
+    // Trocou o vídeo: a capa escolhida continua
+    else setMedia((m) => [isVideo(out[0]) && m[0]?.cover_url ? { ...out[0], cover_url: m[0].cover_url } : out[0]]);
+  };
+
+  const setCover = (url: string, cover: string | null) => setMedia((list) => list.map((m) => (m.url === url ? { ...m, cover_url: cover } : m)));
+  const uploadCover = async (file?: File) => {
+    const target = coverFor.current;
+    if (!file || !target) return;
+    try {
+      if (!file.type.startsWith("image/")) throw new Error("A capa precisa ser uma imagem");
+      const r = await uploadFileMeta(await toJpeg(file));
+      if (r) setCover(target, r.url);
+    } catch (e) {
+      toast.error(errMsg(e));
+    }
   };
 
   const move = (i: number, d: number) => setMedia((m) => {
@@ -583,7 +630,7 @@ function Editor({ board, post, members, onClose }: { board: Board; post: SocialP
             <div className="flex flex-wrap gap-2">
               {media.map((m, i) => (
                 <div key={`${m.url}-${i}`} className="relative h-24 w-20 overflow-hidden rounded-md border bg-muted">
-                  {isVideo(m) ? <video src={`${mediaUrl(m.url)}#t=0.1`} muted preload="metadata" className="h-full w-full object-cover" /> : <img src={mediaUrl(m.url)} alt="" className="h-full w-full object-cover" />}
+                  <MediaThumb media={m} />
                   {format === "carousel" && <span className="absolute left-1 top-1 rounded bg-black/70 px-1 text-[10px] text-white">{i + 1}</span>}
                   <button type="button" aria-label="Remover" onClick={() => setMedia((x) => x.filter((_, j) => j !== i))} className="absolute right-1 top-1 rounded-full bg-black/70 p-0.5 text-white"><X className="h-3 w-3" /></button>
                   {format === "carousel" && media.length > 1 && (
@@ -604,6 +651,26 @@ function Editor({ board, post, members, onClose }: { board: Board; post: SocialP
                 <Button variant="outline" size="sm" className="self-end" onClick={() => fileRef.current?.click()} disabled={isUploading}>Trocar</Button>
               )}
             </div>
+            <input ref={coverRef} type="file" accept="image/*" className="hidden" aria-label="Arquivo da capa" onChange={(e) => { uploadCover(e.target.files?.[0]); e.target.value = ""; }} />
+            {media.map((m, i) => isVideo(m) && (
+              <div key={`capa-${m.url}`} className="flex items-center gap-3 rounded-md border p-2">
+                <div className="flex h-16 w-12 shrink-0 items-center justify-center overflow-hidden rounded bg-muted text-muted-foreground">
+                  {m.cover_url ? <img src={mediaUrl(m.cover_url)} alt="Capa" className="h-full w-full object-cover" /> : <ImageIcon className="h-5 w-5" />}
+                </div>
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <p className="text-sm font-medium">Capa do vídeo{format === "carousel" ? ` ${i + 1}` : ""}</p>
+                  <div className="flex flex-wrap gap-2">
+                    <Button type="button" size="sm" variant="outline" disabled={isUploading} onClick={() => { coverFor.current = m.url; coverRef.current?.click(); }}>
+                      <Upload className="mr-1.5 h-3.5 w-3.5" />{m.cover_url ? "Trocar capa" : "Enviar capa"}
+                    </Button>
+                    {m.cover_url && <Button type="button" size="sm" variant="ghost" disabled={isUploading} onClick={() => setCover(m.url, null)}>Tirar capa</Button>}
+                  </div>
+                  <p className="text-[11px] text-muted-foreground">
+                    {format === "reels" ? "Imagem vertical (9:16). Vai junto na publicação do Reels no Instagram." : "Aparece na grade para o cliente. O Instagram só usa capa em Reels."}
+                  </p>
+                </div>
+              </div>
+            ))}
           </div>
 
           <div className="space-y-2">
@@ -644,9 +711,7 @@ function Editor({ board, post, members, onClose }: { board: Board; post: SocialP
             <p className="flex items-center gap-2 text-sm font-medium"><History className="h-4 w-4" />Versões anteriores</p>
             {post.history.map((h) => (
               <div key={h.version} className="flex gap-3 rounded-md border p-2 text-xs">
-                {h.media[0] && (isVideo(h.media[0])
-                  ? <video src={`${mediaUrl(h.media[0].url)}#t=0.1`} muted preload="metadata" className="h-16 w-14 shrink-0 rounded object-cover" />
-                  : <img src={mediaUrl(h.media[0].url)} alt="" className="h-16 w-14 shrink-0 rounded object-cover" />)}
+                {h.media[0] && <MediaThumb media={h.media[0]} className="h-16 w-14 shrink-0 rounded object-cover" />}
                 <div className="min-w-0 space-y-1">
                   <div className="flex flex-wrap items-center gap-2"><span className="font-medium">Versão {h.version}</span>{h.status && <StatusPill status={h.status} />}</div>
                   {h.client_note && <p className="break-words">"{h.client_note}" <span className="text-muted-foreground">({h.answered_by_name})</span></p>}
@@ -679,7 +744,7 @@ function KanbanCard({ post, client, onOpen, onDragStart }: { post: SocialPost; c
       className="w-full overflow-hidden rounded-md border bg-background text-left shadow-sm transition hover:border-primary/50">
       {first && (
         <div className="relative h-24 w-full bg-muted">
-          {isVideo(first) ? <video src={`${mediaUrl(first.url)}#t=0.1`} muted preload="metadata" className="h-full w-full object-cover" /> : <img src={mediaUrl(first.url)} alt="" loading="lazy" className="h-full w-full object-cover" />}
+          <MediaThumb media={first} />
           <span className="absolute right-1 top-1 text-white drop-shadow">
             {post.format === "carousel" && <Copy className="h-3.5 w-3.5" />}
             {post.format === "reels" && <Clapperboard className="h-3.5 w-3.5" />}

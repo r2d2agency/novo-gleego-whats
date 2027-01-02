@@ -11,19 +11,27 @@
 
 import { query } from '../db.js';
 import { callAI, callAIWithTools } from './ai-caller.js';
+import { geminiText, requestGemini } from './gemini.js';
+import { transcribeOpenAI } from './openai.js';
 import { logInfo, logError } from '../logger.js';
 import { buildKnowledgePrompt } from './knowledge-processor.js';
 import * as whatsappProvider from './whatsapp-provider.js';
 import * as uazapiProvider from './uazapi-provider.js';
 import { buildAppBarberGuardrailResponse, detectAppBarberRequiredTool, getAppBarberToolResultStatus, inferAppBarberToolSource, isAppBarberToolResultFailure } from './appbarber-intent.js';
 import { normalizeBrazilDateTime } from './timezone.js';
+import { buildDealTool, createDealFromAgent } from './agent-create-deal.js';
+import {
+  STALE_MINUTES, STEP_DONE, followupInstruction, isFollowupHour, isSkip, normalizeFollowup, stepMinutes,
+} from './agent-followup.js';
 import { getAgentAIConfig } from './ai-config.js';
+import { buildPsicoPrompt, buildPsicoTools, executePsicoTool, getAgentContext, getRecentNotices, isPsicoTool } from './psico-gleego.js';
 import {
   getSpecialists, buildSpecialistsPrompt, buildSpecialistTools, consultSpecialist, passToAgent, buildReceivedPrompt, PASS_TOOL,
 } from './specialist-agents.js';
 import {
   SAVE_DATA_TOOL, buildRequiredFieldsPrompt, buildSaveDataTool, saveCustomerData, blockIfMissing, canTransfer, describeCollectedData,
 } from './agent-required-fields.js';
+import { TAG_TOOL, buildTagsPrompt, buildTagTool, setConversationTag } from './agent-tags.js';
 import { isRegularLinkInSchedule, isGlobalActivationInSchedule } from './agent-schedule.js';
 import { buildITPrompt, buildITTools, executeITTool, IT_TOOLS } from './cybercore.js';
 import { setLocalTypingStatus } from '../routes/evolution.js';
@@ -181,6 +189,7 @@ async function processMessageInternal({
       // If paused_until has expired, clear it
       if (session.paused_until && new Date(session.paused_until) <= new Date()) {
         await query(`UPDATE ai_agent_sessions SET paused_until = NULL WHERE id = $1`, [session.id]);
+        await importHumanStretch(session.id, conversationId, messageContent, messageType);
       }
     }
 
@@ -222,6 +231,12 @@ async function processMessageInternal({
         conversationId,
         contactPhone,
       });
+
+      // Alguém da equipe está conversando pelo celular: a IA não entra no meio
+      if (await phoneReplyActive(conversationId, agent)) {
+        logInfo('ai_agent_processor.phone_reply_active', { conversationId, agentId: agent.id });
+        return { handled: false, reason: 'paused' };
+      }
 
       preloadedAgent = agent;
       // Create a new session
@@ -529,6 +544,13 @@ async function processMessageInternal({
       return await answerAsNextAgent({ session, connection, contactPhone, contactName, organizationId });
     }
 
+    // 11.97 Alguém da equipe respondeu enquanto a IA preparava a resposta: não fala por cima
+    if (await humanInControl(session.id)) {
+      logInfo('ai_agent_processor.reply_dropped_human_answered', { sessionId: session.id, conversationId });
+      await updateAgentStats(agent.id, result.tokensUsed || 0, responseTime, toolCallsExecuted);
+      return { handled: false, reason: 'paused' };
+    }
+
     // 12. Save assistant message
     await saveAgentMessage(session.id, 'assistant', responseText, result.tokensUsed || 0, toolCallsExecuted);
 
@@ -727,6 +749,56 @@ async function saveAgentMessage(sessionId, role, content, totalTokens, toolCalls
      VALUES ($1, $2, $3, $4, $5)`,
     [sessionId, role, content, totalTokens || 0, toolCalls ? JSON.stringify(toolCalls) : null]
   );
+}
+
+/** Alguém da equipe assumiu ou acabou de responder nesta conversa? */
+async function humanInControl(sessionId) {
+  const r = await query(
+    `SELECT 1 FROM ai_agent_sessions
+      WHERE id = $1 AND is_active = true AND (human_takeover = true OR paused_until > NOW())`,
+    [sessionId]
+  );
+  return r.rows.length > 0;
+}
+
+async function phoneReplyActive(conversationId, agent) {
+  const seconds = parseInt(agent.takeover_timeout_seconds, 10) || 300;
+  const r = await query(
+    `SELECT 1 FROM conversations WHERE id = $1 AND phone_reply_at > NOW() - ($2 || ' seconds')::interval`,
+    [conversationId, String(seconds)]
+  );
+  return r.rows.length > 0;
+}
+
+/**
+ * A IA voltou depois de uma pausa: conta a ela o que a equipe e o cliente falaram nesse tempo,
+ * para não perguntar de novo nem contrariar o que foi combinado.
+ */
+async function importHumanStretch(sessionId, conversationId, currentContent, currentType) {
+  try {
+    const r = await query(
+      `SELECT content, from_me FROM chat_messages
+        WHERE conversation_id = $1
+          AND created_at > COALESCE((SELECT MAX(created_at) FROM ai_agent_messages WHERE session_id = $2), NOW())
+          AND COALESCE(content, '') <> '' AND COALESCE(is_deleted, false) = false
+          AND message_type IS DISTINCT FROM 'system'
+          AND ai_agent_name IS NULL AND sender_name IS DISTINCT FROM 'Agente IA'
+        ORDER BY created_at DESC LIMIT 30`,
+      [conversationId, sessionId]
+    );
+    const rows = r.rows;
+    // A mensagem que está sendo respondida agora é gravada logo depois: não repete
+    if (currentType !== 'text') {
+      if (rows[0] && !rows[0].from_me) rows.shift();
+    } else {
+      while (rows[0] && !rows[0].from_me && String(currentContent || '').includes(rows[0].content)) rows.shift();
+    }
+    for (const m of rows.reverse()) {
+      await saveAgentMessage(sessionId, m.from_me ? 'assistant' : 'user', m.content, 0);
+    }
+  } catch (err) {
+    logError('ai_agent_processor.import_human_stretch_error', err);
+  }
 }
 
 async function getSessionHistory(sessionId, contextWindow) {
@@ -1087,6 +1159,11 @@ async function sendAgentMessage(connection, contactPhone, text, sessionId, maxRe
     const typingDelay = Math.min(3500, baseDelay + Math.min(2000, chunk.length * 25));
     await sleep(typingDelay);
 
+    if (await humanInControl(sessionId)) {
+      if (conversationId) setLocalTypingStatus(conversationId, false);
+      return { success: false, error: 'human_in_control' };
+    }
+
     lastResult = await sendSingleAgentMessage(connection, contactPhone, chunk, sessionId, maxRetries);
 
     // Clear typing flag between chunks; next chunk will re-enable it.
@@ -1336,6 +1413,9 @@ LISTAS AUXILIARES: appbarber_professionals e appbarber_payment_types (tabelas lo
 NUNCA diga "não tem horário" sem ter (1) consultado o dia pedido e (2) tentado os próximos dias quando vier vazio.`;
   }
 
+  const psicoContext = await getAgentContext(agent);
+  if (psicoContext) prompt += buildPsicoPrompt(psicoContext, await getRecentNotices(session?.conversation_id));
+
   // Add human-like WhatsApp communication style
   prompt += `\n\nIMPORTANTE - Estilo de comunicação:
 - Você está conversando via WhatsApp. Seja natural e humano.
@@ -1356,6 +1436,7 @@ NUNCA diga "não tem horário" sem ter (1) consultado o dia pedido e (2) tentado
 
   prompt += await buildITPrompt(agentCapabilitiesList, organizationId, session, session?.contact_phone);
   prompt += buildRequiredFieldsPrompt(agent, session);
+  prompt += await buildTagsPrompt(agent, session?.conversation_id);
 
   return prompt;
 }
@@ -1370,17 +1451,8 @@ async function buildToolsForAgent(agent, capabilities, organizationId) {
   const tools = [];
 
   if (capabilities.includes('create_deals')) {
-    const funnelsResult = await query(
-      `SELECT f.id, f.name, json_agg(json_build_object('id', s.id, 'name', s.name) ORDER BY s.position) as stages
-       FROM crm_funnels f
-       JOIN crm_stages s ON s.funnel_id = f.id
-       WHERE f.organization_id = $1
-       GROUP BY f.id, f.name`,
-      [organizationId]
-    );
-    if (funnelsResult.rows.length > 0) {
-      tools.push(buildCreateDealTool(funnelsResult.rows));
-    }
+    const dealTool = await buildDealTool(agent, organizationId);
+    if (dealTool) tools.push(dealTool);
   }
 
   if (capabilities.includes('manage_tasks')) {
@@ -1421,12 +1493,16 @@ async function buildToolsForAgent(agent, capabilities, organizationId) {
    }
 
   tools.push(...await buildITTools(capabilities, organizationId));
+  tools.push(...buildPsicoTools(await getAgentContext(agent)));
 
   const specialists = await getSpecialists(agent, organizationId);
   tools.push(...buildSpecialistTools(specialists));
 
   const saveDataTool = buildSaveDataTool(agent);
   if (saveDataTool) tools.push(saveDataTool);
+
+  const tagTool = buildTagTool(agent);
+  if (tagTool) tools.push(tagTool);
 
   // Always allow transfer to human if requested by capabilities or if it's a core function
   if (capabilities.includes('respond_messages')) {
@@ -1437,28 +1513,6 @@ async function buildToolsForAgent(agent, capabilities, organizationId) {
 }
 
 // ==================== TOOL DEFINITIONS (mirrored from ai-agents.js) ====================
-
-function buildCreateDealTool(funnels) {
-  const funnelDesc = funnels.map(f => `- Funil "${f.name}" (id: ${f.id}), etapas: ${f.stages.map(s => `"${s.name}" (id: ${s.id})`).join(', ')}`).join('\n');
-  return {
-    type: 'function',
-    function: {
-      name: 'create_deal',
-      description: `Cria um novo negócio/deal no CRM. Funis disponíveis:\n${funnelDesc}`,
-      parameters: {
-        type: 'object',
-        properties: {
-          title: { type: 'string', description: 'Título do negócio' },
-          value: { type: 'number', description: 'Valor do negócio em reais' },
-          funnel_id: { type: 'string', description: 'ID do funil' },
-          stage_id: { type: 'string', description: 'ID da etapa no funil' },
-          description: { type: 'string', description: 'Descrição do negócio' },
-        },
-        required: ['title', 'funnel_id', 'stage_id'],
-      },
-    },
-  };
-}
 
 function buildManageTasksTool() {
   return {
@@ -1994,16 +2048,19 @@ function createToolExecutor(organizationId, userId, agent, session, connection, 
     const blocked = await blockIfMissing(agent, session, toolName, args);
     if (blocked) return blocked;
     if (IT_TOOLS.includes(toolName)) return executeITTool(toolName, args, { organizationId, session, contactPhone });
+    if (isPsicoTool(toolName)) return executePsicoTool(toolName, args, { agent, contactPhone });
 
     switch (toolName) {
       case SAVE_DATA_TOOL:
         return saveCustomerData(agent, session, args);
+      case TAG_TOOL:
+        return setConversationTag({ agent, organizationId, conversationId: session?.conversation_id, args });
       case PASS_TOOL:
         return passToAgent(agent, organizationId, session, args);
       case 'transfer_to_human':
         return executeTransferToHuman(session, agent, connection, contactPhone, args);
       case 'create_deal':
-        return executeCreateDeal(organizationId, userId, args);
+        return createDealFromAgent({ agent, organizationId, userId, args, contactPhone, contactName: session?.contact_name });
       case 'manage_tasks':
         return executeManageTasks(organizationId, userId, args);
       case 'qualify_lead':
@@ -2034,20 +2091,6 @@ function createToolExecutor(organizationId, userId, agent, session, connection, 
 }
 
 // ==================== TOOL EXECUTORS ====================
-
-async function executeCreateDeal(organizationId, userId, args) {
-  try {
-    const result = await query(`
-      INSERT INTO crm_deals (organization_id, funnel_id, stage_id, title, value, description, created_by, owner_id)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
-      RETURNING id, title, value
-    `, [organizationId, args.funnel_id, args.stage_id, args.title, args.value || 0, args.description || null, userId]);
-    const deal = result.rows[0];
-    return `Negócio "${deal.title}" criado (ID: ${deal.id}, R$ ${deal.value})`;
-  } catch (error) {
-    return `Erro ao criar negócio: ${error.message}`;
-  }
-}
 
 async function executeManageTasks(organizationId, userId, args) {
   try {
@@ -2413,7 +2456,7 @@ async function updateAgentStats(agentId, tokensUsed, responseTimeMs, toolCalls) 
         leads_qualified = ai_agent_stats.leads_qualified + EXCLUDED.leads_qualified
     `, [
       agentId, today, tokensUsed, responseTimeMs,
-      toolCalls.some(tc => tc.name === 'create_deal') ? 1 : 0,
+      toolCalls.some(tc => tc.name === 'create_deal' && /^Negócio .* criado /.test(String(tc.result))) ? 1 : 0,
       toolCalls.some(tc => tc.name === 'schedule_meeting' || tc.name === 'google_calendar_event') ? 1 : 0,
       toolCalls.some(tc => tc.name === 'qualify_lead') ? 1 : 0,
     ]);
@@ -2663,6 +2706,18 @@ export async function pauseSessionForHumanReply(conversationId, cooldownSeconds 
 }
 
 /**
+ * Alguém da equipe respondeu pelo WhatsApp do celular: mesma pausa de quando responde pelo chat.
+ * @param {boolean} confirmed - a UAZAPI confirmou que a mensagem não saiu pela API; só então a
+ *   pausa vale também para conversas em que a IA ainda não entrou.
+ */
+export async function pauseForPhoneReply(conversationId, { confirmed = false } = {}) {
+  if (confirmed) {
+    await query(`UPDATE conversations SET phone_reply_at = NOW() WHERE id = $1`, [conversationId]);
+  }
+  return pauseSessionForHumanReply(conversationId);
+}
+
+/**
  * Enable/disable human takeover for a conversation's AI agent session.
  * When enabled, the AI completely stops responding until re-enabled.
  */
@@ -2679,7 +2734,8 @@ export async function setHumanTakeover(conversationId, enabled, userId) {
   } else {
     const result = await query(
       `UPDATE ai_agent_sessions 
-       SET human_takeover = false, human_takeover_by = NULL, human_takeover_at = NULL
+       SET human_takeover = false, human_takeover_by = NULL, human_takeover_at = NULL,
+           paused_until = NOW() -- pausa já vencida: na próxima mensagem a IA lê o que foi conversado
        WHERE conversation_id = $1 AND is_active = true RETURNING id, agent_id`,
       [conversationId]
     );
@@ -3106,6 +3162,141 @@ function parseArray(value, defaultValue) {
   return defaultValue;
 }
 
+// ==================== TENTATIVAS DE RETOMAR O CONTATO ====================
+
+// Última mensagem da conversa e última do cliente. Quando ele escreve, as tentativas recomeçam.
+const LAST_MESSAGES = `
+  LEFT JOIN LATERAL (
+    SELECT m.id, m.timestamp AS at, m.from_me AND (m.ai_agent_name IS NOT NULL OR m.sender_name = 'Agente IA') AS by_ai
+      FROM chat_messages m
+     WHERE m.conversation_id = s.conversation_id AND m.message_type IS DISTINCT FROM 'system'
+     ORDER BY m.timestamp DESC NULLS LAST LIMIT 1) last ON true
+  LEFT JOIN LATERAL (
+    SELECT m.timestamp AS at FROM chat_messages m
+     WHERE m.conversation_id = s.conversation_id AND m.from_me = false AND m.message_type IS DISTINCT FROM 'system'
+     ORDER BY m.timestamp DESC NULLS LAST LIMIT 1) client ON true`;
+const FOLLOWUP_STEP = `(CASE WHEN s.followup_at IS NULL OR client.at > s.followup_at THEN 0 ELSE COALESCE(s.followup_step, 0) END)`;
+// A última palavra foi da IA e ainda há tentativa a fazer
+const FOLLOWUP_PENDING = `(a.followup_config->>'enabled' = 'true' AND last.by_ai
+  AND last.at >= (a.followup_config->>'since')::timestamptz
+  AND last.at > NOW() - INTERVAL '12 days'
+  AND COALESCE(c.is_group, false) = false
+  AND COALESCE(c.attendance_status, '') <> 'finished'
+  AND ${FOLLOWUP_STEP} < jsonb_array_length(a.followup_config->'steps'))`;
+
+let followupsRunning = false;
+
+/** O cliente parou de responder à IA: tenta de novo no prazo e do jeito configurados no agente. */
+export async function checkFollowups() {
+  if (followupsRunning) return 0;
+  followupsRunning = true;
+  let sent = 0;
+  try {
+    const { rows } = await query(
+      `SELECT s.id, s.agent_id, s.origin_agent_id, s.conversation_id, s.contact_phone, s.contact_name, s.started_via,
+              s.context_variables, s.followup_step AS stored_step, s.followup_at::text AS stored_at,
+              c.connection_id, a.followup_config, ${FOLLOWUP_STEP} AS step, last.id AS last_id,
+              EXTRACT(EPOCH FROM (NOW() - last.at)) / 60 AS idle_minutes,
+              EXTRACT(EPOCH FROM (NOW() - client.at)) / 60 AS client_minutes
+         FROM ai_agent_sessions s
+         JOIN ai_agents a ON a.id = s.agent_id AND a.is_active = true
+         JOIN conversations c ON c.id = s.conversation_id
+         ${LAST_MESSAGES}
+        WHERE s.is_active = true AND s.human_takeover = false
+          AND (s.paused_until IS NULL OR s.paused_until < NOW())
+          AND ${FOLLOWUP_PENDING}
+        ORDER BY last.at`
+    );
+    for (const row of rows) {
+      try {
+        if (await sendFollowup(row)) sent += 1;
+      } catch (err) {
+        logError('ai_agent_processor.followup_error', err, { sessionId: row.id });
+      }
+    }
+  } catch (error) {
+    logError('ai_agent_processor.check_followups_error', error);
+  } finally {
+    followupsRunning = false;
+  }
+  return sent;
+}
+
+async function sendFollowup(row) {
+  const config = normalizeFollowup(row.followup_config);
+  const index = Number(row.step);
+  const step = config.steps[index];
+  if (!step || Number(row.idle_minutes) < stepMinutes(step)) return false;
+
+  // Reserva a tentativa: dois processos não mandam a mesma mensagem
+  const mark = async (value) => (await query(
+    `UPDATE ai_agent_sessions SET followup_step = $2, followup_at = NOW()
+      WHERE id = $1 AND is_active = true AND followup_step IS NOT DISTINCT FROM $3::int
+        AND followup_at IS NOT DISTINCT FROM $4::timestamptz RETURNING id`,
+    [row.id, value, row.stored_step, row.stored_at]
+  )).rows.length > 0;
+
+  const connection = (await query(`SELECT * FROM connections WHERE id = $1`, [row.connection_id])).rows[0];
+  const link = connection && row.started_via !== 'manual'
+    ? await getAgentLinkState(row.origin_agent_id || row.agent_id, connection.id)
+    : 'active';
+  // A Meta só aceita texto livre até 24 horas depois da última mensagem do cliente
+  const metaClosed = ['meta', 'meta_inbox'].includes(connection?.provider)
+    && !(row.client_minutes !== null && Number(row.client_minutes) < 24 * 60 - 5);
+  if (!connection || link === 'unlinked' || metaClosed || Number(row.idle_minutes) > stepMinutes(step) + STALE_MINUTES) {
+    await mark(STEP_DONE);
+    logInfo('ai_agent_processor.followup_stopped', { sessionId: row.id, link, metaClosed, hasConnection: !!connection });
+    return false;
+  }
+  // Fora do horário: espera abrir, sem gastar a tentativa
+  if (link === 'off_schedule' || !isFollowupHour(config)) return false;
+  if (!(await mark(index + 1))) return false;
+
+  const agent = (await query(`SELECT * FROM ai_agents WHERE id = $1`, [row.agent_id])).rows[0];
+  const history = await getSessionHistory(row.id, Math.max(parseInt(agent.context_window, 10) || 10, 20));
+  const lastUser = [...history].reverse().find((m) => m.role === 'user')?.content || '';
+  let text = step.text;
+  let tokens = 0;
+  try {
+    const aiConfig = await getAgentAIConfig(agent, connection.organization_id);
+    const systemPrompt = await buildSystemPrompt(agent, connection.organization_id, row.contact_name, lastUser, history, row);
+    const result = await callAI(aiConfig, [
+      { role: 'system', content: systemPrompt + followupInstruction(step, index + 1, config.steps.length) },
+      ...history,
+      { role: 'user', content: '[Aviso do sistema, não é o cliente] O cliente não respondeu. Siga a instrução prioritária.' },
+    ], { temperature: parseFloat(agent.temperature) || 0.7, maxTokens: parseInt(agent.max_tokens, 10) || 1000 });
+    tokens = result.tokensUsed || 0;
+    if (isSkip(result.content)) {
+      await query(`UPDATE ai_agent_sessions SET followup_step = $2 WHERE id = $1`, [row.id, STEP_DONE]);
+      logInfo('ai_agent_processor.followup_not_needed', { sessionId: row.id, attempt: index + 1 });
+      return false;
+    }
+    if (step.mode === 'ai') text = String(result.content || '').trim();
+  } catch (err) {
+    // Texto pronto não depende da IA
+    if (step.mode === 'ai') throw err;
+    logError('ai_agent_processor.followup_check_error', err, { sessionId: row.id });
+  }
+  if (!text) return false;
+
+  // Enquanto a IA escrevia, o cliente respondeu ou alguém assumiu a conversa?
+  const still = await query(
+    `SELECT 1 FROM ai_agent_sessions s ${LAST_MESSAGES}
+      WHERE s.id = $1 AND s.is_active = true AND s.human_takeover = false
+        AND (s.paused_until IS NULL OR s.paused_until < NOW()) AND last.id = $2`,
+    [row.id, row.last_id]
+  );
+  if (still.rows.length === 0 || pendingBatches.has(row.conversation_id)) return false;
+
+  const result = await sendAgentMessage(connection, row.contact_phone, signAgentText(agent, text), row.id);
+  if (!result?.success) return false;
+  await saveAgentMessage(row.id, 'assistant', text, tokens);
+  // O prazo da próxima conta a partir do envio
+  await query(`UPDATE ai_agent_sessions SET followup_at = NOW() WHERE id = $1 AND followup_step = $2`, [row.id, index + 1]);
+  logInfo('ai_agent_processor.followup_sent', { sessionId: row.id, attempt: index + 1, of: config.steps.length, mode: step.mode });
+  return true;
+}
+
 // ==================== INACTIVITY TIMEOUT ====================
 
 /**
@@ -3121,10 +3312,13 @@ export async function checkInactivityTimeouts() {
        FROM ai_agent_sessions s
        JOIN ai_agents a ON a.id = s.agent_id
        JOIN conversations c ON c.id = s.conversation_id
+       ${LAST_MESSAGES}
        WHERE s.is_active = true 
          AND a.inactivity_timeout_minutes > 0
-         AND s.last_interaction_at < NOW() - (a.inactivity_timeout_minutes || ' minutes')::interval
-         AND s.human_takeover = false`
+         AND GREATEST(s.last_interaction_at, s.followup_at) < NOW() - (a.inactivity_timeout_minutes || ' minutes')::interval
+         AND s.human_takeover = false
+         -- Só encerra depois da última tentativa de retomar o contato
+         AND NOT COALESCE(${FOLLOWUP_PENDING}, false)`
     );
 
     for (const session of result.rows) {
@@ -3279,7 +3473,7 @@ async function transcribeAudio(audioUrl, mimetype, aiConfig, connection = null) 
 }
 
 /**
- * Transcribe using OpenAI Whisper API
+ * Transcribe using the OpenAI API
  */
 async function transcribeWithOpenAI(audioBuffer, mimeType, apiKey) {
   try {
@@ -3289,36 +3483,8 @@ async function transcribeWithOpenAI(audioBuffer, mimeType, apiKey) {
                 mimeType.includes('webm') ? 'webm' :
                 mimeType.includes('m4a') ? 'm4a' : 'ogg';
 
-    const boundary = '----FormBoundary' + Date.now();
-    const fileName = `audio.${ext}`;
-
-    const formParts = [];
-    formParts.push(`--${boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\nwhisper-1\r\n`);
-    formParts.push(`--${boundary}\r\nContent-Disposition: form-data; name="language"\r\n\r\npt\r\n`);
-    const fileHeader = `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${fileName}"\r\nContent-Type: ${mimeType}\r\n\r\n`;
-    const fileFooter = `\r\n--${boundary}--\r\n`;
-
-    const headerBuf = Buffer.from(formParts.join('') + fileHeader, 'utf-8');
-    const audioBuf = Buffer.from(audioBuffer);
-    const footerBuf = Buffer.from(fileFooter, 'utf-8');
-    const body = Buffer.concat([headerBuf, audioBuf, footerBuf]);
-
-    const response = await fetch('https://api.openai.com/v1/audio/transcriptions', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${apiKey}`,
-        'Content-Type': `multipart/form-data; boundary=${boundary}`,
-      },
-      body,
-    });
-
-    if (!response.ok) {
-      const errText = await response.text().catch(() => '');
-      logError('ai_agent_processor.transcribe_openai_error', new Error(`Whisper error ${response.status}`), { body: errText?.slice(0, 300) });
-      return null;
-    }
-
-    const data = await response.json();
+    const file = new File([Buffer.from(audioBuffer)], `audio.${ext}`, { type: mimeType });
+    const data = await transcribeOpenAI({ file, apiKey });
     const transcript = data.text?.trim() || null;
     logInfo('ai_agent_processor.transcribe_openai_success', { length: transcript?.length, preview: transcript?.slice(0, 80) });
     return transcript;
@@ -3334,24 +3500,15 @@ async function transcribeWithOpenAI(audioBuffer, mimeType, apiKey) {
 async function transcribeWithGemini(audioBuffer, mimeType, apiKey, model) {
   try {
     const base64Audio = Buffer.from(audioBuffer).toString('base64');
-    const geminiModel = model || 'gemini-2.5-flash';
-
-    const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${apiKey}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{
-            parts: [
-              { text: 'Transcreva o seguinte áudio em português com precisão. Retorne APENAS o texto transcrito, sem explicações. Se inaudível, retorne "[Áudio inaudível]".' },
-              { inline_data: { mime_type: mimeType, data: base64Audio } }
-            ]
-          }],
-          generationConfig: { temperature: 0.1, maxOutputTokens: 2000 }
-        }),
-      }
-    );
+    const response = await requestGemini({ apiKey, model }, {
+      contents: [{
+        role: 'user',
+        parts: [
+          { text: 'Transcreva o seguinte áudio em português com precisão. Retorne APENAS o texto transcrito, sem explicações. Se inaudível, retorne "[Áudio inaudível]".' },
+          { inline_data: { mime_type: mimeType, data: base64Audio } },
+        ],
+      }],
+    }, { temperature: 0.1, maxTokens: 2000 });
 
     if (!response.ok) {
       const errText = await response.text().catch(() => '');
@@ -3360,7 +3517,7 @@ async function transcribeWithGemini(audioBuffer, mimeType, apiKey, model) {
     }
 
     const data = await response.json();
-    const transcript = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || null;
+    const transcript = geminiText(data).trim() || null;
     logInfo('ai_agent_processor.transcribe_gemini_success', { length: transcript?.length, preview: transcript?.slice(0, 80) });
     return transcript;
   } catch (error) {

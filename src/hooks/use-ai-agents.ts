@@ -75,7 +75,8 @@ export type AgentCapability =
   | 'call_agent'
   | 'transcribe_audio'
   | 'appbarber'
-  | 'it_support';
+  | 'it_support'
+  | 'psico_gleego';
 
 export interface RequiredField {
   name: string;
@@ -86,9 +87,30 @@ export interface RequiredField {
   before?: 'transfer' | 'advance';
 }
 
+/** Tag que a IA coloca na conversa e quando */
+export interface TagRule {
+  tag: string;
+  when: string;
+}
+
 export interface RequiredRules {
   /** Tentativas até liberar sem o dado. 0 = nunca libera */
   max_attempts?: number;
+}
+
+export interface FollowupStep {
+  every: number;
+  unit: 'minutes' | 'hours' | 'days';
+  /** ai: a IA escreve seguindo text. fixed: text vai como está */
+  mode: 'ai' | 'fixed';
+  text: string;
+}
+
+export interface FollowupConfig {
+  enabled: boolean;
+  start: string;
+  end: string;
+  steps: FollowupStep[];
 }
 
 export interface CallAgentRule {
@@ -135,6 +157,8 @@ export interface AIAgent {
   required_rules?: RequiredRules;
   inactivity_timeout_minutes: number;
   inactivity_message: string;
+  followup_config?: FollowupConfig;
+  tag_rules?: TagRule[];
   default_department_id: string | null;
   default_user_id: string | null;
   lead_scoring_criteria: Record<string, unknown>;

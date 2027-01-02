@@ -29,7 +29,7 @@ router.get('/:id/stats', authenticate, async (req, res) => {
           '[]'::json
         ) as referrals
        FROM external_form_submissions s
-       WHERE s.form_id = $1 AND s.organization_id = ANY($2)
+       WHERE s.form_id = $1 AND s.organization_id = ANY($2) AND NOT COALESCE(s.is_partial, false)
        ORDER BY s.created_at DESC`,
       [req.params.id, orgIds]
     );

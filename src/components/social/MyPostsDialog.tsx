@@ -3,7 +3,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Loader2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useMyPosts } from "@/hooks/use-social-posts";
-import { STAGE_COLOR, STAGE_LABEL, isVideo, mediaUrl } from "./InstagramPreview";
+import { STAGE_COLOR, STAGE_LABEL, MediaThumb } from "./InstagramPreview";
 
 /** "Minhas artes": tudo que está com o usuário, em todos os clientes */
 export function MyPostsDialog({ open, onOpenChange, onOpenPost }: {
@@ -41,7 +41,7 @@ export function MyPostsDialog({ open, onOpenChange, onOpenPost }: {
                     <button key={p.id} type="button" onClick={() => { onOpenPost(p.board_id!, p.id); onOpenChange(false); }}
                       className="flex w-full items-center gap-3 rounded-md border p-2 text-left hover:bg-muted/50">
                       <div className="h-11 w-11 shrink-0 overflow-hidden rounded bg-muted">
-                        {m && (isVideo(m) ? <video src={`${mediaUrl(m.url)}#t=0.1`} muted preload="metadata" className="h-full w-full object-cover" /> : <img src={mediaUrl(m.url)} alt="" className="h-full w-full object-cover" />)}
+                        {m && <MediaThumb media={m} />}
                       </div>
                       <div className="min-w-0 flex-1">
                         <p className="truncate text-sm font-medium">{p.title || (p.caption || "").split("\n")[0] || "Post"}</p>

@@ -11,9 +11,9 @@ import { FunnelEditorDialog } from "@/components/crm/FunnelEditorDialog";
 import { WinCelebration } from "@/components/crm/WinCelebration";
 import { LossReasonDialog } from "@/components/crm/LossReasonDialog";
 import { DealActionFilter, dealActionFlags, matchesActionFilter } from "@/components/crm/deal-action";
-import { useCRMFunnels, useCRMFunnel, useCRMDeals, useCRMGroups, useCRMGroupMembers, useCRMDealMutations, useCRMDeal, CRMDeal, CRMFunnel } from "@/hooks/use-crm";
+import { useCRMFunnels, useCRMDefaultFunnel, useCRMFunnel, useCRMDeals, useCRMGroups, useCRMGroupMembers, useCRMDealMutations, useCRMDeal, CRMDeal, CRMFunnel } from "@/hooks/use-crm";
 import { api } from "@/lib/api";
-import { Plus, Settings, Loader2, Filter, User, Users, ArrowUpDown, CalendarIcon, X, LayoutGrid, List, Trophy, XCircle, Pause, CheckSquare, Trash2, ArrowRightLeft, UserPlus, Search, BellRing } from "lucide-react";
+import { Plus, Settings, Loader2, Filter, User, Users, ArrowUpDown, CalendarIcon, X, LayoutGrid, List, Trophy, XCircle, Pause, CheckSquare, Trash2, ArrowRightLeft, UserPlus, Search, BellRing, Pin } from "lucide-react";
 import { useAuth } from "@/contexts/AuthContext";
 import { parseISO, format, startOfDay, endOfDay, isWithinInterval } from "date-fns";
 import { ptBR } from "date-fns/locale";
@@ -86,14 +86,20 @@ export default function CRMNegociacoes() {
   const { data: groups } = useCRMGroups();
   const { updateDeal, bulkAction } = useCRMDealMutations();
   
-  // Auto-select first funnel
-  const currentFunnelId = selectedFunnelId || funnels?.[0]?.id || null;
-  
+  const { defaultFunnelId, isLoading: loadingDefaultFunnel, setDefaultFunnel } = useCRMDefaultFunnel(user?.id);
+
+  // Abre no funil fixado pelo usuário; sem ele (ou sem acesso a ele), no primeiro da lista
+  const initialFunnelId = loadingDefaultFunnel
+    ? null
+    : (funnels?.find((f) => f.id === defaultFunnelId) || funnels?.[0])?.id || null;
+  const currentFunnelId = selectedFunnelId || initialFunnelId;
+  const isDefaultFunnel = !!currentFunnelId && currentFunnelId === defaultFunnelId;
+
   useEffect(() => {
-    if (!selectedFunnelId && funnels?.[0]?.id) {
-      setSelectedFunnelId(funnels[0].id);
+    if (!selectedFunnelId && initialFunnelId) {
+      setSelectedFunnelId(initialFunnelId);
     }
-  }, [funnels, selectedFunnelId]);
+  }, [initialFunnelId, selectedFunnelId]);
 
   const { data: funnelData } = useCRMFunnel(currentFunnelId);
   const { data: dealsByStage, isLoading: loadingDeals } = useCRMDeals(currentFunnelId);
@@ -102,12 +108,14 @@ export default function CRMNegociacoes() {
   // Load all org members for reassign dialog
   const { data: orgMembers } = useQuery({
     queryKey: ['org-members', user?.organization_id],
-    queryFn: () => api<Array<{ user_id: string; name: string; email: string; role: string }>>(`/api/organizations/${user?.organization_id}/members`),
+    queryFn: () => api<Array<{ user_id: string; name: string; email: string; role: string; crm_view_all_deals?: boolean }>>(`/api/organizations/${user?.organization_id}/members`),
     enabled: !!user?.organization_id,
   });
 
   const currentFunnel = funnels?.find((f) => f.id === currentFunnelId) || null;
   const canManage = user?.role && ['owner', 'admin', 'manager'].includes(user.role);
+  // Vê os cards de todos (sem ser gestor, pela permissão em Editar Membro)
+  const seesAll = canManage || !!orgMembers?.find((m) => m.user_id === user?.id)?.crm_view_all_deals;
   
   // Handle status change with celebration
    const handleStatusChange = useCallback((dealId: string, status: 'won' | 'lost' | 'paused' | 'open', dealTitle?: string, stageId?: string) => {
@@ -215,7 +223,12 @@ export default function CRMNegociacoes() {
                    (cleanSearch !== '' && cleanPhone.includes(cleanSearch));
           });
 
-          return matchesTitle || matchesCompany || matchesContactName || matchesPhone;
+          // CNPJ, código interno e campos adicionais do card, da empresa e do contato
+          const extra = (d.search_extra || "").toLowerCase();
+          const matchesExtra = extra.includes(lowerSearch.trim())
+            || (cleanSearch.length >= 8 && /^[\d\s./-]+$/.test(lowerSearch) && extra.replace(/(\d)[./-](?=\d)/g, "$1").includes(cleanSearch));
+
+          return matchesTitle || matchesCompany || matchesContactName || matchesPhone || matchesExtra;
         });
       }
       
@@ -414,7 +427,7 @@ export default function CRMNegociacoes() {
               <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
               <Input
                 type="search"
-                placeholder="Pesquisar negociações..."
+                placeholder="Nome, telefone, CNPJ, código ou campo adicional"
                 className="pl-9 w-full h-10"
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
@@ -437,11 +450,30 @@ export default function CRMNegociacoes() {
                         style={{ backgroundColor: funnel.color }} 
                       />
                       {funnel.name}
+                      {funnel.id === defaultFunnelId && (
+                        <Pin className="h-3 w-3 shrink-0 fill-current text-primary" aria-label="Fixado" />
+                      )}
                     </div>
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
+
+            {currentFunnel && (
+              <Button
+                variant={isDefaultFunnel ? "secondary" : "outline"}
+                className="gap-2"
+                aria-pressed={isDefaultFunnel}
+                title={isDefaultFunnel
+                  ? "Este funil abre primeiro para você. Clique para desafixar"
+                  : "Abrir sempre neste funil (só para você)"}
+                disabled={setDefaultFunnel.isPending || loadingDefaultFunnel}
+                onClick={() => setDefaultFunnel.mutate(isDefaultFunnel ? null : currentFunnel.id)}
+              >
+                <Pin className={cn("h-4 w-4", isDefaultFunnel && "fill-current text-primary")} />
+                {isDefaultFunnel ? "Fixado" : "Fixar"}
+              </Button>
+            )}
 
             {canManage && currentFunnel && (
               <Button variant="ghost" size="icon" onClick={handleEditFunnel}>
@@ -472,12 +504,12 @@ export default function CRMNegociacoes() {
               <SelectContent>
                 <SelectItem value="all">Todos</SelectItem>
                 <SelectItem value="mine">Minhas negociações</SelectItem>
-                {canManage && orgMembers?.filter(m => m.user_id !== user?.id).map((member) => (
+                {seesAll && orgMembers?.filter(m => m.user_id !== user?.id).map((member) => (
                   <SelectItem key={member.user_id} value={member.user_id}>
                     {member.name || member.email}
                   </SelectItem>
                 ))}
-                {!canManage && groupMembers?.map((member) => (
+                {!seesAll && groupMembers?.map((member) => (
                   <SelectItem key={member.user_id} value={member.user_id}>
                     {member.name}
                   </SelectItem>
@@ -657,7 +689,7 @@ export default function CRMNegociacoes() {
 
         {/* Content */}
         <div className="flex-1 overflow-hidden">
-          {loadingFunnels || loadingDeals ? (
+          {loadingFunnels || loadingDefaultFunnel || loadingDeals ? (
             <div className="flex items-center justify-center h-full">
               <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
             </div>

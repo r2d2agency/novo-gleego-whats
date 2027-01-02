@@ -17,14 +17,6 @@ export interface Prospect {
   created_at: string;
 }
 
-async function fetchProspects(): Promise<Prospect[]> {
-  const res = await fetch(`${API_URL}/api/crm/prospects`, {
-    headers: { Authorization: `Bearer ${getAuthToken()}` },
-  });
-  if (!res.ok) throw new Error("Failed to fetch prospects");
-  return res.json();
-}
-
 interface CreateProspectData {
   name: string;
   phone: string;
@@ -35,9 +27,12 @@ interface CreateProspectData {
   zip_code?: string;
   is_company?: boolean;
   carteira_id?: string;
+  cnpj?: string;
+  company_name?: string;
+  internal_code?: string;
 }
 
-async function createProspect(data: CreateProspectData): Promise<Prospect & { other_carteiras?: string[] }> {
+async function createProspect(data: CreateProspectData): Promise<Prospect & { other_carteiras?: string[]; linked_company_name?: string | null }> {
   const res = await fetch(`${API_URL}/api/crm/prospects`, {
     method: "POST",
     headers: {
@@ -49,28 +44,6 @@ async function createProspect(data: CreateProspectData): Promise<Prospect & { ot
   if (!res.ok) {
     const err = await res.json();
     throw new Error(err.error || "Failed to create prospect");
-  }
-  return res.json();
-}
-
-interface BulkCreateData {
-  prospects: Array<Record<string, string>>;
-  createFields?: Array<{ field_key: string; field_label: string; field_type?: string }>;
-  carteira_id?: string;
-}
-
-async function bulkCreateProspects(data: BulkCreateData): Promise<{ created: number; duplicates: number; in_other_carteiras?: number }> {
-  const res = await fetch(`${API_URL}/api/crm/prospects/bulk`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${getAuthToken()}`,
-    },
-    body: JSON.stringify(data),
-  });
-  if (!res.ok) {
-    const err = await res.json();
-    throw new Error(err.error || "Failed to import prospects");
   }
   return res.json();
 }
@@ -162,11 +135,6 @@ async function bulkConvert(data: {
 export function useProspects() {
   const queryClient = useQueryClient();
 
-  const { data: prospects = [], isLoading, error } = useQuery({
-    queryKey: ["crm-prospects"],
-    queryFn: fetchProspects,
-  });
-
   const { data: customFields = [] } = useQuery({
     queryKey: ["crm-prospect-fields"],
     queryFn: fetchProspectFields,
@@ -180,24 +148,8 @@ export function useProspects() {
       if (data.other_carteiras?.length) {
         toast.info(`Contato criado. Ele também está na carteira ${data.other_carteiras.join(", ")}`);
       } else {
-        toast.success("Contato criado");
+        toast.success(data.linked_company_name ? `Contato criado e ligado à empresa ${data.linked_company_name}` : "Contato criado");
       }
-    },
-    onError: (err: Error) => {
-      toast.error(err.message);
-    },
-  });
-
-  const bulkCreateMutation = useMutation({
-    mutationFn: bulkCreateProspects,
-    onSuccess: (data) => {
-      queryClient.invalidateQueries({ queryKey: ["crm-prospects"] });
-      queryClient.invalidateQueries({ queryKey: ["carteira"] });
-      queryClient.invalidateQueries({ queryKey: ["crm-prospect-fields"] });
-      toast.success(
-        `${data.created} contatos importados. ${data.duplicates} já estavam nesta carteira e foram ignorados.`
-        + (data.in_other_carteiras ? ` ${data.in_other_carteiras} também estão em outra carteira.` : "")
-      );
     },
     onError: (err: Error) => {
       toast.error(err.message);
@@ -254,12 +206,8 @@ export function useProspects() {
   });
 
   return {
-    prospects,
-    isLoading,
-    error,
     customFields,
     createProspect: createMutation,
-    bulkCreate: bulkCreateMutation,
     deleteProspect: deleteMutation,
     bulkDelete: bulkDeleteMutation,
     convertToDeal: convertMutation,

@@ -28,7 +28,7 @@ export function MainLayout({ children }: MainLayoutProps) {
       {isDesktop && <TopBar />}
       
       {/* Mobile/Tablet TopBar with notifications */}
-      {!isDesktop && <div className="fixed top-0 right-0 left-12 h-14 flex items-center justify-end gap-2 px-3 bg-background/95 backdrop-blur-sm border-b border-border/50 z-50">
+      {!isDesktop && <div className="fixed top-0 right-0 left-0 h-[calc(3.5rem+env(safe-area-inset-top))] pt-[env(safe-area-inset-top)] pl-12 flex items-center justify-end gap-2 pr-3 bg-background/95 backdrop-blur-sm border-b border-border/50 z-50">
         <ConnectionStatusIndicator />
         <div className="h-5 w-px bg-border" />
         <MessageNotifications />
@@ -38,7 +38,7 @@ export function MainLayout({ children }: MainLayoutProps) {
       </div>}
       
       {/* Desktop: margin-left for collapsed sidebar + top bar, Mobile/Tablet: no margin */}
-      <main className="xl:ml-16 pt-14 xl:pt-12 overflow-x-hidden overflow-y-auto w-full xl:w-[calc(100vw-4rem)] h-full box-border">
+      <main className="xl:ml-16 pt-[calc(3.5rem+env(safe-area-inset-top))] xl:pt-12 overflow-x-hidden overflow-y-auto w-full xl:w-[calc(100vw-4rem)] h-full box-border">
         <div className="p-2 xl:p-3 2xl:p-4 w-full min-w-0 overflow-x-hidden">{children}</div>
       </main>
       <GroupSecretaryPopup />

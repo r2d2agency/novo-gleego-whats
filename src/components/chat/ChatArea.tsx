@@ -114,6 +114,7 @@ import {
  import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
  import { format, isSameDay, parseISO } from "date-fns";
  import { ptBR } from "date-fns/locale";
+import { ChatAgendaButton } from "@/components/psico-gleego/ChatAgendaButton";
 import { exportConversationAsTxt, exportConversationAsPdf } from "@/lib/chat-export";
 import { Download } from "lucide-react";
 
@@ -942,7 +943,7 @@ export function ChatArea({
 
       {/* Header */}
       <div className={cn("border-b bg-card flex-shrink-0 transition-all duration-300", 
-        isMobile ? "flex items-center gap-2 pl-16 pr-2 py-2 pt-16" : cn("flex items-center justify-between", showHeaderInfo ? "p-4" : "p-2"))}>
+        isMobile ? "flex items-center gap-2 px-2 py-2 pt-[calc(4rem+env(safe-area-inset-top))]" : cn("flex items-center justify-between", showHeaderInfo ? "p-4" : "p-2"))}>
         <div className={cn("flex items-center gap-2 min-w-0 flex-1", isMobile && "overflow-hidden")}>
           {isMobile && onMobileBack && (
             <Button variant="ghost" size="icon" className="h-8 w-8 flex-shrink-0" onClick={onMobileBack}><ArrowLeft className="h-5 w-5" /></Button>
@@ -1166,6 +1167,10 @@ export function ChatArea({
                 ))}
               </DropdownMenuContent>
             </DropdownMenu>
+          )}
+
+          {!conversation.is_group && (
+            <ChatAgendaButton key={conversation.id} conversationId={conversation.id} contactName={conversation.contact_name} readOnly={isViewOnly} className={cn(isMobile ? "h-7 w-7" : "h-8 w-8")} />
           )}
 
           {/* More options menu */}

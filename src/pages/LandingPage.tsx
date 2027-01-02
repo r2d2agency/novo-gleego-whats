@@ -10,6 +10,7 @@ import {
   AgentNetwork, AiChatScreen, CampaignScreen, ContractScreen, FlowScreen, HeroScreen, InboxScreen, KanbanScreen, LeadScreen, ReportScreen, WalletScreen,
 } from "@/components/landing/screens";
 import { SystemDemo } from "@/components/landing/SystemDemo";
+import { SystemGallery } from "@/components/landing/SystemGallery";
 import "@/components/landing/landing.css";
 
 const FONT_URL = "https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@700&display=swap";
@@ -215,6 +216,13 @@ export default function LandingPage() {
             <Journey />
             <p className="mt-6 text-sm">Telas ilustrativas, com pessoas e empresas fictícias.</p>
           </div>
+        </section>
+
+        <section id="telas" className={cn(WRAP, "py-16 sm:py-24")}>
+          <h2 className="max-w-[20ch]">Veja o sistema por dentro</h2>
+          <p className="mb-8 mt-4 max-w-[62ch]">Estas são as telas que a sua equipe vai usar todo dia, no computador e no celular.</p>
+          <SystemGallery />
+          <p className="mt-5 text-sm">Telas do sistema com clientes, telefones e números fictícios.</p>
         </section>
 
         <section id="ia" className="on-dark bg-[var(--lp-ink)] py-16 sm:py-24">

@@ -7,6 +7,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Calendar } from "@/components/ui/calendar";
 import { TaskDialog } from "@/components/crm/TaskDialog";
+import { ClinicAgenda, type ClinicPeriod } from "@/components/psico-gleego/ClinicAgenda";
+import { usePsicoConnection } from "@/hooks/use-psico-gleego";
 import { useCRMTasks, useCRMTaskMutations, CRMTask } from "@/hooks/use-crm";
 import { useGoogleCalendarStatus, useGoogleCalendarEvents, GoogleCalendarEvent } from "@/hooks/use-google-calendar";
 import { 
@@ -44,11 +46,18 @@ import {
 import { ptBR } from "date-fns/locale";
 import { cn } from "@/lib/utils";
 
-type ViewMode = "month" | "week" | "day";
+type ViewMode = "month" | "week" | "day" | "clinic";
 
 export default function CRMAgenda() {
   const [currentDate, setCurrentDate] = useState(new Date());
-  const [viewMode, setViewMode] = useState<ViewMode>("month");
+  // Quem conectou a agenda da clínica já começa nela.
+  const { status: psico } = usePsicoConnection();
+  const [chosenView, setViewMode] = useState<ViewMode | null>(null);
+  const viewMode = chosenView ?? (psico.data?.connected ? "clinic" : "month");
+  // Dia, semana ou mês, na agenda da clínica ou nos compromissos.
+  const [clinicPeriod, setClinicPeriod] = useState<ClinicPeriod>("day");
+  const period = viewMode === "clinic" ? clinicPeriod : viewMode;
+  const usesClinic = psico.data?.connected || psico.data?.available;
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingTask, setEditingTask] = useState<CRMTask | null>(null);
   const [selectedDate, setSelectedDate] = useState<Date | null>(null);
@@ -128,9 +137,9 @@ export default function CRMAgenda() {
   }, [currentDate, viewMode]);
 
   const handlePrevious = () => {
-    if (viewMode === "month") {
+    if (period === "month") {
       setCurrentDate(subMonths(currentDate, 1));
-    } else if (viewMode === "week") {
+    } else if (period === "week") {
       setCurrentDate(subWeeks(currentDate, 1));
     } else {
       setCurrentDate(new Date(currentDate.getTime() - 86400000));
@@ -138,9 +147,9 @@ export default function CRMAgenda() {
   };
 
   const handleNext = () => {
-    if (viewMode === "month") {
+    if (period === "month") {
       setCurrentDate(addMonths(currentDate, 1));
-    } else if (viewMode === "week") {
+    } else if (period === "week") {
       setCurrentDate(addWeeks(currentDate, 1));
     } else {
       setCurrentDate(new Date(currentDate.getTime() + 86400000));
@@ -191,9 +200,9 @@ export default function CRMAgenda() {
   };
 
   const getViewTitle = () => {
-    if (viewMode === "month") {
+    if (period === "month") {
       return format(currentDate, "MMMM yyyy", { locale: ptBR });
-    } else if (viewMode === "week") {
+    } else if (period === "week") {
       const start = startOfWeek(currentDate, { weekStartsOn: 0 });
       const end = endOfWeek(currentDate, { weekStartsOn: 0 });
       return `${format(start, "dd MMM", { locale: ptBR })} - ${format(end, "dd MMM yyyy", { locale: ptBR })}`;
@@ -221,19 +230,27 @@ export default function CRMAgenda() {
       <div className="flex flex-col h-full">
         {/* Header */}
         <div className="flex flex-col gap-4 p-4 border-b">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-4">
               <h1 className="text-2xl font-bold">Agenda</h1>
               
+              {usesClinic && (
+                <div className="flex rounded-md border p-0.5" role="group" aria-label="Qual agenda mostrar">
+                  <Button size="sm" variant={viewMode === "clinic" ? "default" : "ghost"} aria-pressed={viewMode === "clinic"} onClick={() => setViewMode("clinic")}>Clínica</Button>
+                  <Button size="sm" variant={viewMode === "clinic" ? "ghost" : "default"} aria-pressed={viewMode !== "clinic"} onClick={() => viewMode === "clinic" && setViewMode("month")}>Compromissos</Button>
+                </div>
+              )}
+
               {/* View Mode */}
-              <Select value={viewMode} onValueChange={(v) => setViewMode(v as ViewMode)}>
-                <SelectTrigger className="w-[130px]">
+              <Select value={usesClinic ? period : viewMode} onValueChange={(v) => (usesClinic && viewMode === "clinic" ? setClinicPeriod(v as ClinicPeriod) : setViewMode(v as ViewMode))}>
+                <SelectTrigger className="w-[130px]" aria-label="Período">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="month">Mês</SelectItem>
                   <SelectItem value="week">Semana</SelectItem>
                   <SelectItem value="day">Dia</SelectItem>
+                  {!usesClinic && <SelectItem value="clinic">Clínica</SelectItem>}
                 </SelectContent>
               </Select>
             </div>
@@ -265,6 +282,8 @@ export default function CRMAgenda() {
         <div className="flex-1 flex overflow-hidden">
           {/* Calendar Grid */}
           <div className="flex-1 overflow-auto p-4">
+            {viewMode === "clinic" && <ClinicAgenda date={currentDate} period={period as ClinicPeriod} onOpenDay={(day) => { setCurrentDate(day); setClinicPeriod("day"); }} />}
+
             {viewMode === "month" && (
               <div className="grid grid-cols-7 gap-px bg-border rounded-lg overflow-hidden">
                 {/* Week day headers */}
@@ -595,7 +614,7 @@ export default function CRMAgenda() {
           </div>
 
           {/* Sidebar - Selected Day Details */}
-          {selectedDate && viewMode !== "day" && (
+          {selectedDate && viewMode !== "day" && viewMode !== "clinic" && (
             <div className="w-80 border-l bg-muted/30 p-4 overflow-auto">
               <div className="flex items-center justify-between mb-4">
                 <h3 className="font-semibold">

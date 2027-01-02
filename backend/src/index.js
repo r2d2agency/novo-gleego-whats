@@ -38,10 +38,12 @@ import mcpRoutes, { setInternalApiBase } from './mcp/mcp-server.js';
 import crmAutomationRoutes from './routes/crm-automation.js';
 import emailRoutes from './routes/email.js';
 import googleCalendarRoutes from './routes/google-calendar.js';
+import psicoGleegoRoutes from './routes/psico-gleego.js';
 import billingQueueRoutes from './routes/billing-queue.js';
 import transcribeRoutes from './routes/transcribe.js';
 import aiAgentsRoutes from './routes/ai-agents.js';
 import externalFormsRoutes from './routes/external-forms.js';
+import { processRecoveries } from './lib/form-recovery.js';
 import leadDistributionRoutes from './routes/lead-distribution.js';
 import leadWebhooksRoutes from './routes/lead-webhooks.js';
 import leadScoringRoutes from './routes/lead-scoring.js';
@@ -86,6 +88,7 @@ import { initDatabase, initStatus, isTransientCode, createIndexes } from './init
 import { executeNotifications } from './scheduler.js';
 import { executeCampaignMessages } from './campaign-scheduler.js';
 import { executeScheduledMessages } from './scheduled-messages.js';
+import { syncPsicoMessages } from './lib/psico-messages.js';
 import { syncTodaysDueBoletos, checkPaymentStatusUpdates } from './asaas-auto-sync.js';
 import { executeCRMAutomations } from './crm-automation-scheduler.js';
 import { processEmailQueue } from './email-scheduler.js';
@@ -98,7 +101,7 @@ import { cleanPendingMedia } from './lib/social-posts.js';
 import { executeSecretaryFollowups } from './secretary-followup-scheduler.js';
 import { executeSecretaryDigest } from './secretary-digest-scheduler.js';
 import { executeWaitReplyTimeouts } from './wait-reply-scheduler.js';
-import { checkInactivityTimeouts } from './lib/ai-agent-processor.js';
+import { checkFollowups, checkInactivityTimeouts } from './lib/ai-agent-processor.js';
 import { requestContext } from './request-context.js';
 import { rescueUazapiMedia } from './lib/uazapi-media.js';
 import { log, logError } from './logger.js';
@@ -1166,6 +1169,7 @@ app.use('/api/crm', crmRoutes);
 app.use('/api/crm/automation', crmAutomationRoutes);
 app.use('/api/email', emailRoutes);
 app.use('/api/google-calendar', googleCalendarRoutes);
+app.use('/api/psico-gleego', psicoGleegoRoutes);
 app.use('/api/billing-queue', billingQueueRoutes);
 app.use('/api/transcribe-audio', transcribeRoutes);
 app.use('/api/ai-agents', aiAgentsRoutes);
@@ -1353,6 +1357,17 @@ initDatabaseUntilReady().then(() => {
         await executeCampaignMessages();
       } catch (error) {
         console.error('📤 [CRON] Error executing campaign messages:', error);
+      }
+    }, {
+      timezone: 'America/Sao_Paulo'
+    });
+
+    // Mensagens agendadas no Psico Gleego entram na fila de envio
+    cron.schedule('* * * * *', async () => {
+      try {
+        await syncPsicoMessages();
+      } catch (error) {
+        console.error('📅 [CRON] Error syncing Psico Gleego messages:', error);
       }
     }, {
       timezone: 'America/Sao_Paulo'
@@ -1558,12 +1573,22 @@ initDatabaseUntilReady().then(() => {
     // AI Agent inactivity timeout - checks every minute
     cron.schedule('* * * * *', async () => {
       try {
+        await checkFollowups();
         await checkInactivityTimeouts();
       } catch (error) {
         console.error('🤖 AI inactivity check error:', error.message);
       }
     });
     console.log('🤖 AI agent inactivity checker started - checks every minute');
+
+    // Recuperação de leads: chama no WhatsApp quem não terminou o formulário
+    cron.schedule('* * * * *', async () => {
+      try {
+        await processRecoveries();
+      } catch (error) {
+        console.error('📝 [CRON] Error recovering form leads:', error.message);
+      }
+    });
 
     // Wait reply timeout checker - checks every minute
     cron.schedule('* * * * *', async () => {

@@ -50,6 +50,7 @@ const PoliticaPrivacidade = lazy(() => import("./pages/PoliticaPrivacidade"));
 const TermosServico = lazy(() => import("./pages/TermosServico"));
 const ExclusaoDados = lazy(() => import("./pages/ExclusaoDados"));
 const FluxosExternos = lazy(() => import("./pages/FluxosExternos"));
+const RecuperacaoLeads = lazy(() => import("./pages/RecuperacaoLeads"));
 const PublicFormPage = lazy(() => import("./pages/PublicFormPage"));
 const PropostaPublica = lazy(() => import("./pages/PropostaPublica"));
 const LeadWebhooks = lazy(() => import("./pages/LeadWebhooks"));
@@ -184,6 +185,7 @@ const App = () => (
             <Route path="/crm/relatorios" element={<ProtectedRoute><CRMRelatorios /></ProtectedRoute>} />
             <Route path="/mapa" element={<ProtectedRoute><Mapa /></ProtectedRoute>} />
             <Route path="/fluxos-externos" element={<ProtectedRoute><FluxosExternos /></ProtectedRoute>} />
+            <Route path="/recuperacao-leads" element={<ProtectedRoute><RecuperacaoLeads /></ProtectedRoute>} />
             <Route path="/lead-webhooks" element={<ProtectedRoute><LeadWebhooks /></ProtectedRoute>} />
             <Route path="/sequencias" element={<ProtectedRoute><SequenciasNurturing /></ProtectedRoute>} />
             <Route path="/ctwa-analytics" element={<ProtectedRoute><CTWAAnalytics /></ProtectedRoute>} />

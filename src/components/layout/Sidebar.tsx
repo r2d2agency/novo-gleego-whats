@@ -139,6 +139,7 @@ const getNavSections = (hasConnections: boolean): NavSection[] => [
       { name: "Campanhas", href: "/campanhas", icon: Send, pageKey: 'campanhas' },
       { name: "Sequências", href: "/sequencias", icon: RefreshCw, pageKey: 'sequencias', adminOnly: true },
       { name: "Fluxos Externos", href: "/fluxos-externos", icon: FileText, pageKey: 'fluxos_externos', adminOnly: true },
+      { name: "Recuperação de Leads", href: "/recuperacao-leads", icon: RefreshCw, pageKey: 'recuperacao_leads', adminOnly: true },
       { name: "Pesquisas", href: "/pesquisas", icon: Star, pageKey: 'pesquisas' },
       { name: "Integrações Meta", href: "/integracoes-meta", icon: Facebook, pageKey: 'integracoes_meta', adminOnly: true },
       { name: "Meta Lead Ads", href: "/meta-lead-ads", icon: Facebook, pageKey: 'meta_lead_ads', adminOnly: true },
@@ -498,16 +499,17 @@ export function Sidebar() {
 
   return (
     <>
-      {/* Mobile/Tablet Menu Button - visible until xl breakpoint */}
-      <div className="fixed top-14 left-3 z-[80] xl:hidden" style={{ isolation: 'isolate' }}>
+      {/* Mobile/Tablet: fica dentro da barra do topo (left-12 do MainLayout), abaixo do relógio do iPhone */}
+      <div className="fixed top-[calc(env(safe-area-inset-top)+0.5rem)] left-1 z-[80] xl:hidden" style={{ isolation: 'isolate' }}>
         <Sheet open={mobileOpen} onOpenChange={setMobileOpen}>
           <SheetTrigger asChild>
             <Button 
               variant="outline" 
               size="icon" 
-              className="h-10 w-10 bg-card border-border shadow-xl rounded-full ring-2 ring-background"
+              className={cn("h-10 w-10 bg-card border-border shadow-xl rounded-full ring-2 ring-background", mobileOpen && "invisible")}
             >
               <Menu className="h-5 w-5" />
+              <span className="sr-only">Abrir menu</span>
             </Button>
           </SheetTrigger>
           <SheetContent side="left" className="w-72 p-0 bg-card border-border z-[70]">

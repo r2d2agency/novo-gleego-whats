@@ -176,7 +176,9 @@ export function AgentTestChatDialog({ open, onOpenChange, agent }: AgentTestChat
                 ? `⚠️ ${tc.arguments?.field} recusado: "${tc.arguments?.value}"`
                 : `✅ Anotou ${tc.arguments?.field}: ${tc.arguments?.value}`,
               consult_specialist_agent: `🤖 Consultou agente "${tc.arguments?.agent_name}": "${tc.arguments?.question}"`,
-              create_deal: `📊 Criou negócio: "${tc.arguments?.title}" (R$ ${tc.arguments?.value || 0})`,
+              create_deal: tc.response_preview.startsWith('Erro')
+                ? `⚠️ Não criou o negócio "${tc.arguments?.title}"`
+                : `📊 Criaria o negócio "${tc.arguments?.title}" (R$ ${tc.arguments?.value || 0}). No teste nada é gravado.`,
               manage_tasks: tc.arguments?.action === 'create' 
                 ? `📋 Criou tarefa: "${tc.arguments?.title}"` 
                 : `📋 Listou tarefas pendentes`,
@@ -197,6 +199,12 @@ export function AgentTestChatDialog({ open, onOpenChange, agent }: AgentTestChat
                appbarber_availability: `📅 Consultou horários disponíveis para ${tc.arguments?.start_date}`,
                appbarber_appointment: `✅ Criou agendamento para ${tc.arguments?.customer_name}`,
                appbarber_history: `📜 Consultou histórico de agendamentos`,
+               psico_horarios: `Consultou horários livres a partir de ${tc.arguments?.data}`,
+               psico_minhas_consultas: `Buscaria as consultas de quem está na conversa (teste)`,
+               psico_agendar: `Agendaria ${tc.arguments?.data} às ${tc.arguments?.hora} (teste, nada gravado)`,
+               psico_remarcar: `Remarcaria para ${tc.arguments?.data} às ${tc.arguments?.hora} (teste, nada gravado)`,
+               psico_confirmar: `Marcaria a consulta como confirmada (teste, nada gravado)`,
+               psico_cancelar: `Cancelaria a consulta (teste, nada gravado)`,
              };
             setMessages(prev => [...prev, {
               id: `tool-${Date.now()}-${tc.tool}`,

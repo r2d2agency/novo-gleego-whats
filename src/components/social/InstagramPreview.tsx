@@ -2,14 +2,14 @@ import { useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
 import { API_URL } from "@/lib/api";
 import {
-  Bookmark, ChevronLeft, ChevronRight, CircleDashed, Clapperboard, Copy, Heart, MessageCircle, MoreHorizontal, Music2,
+  Bookmark, ChevronLeft, ChevronRight, CircleDashed, Clapperboard, Copy, Heart, ImageIcon, MessageCircle, MoreHorizontal, Music2, Play,
   Send, Volume2, VolumeX, X,
 } from "lucide-react";
 
 export type SocialFormat = "image" | "carousel" | "reels" | "story";
 export const FORMAT_LABEL: Record<SocialFormat, string> = { image: "Foto", carousel: "Carrossel", reels: "Reels", story: "Story" };
 export type SocialStatus = "pending" | "approved" | "changes_requested" | "rejected";
-export type SocialMedia = { id?: string; url: string; mimetype?: string | null };
+export type SocialMedia = { id?: string; url: string; mimetype?: string | null; /** Capa do vídeo */ cover_url?: string | null };
 export type SocialMark = { id: string; media: number; x: number; y: number; text: string; by: "client" | "team"; author?: string | null; at?: string; done?: boolean };
 export type SocialProfile = { name: string; handle: string; avatar_url?: string | null };
 export type SocialStage =
@@ -78,6 +78,27 @@ export const STATUS_CLASS: Record<SocialStatus, string> = {
 export const mediaUrl = (u: string) => (/^(https?:\/\/|data:|blob:)/.test(u) ? u : `${API_URL}${u}`);
 export const isVideo = (m: SocialMedia) => (m.mimetype || "").startsWith("video/") || /\.(mp4|mov|webm|m4v)(\?|$)/i.test(m.url);
 
+/** Miniatura de um arquivo: a capa do vídeo, o primeiro quadro dele ou a imagem */
+export function MediaThumb({ media: m, className = "h-full w-full object-cover" }: { media: SocialMedia; className?: string }) {
+  if (isVideo(m) && !m.cover_url) return <video src={`${mediaUrl(m.url)}#t=0.1`} preload="metadata" muted playsInline className={className} />;
+  return <img src={mediaUrl(isVideo(m) ? m.cover_url! : m.url)} alt="" loading="lazy" className={className} />;
+}
+
+export type VideoView = "video" | "cover";
+/** Troca entre ver a capa e ver o vídeo */
+export function CoverSwitch({ value, onChange, className }: { value: VideoView; onChange: (v: VideoView) => void; className?: string }) {
+  return (
+    <div role="group" aria-label="O que analisar" className={cn("mx-auto grid w-full max-w-[340px] grid-cols-2 gap-1 rounded-lg bg-muted p-1", className)}>
+      {([["cover", "Ver capa"], ["video", "Ver vídeo"]] as const).map(([v, label]) => (
+        <button key={v} type="button" aria-pressed={value === v} onClick={() => onChange(v)}
+          className={cn("flex items-center justify-center gap-1.5 rounded-md px-3 py-2 text-sm font-medium transition", value === v ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground")}>
+          {v === "cover" ? <ImageIcon className="h-4 w-4" /> : <Play className="h-4 w-4" />}{label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 export function StatusPill({ status, className }: { status: SocialStatus | null; className?: string }) {
   if (!status) return <span className={cn("inline-flex rounded-full bg-muted px-2 py-0.5 text-[10px] font-semibold text-muted-foreground", className)}>Em ajuste pela equipe</span>;
   return <span className={cn("inline-flex rounded-full px-2 py-0.5 text-[10px] font-semibold", STATUS_CLASS[status], className)}>{STATUS_LABEL[status]}</span>;
@@ -94,14 +115,17 @@ function Avatar({ profile, size = 32, ring = true }: { profile: SocialProfile; s
   );
 }
 
-/** Miniatura do post para a grade (imagem ou primeiro quadro do vídeo) */
+/** Miniatura do post para a grade; vídeo leva o símbolo de play */
 export function PostThumb({ post, className, showStatus = true }: { post: SocialPost; className?: string; showStatus?: boolean }) {
   const first = post.media[0];
   return (
     <div className={cn("relative aspect-[4/5] w-full overflow-hidden bg-muted", className)}>
-      {first && (isVideo(first)
-        ? <video src={`${mediaUrl(first.url)}#t=0.1`} preload="metadata" muted playsInline className="h-full w-full object-cover" />
-        : <img src={mediaUrl(first.url)} alt="" loading="lazy" className="h-full w-full object-cover" />)}
+      {first && <MediaThumb media={first} />}
+      {first && isVideo(first) && (
+        <span className="absolute left-1/2 top-1/2 flex aspect-square w-[34%] max-w-12 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white">
+          <Play className="ml-[6%] h-1/2 w-1/2 fill-current" role="img" aria-label="Vídeo" />
+        </span>
+      )}
       <span className="absolute right-1.5 top-1.5 text-white drop-shadow">
         {post.format === "carousel" && <Copy className="h-4 w-4" />}
         {post.format === "reels" && <Clapperboard className="h-4 w-4" />}
@@ -136,11 +160,14 @@ function Caption({ handle, text, light = false }: { handle: string; text: string
 function Carousel({ media }: { media: SocialMedia[] }) {
   const [i, setI] = useState(0);
   const [ratio, setRatio] = useState(4 / 5);
+  const [view, setView] = useState<VideoView>("video");
+  const cur = media[i];
   const touch = useRef<number | null>(null);
   useEffect(() => setI(0), [media]);
   const go = (d: number) => setI((v) => Math.min(media.length - 1, Math.max(0, v + d)));
   return (
     <>
+    {cur?.cover_url && isVideo(cur) && <CoverSwitch value={view} onChange={setView} className="mb-2" />}
     <div
       className="relative w-full overflow-hidden bg-black"
       style={{ aspectRatio: String(ratio) }}
@@ -156,7 +183,9 @@ function Carousel({ media }: { media: SocialMedia[] }) {
         {media.map((m, idx) => (
           <div key={idx} className="h-full w-full shrink-0">
             {isVideo(m)
-              ? <video src={mediaUrl(m.url)} controls playsInline className="h-full w-full object-contain" />
+              ? m.cover_url && view === "cover"
+                ? <img src={mediaUrl(m.cover_url)} alt="Capa do vídeo" className="h-full w-full object-contain" />
+                : <video src={mediaUrl(m.url)} poster={m.cover_url ? mediaUrl(m.cover_url) : undefined} controls playsInline className="h-full w-full object-contain" />
               : <img
                   src={mediaUrl(m.url)} alt={`Imagem ${idx + 1}`} className="h-full w-full object-cover"
                   onLoad={idx === 0 ? (e) => {
@@ -200,14 +229,20 @@ function Dots({ n, i, className }: { n: number; i: number; className?: string })
 
 function Reels({ post, profile }: { post: Pick<SocialPost, "media" | "caption">; profile: SocialProfile }) {
   const [muted, setMuted] = useState(true);
+  const [view, setView] = useState<VideoView>("video");
   const v = post.media[0];
+  const cover = view === "cover" ? v?.cover_url : null;
   return (
+    <>
+    {v?.cover_url && <CoverSwitch value={view} onChange={setView} className="mb-2" />}
     <div className="relative mx-auto aspect-[9/16] w-full max-w-[340px] overflow-hidden rounded-xl bg-black">
-      {v && <video src={mediaUrl(v.url)} autoPlay loop muted={muted} playsInline className="h-full w-full object-cover" />}
-      <button type="button" aria-label={muted ? "Ligar som" : "Tirar som"} onClick={() => setMuted(!muted)}
+      {cover
+        ? <img src={mediaUrl(cover)} alt="Capa do vídeo" className="h-full w-full object-cover" />
+        : v && <video src={mediaUrl(v.url)} autoPlay loop muted={muted} playsInline className="h-full w-full object-cover" />}
+      {!cover && <button type="button" aria-label={muted ? "Ligar som" : "Tirar som"} onClick={() => setMuted(!muted)}
         className="absolute right-3 top-3 rounded-full bg-black/60 p-1.5 text-white">
         {muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
-      </button>
+      </button>}
       <div className="absolute bottom-24 right-3 flex flex-col items-center gap-5 text-white drop-shadow">
         <Heart className="h-6 w-6" /><MessageCircle className="h-6 w-6" /><Send className="h-6 w-6" /><MoreHorizontal className="h-6 w-6" />
       </div>
@@ -220,17 +255,22 @@ function Reels({ post, profile }: { post: Pick<SocialPost, "media" | "caption">;
         <p className="flex items-center gap-1 text-xs text-white/90"><Music2 className="h-3 w-3" />Áudio original</p>
       </div>
     </div>
+    </>
   );
 }
 
 /** Story: tela vertical cheia, sem legenda */
 function Story({ post, profile }: { post: Pick<SocialPost, "media">; profile: SocialProfile }) {
   const m = post.media[0];
+  const [view, setView] = useState<VideoView>("video");
+  const cover = view === "cover" ? m?.cover_url : null;
   return (
+    <>
+    {m?.cover_url && <CoverSwitch value={view} onChange={setView} className="mb-2" />}
     <div className="relative mx-auto aspect-[9/16] w-full max-w-[340px] overflow-hidden rounded-xl bg-black">
-      {m && (isVideo(m)
+      {m && (isVideo(m) && !cover
         ? <video src={mediaUrl(m.url)} autoPlay loop muted playsInline className="h-full w-full object-cover" />
-        : <img src={mediaUrl(m.url)} alt="" className="h-full w-full object-cover" />)}
+        : <img src={mediaUrl(cover || m.url)} alt={cover ? "Capa do vídeo" : ""} className="h-full w-full object-cover" />)}
       <div className="absolute inset-x-0 top-0 space-y-2 bg-gradient-to-b from-black/60 to-transparent p-3 pb-8">
         <div className="h-0.5 w-full rounded bg-white/40"><div className="h-full w-1/3 rounded bg-white" /></div>
         <div className="flex items-center gap-2 text-sm font-semibold text-white">
@@ -244,6 +284,7 @@ function Story({ post, profile }: { post: Pick<SocialPost, "media">; profile: So
         <Heart className="h-6 w-6" /><Send className="h-6 w-6" />
       </div>
     </div>
+    </>
   );
 }
 

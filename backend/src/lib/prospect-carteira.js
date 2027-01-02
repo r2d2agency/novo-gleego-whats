@@ -115,13 +115,9 @@ export async function syncProspectConversations(organizationId, { force = false 
   lastSync.set(organizationId, now);
 
   const found = await query(
-    `WITH p AS (
-       SELECT id, status, created_at, last_contact_at, last_reply_at, ${phoneKeySql('phone')} AS k
-       FROM crm_prospects
-       WHERE organization_id = $1
-         AND status IN ('novo', 'em_contato', 'respondeu', 'qualificado', 'sem_resposta')
-     ),
-     conv AS (
+    // Parte das conversas e acha o contato pela chave já gravada (phone_key, com índice):
+    // recalcular a chave de cada contato travava carteiras com muitos milhares deles
+    `WITH conv AS MATERIALIZED (
        SELECT c.id, ${phoneKeySql("COALESCE(c.contact_phone, split_part(c.remote_jid, '@', 1))")} AS k
        FROM conversations c
        JOIN connections cn ON cn.id = c.connection_id
@@ -130,20 +126,29 @@ export async function syncProspectConversations(organizationId, { force = false 
          AND c.remote_jid NOT LIKE '%@g.us'
          AND c.last_message_at > NOW() - INTERVAL '180 days'
      ),
-     m AS (
-       SELECT conv.k,
-              MAX(cm.timestamp) FILTER (WHERE cm.from_me = false) AS last_in,
-              MAX(cm.timestamp) FILTER (WHERE cm.from_me = true) AS last_out
-       FROM conv
-       JOIN chat_messages cm ON cm.conversation_id = conv.id
-       WHERE conv.k IN (SELECT k FROM p WHERE length(k) >= 8)
-         AND cm.timestamp > NOW() - INTERVAL '180 days'
-       GROUP BY conv.k
+     hit AS MATERIALIZED (
+       SELECT conv.id, conv.k FROM conv
+       WHERE length(conv.k) >= 8
+         AND EXISTS (SELECT 1 FROM crm_prospects x
+                      WHERE x.organization_id = $1 AND x.phone_key = conv.k
+                        AND x.status IN ('novo', 'em_contato', 'respondeu', 'qualificado', 'sem_resposta'))
+     ),
+     m AS MATERIALIZED (
+       SELECT hit.k, MAX(i.ts) AS last_in, MAX(o.ts) AS last_out
+       FROM hit
+       LEFT JOIN LATERAL (SELECT cm.timestamp AS ts FROM chat_messages cm
+                           WHERE cm.conversation_id = hit.id AND cm.from_me = false AND cm.timestamp > NOW() - INTERVAL '180 days'
+                           ORDER BY cm.timestamp DESC LIMIT 1) i ON true
+       LEFT JOIN LATERAL (SELECT cm.timestamp AS ts FROM chat_messages cm
+                           WHERE cm.conversation_id = hit.id AND cm.from_me = true AND cm.timestamp > NOW() - INTERVAL '180 days'
+                           ORDER BY cm.timestamp DESC LIMIT 1) o ON true
+       GROUP BY hit.k
      )
      SELECT p.id, p.status, p.created_at, p.last_contact_at, p.last_reply_at, m.last_in, m.last_out
-     FROM p JOIN m ON m.k = p.k
-     WHERE (m.last_out > COALESCE(p.last_contact_at, p.created_at))
-        OR (m.last_in > GREATEST(COALESCE(p.last_reply_at, p.created_at), p.created_at))`,
+     FROM m JOIN crm_prospects p ON p.organization_id = $1 AND p.phone_key = m.k
+     WHERE p.status IN ('novo', 'em_contato', 'respondeu', 'qualificado', 'sem_resposta')
+       AND ((m.last_out > COALESCE(p.last_contact_at, p.created_at))
+        OR (m.last_in > GREATEST(COALESCE(p.last_reply_at, p.created_at), p.created_at)))`,
     [organizationId]
   );
 

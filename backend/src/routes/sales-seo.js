@@ -33,7 +33,7 @@ async function getAIConfig(organizationId) {
   if (agentResult.rows[0]) {
     return {
       provider: agentResult.rows[0].ai_provider || 'openai',
-      model: agentResult.rows[0].ai_model || 'gpt-4o-mini',
+      model: agentResult.rows[0].ai_model || 'gpt-6-luna',
       apiKey: agentResult.rows[0].ai_api_key,
     };
   }
@@ -52,7 +52,7 @@ async function getAIConfig(organizationId) {
 
   return {
     provider: org.ai_provider || 'openai',
-    model: org.ai_model || 'gpt-4o-mini',
+    model: org.ai_model || 'gpt-6-luna',
     apiKey: org.ai_api_key,
   };
 }

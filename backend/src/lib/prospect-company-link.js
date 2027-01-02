@@ -7,6 +7,23 @@ const phoneKey = (expr) => `(SELECT CASE WHEN length(n) IN (10, 11) THEN left(n,
                     THEN substring(${digits(expr)} from 3) ELSE ${digits(expr)} END AS n) x)`;
 
 /**
+ * Empresa cadastrada ou importada com CNPJ: liga na hora os contatos da Carteira
+ * que têm o mesmo CNPJ e ainda não têm empresa.
+ */
+export async function linkContactsByCnpj(orgId, cnpjs) {
+  const list = [...new Set((cnpjs || []).map((c) => String(c || '').replace(/\D/g, '')).filter((c) => c.length === 14))];
+  if (!list.length) return;
+  await query(
+    `UPDATE crm_prospects p SET company_id = c.id
+       FROM (SELECT DISTINCT ON (${digits('cnpj')}) ${digits('cnpj')} AS key, id
+               FROM crm_companies WHERE organization_id = $1 AND ${digits('cnpj')} = ANY($2::text[])
+              ORDER BY ${digits('cnpj')}, created_at) c
+      WHERE p.organization_id = $1 AND p.company_id IS NULL AND p.cnpj = c.key`,
+    [orgId, list]
+  );
+}
+
+/**
  * Liga contatos da Carteira à empresa cadastrada, para a ligação feita na
  * Carteira aparecer em CRM > Empresas. Usa, nesta ordem: CNPJ, telefone e nome
  * da empresa. Telefone e nome só valem se apontarem para uma única empresa e

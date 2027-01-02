@@ -14,7 +14,7 @@ import { handleAutoReplies } from '../lib/auto-reply-service.js';
 import { analyzeGroupMessage } from '../lib/group-secretary.js';
 import { sendPushToOrgUsers } from './push.js';
 import { recordSecretaryEvent, getSecretaryEvents, clearSecretaryEvents } from '../lib/group-secretary-diagnostic.js';
-import { processIncomingWithAgent } from '../lib/ai-agent-processor.js';
+import { processIncomingWithAgent, pauseForPhoneReply } from '../lib/ai-agent-processor.js';
 
 const router = Router();
 
@@ -1072,6 +1072,23 @@ async function checkAndTriggerFlow(connection, conversationId, messageContent) {
  * Webhook handler
  * Configurar em UAZAPI: POST {SUA_URL}/api/uazapi/webhook
  */
+/**
+ * Alguém da equipe respondeu pelo WhatsApp do celular? Pausa a IA nesta conversa.
+ * Avisos de envios feitos pela API (IA, chat, fluxo, disparo) não contam.
+ */
+async function pauseAgentOnPhoneReply(payload, persistence) {
+  if (!persistence || persistence.skipped || !persistence.conversationId) return;
+  const message = extractMessageData(payload);
+  if (!message.fromMe || message.isGroup) return;
+  if (!['text', 'image', 'audio', 'video', 'document', 'sticker'].includes(message.messageType)) return;
+  if (/^\[Reação/.test(message.content || '')) return;
+  const flag = extractMessagePayload(payload)?.wasSentByApi ?? payload?.wasSentByApi;
+  if (isTruthy(flag)) return;
+  if (uazapiProvider.wasSentByGleego(message.phone || message.chatId, message.content, message.messageType)) return;
+  const fromPhone = flag !== undefined && flag !== null; // a UAZAPI confirmou que não saiu pela API
+  await pauseForPhoneReply(persistence.conversationId, { confirmed: fromPhone });
+}
+
 async function handleWebhook(req, res, routeMeta = {}) {
   try {
     const payload = {
@@ -1126,6 +1143,9 @@ async function handleWebhook(req, res, routeMeta = {}) {
     let persistence = null;
     if (eventType === 'message_received' || eventType === 'message_sent') {
       persistence = await persistIncomingMessage(connection, payload);
+      await pauseAgentOnPhoneReply(payload, persistence).catch((err) => {
+        console.error('[UAZAPI] Erro ao pausar a IA:', err.message);
+      });
     }
 
     // Trigger/continue flows for incoming user messages (not echoes from us)

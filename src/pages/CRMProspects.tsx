@@ -33,12 +33,15 @@ import { ProspectCallsDialog } from "@/components/crm/ProspectCallsDialog";
 import { RegisterContactDialog } from "@/components/crm/carteira/RegisterContactDialog";
 import { ProspectDetailSheet } from "@/components/crm/carteira/ProspectDetailSheet";
 import { DistributeDialog } from "@/components/crm/carteira/DistributeDialog";
+import { CarteiraPager } from "@/components/crm/carteira/CarteiraPager";
 import { CadenceDialog } from "@/components/crm/carteira/CadenceDialog";
 import { CarteiraPainel } from "@/components/crm/carteira/CarteiraPainel";
 import { HelpInfo } from "@/components/HelpInfo";
 import { formatAgo, formatCnpj, formatNextAction, formatPhone, TEMPERATURES, UFS } from "@/components/crm/carteira/carteira-utils";
 import { useCRMSegments } from "@/hooks/use-crm-config";
 import { SlidersHorizontal } from "lucide-react";
+import { CnpjCompanyHint, useExtraFields } from "@/components/crm/carteira/ProspectFields";
+import { useCarteiraFields } from "@/hooks/use-carteira";
 
 type ConvertTarget = Pick<CarteiraProspect, "id" | "name" | "phone" | "is_company" | "carteira_funnel_id">;
 const CARTEIRA_KEY = "carteira:selected";
@@ -124,6 +127,20 @@ function NextAction({ p }: { p: CarteiraProspect }) {
   );
 }
 
+/** Na lista cabem 3 campos importados: primeiro os que a pessoa filtrou ou buscou */
+function ExtraSummary({ fields, highlight, search }: { fields: { key: string; label: string; value: string }[]; highlight: string; search: string }) {
+  if (!fields.length) return null;
+  const term = search.trim().toLowerCase();
+  const rank = (x: { key: string; value: string }) => (x.key === highlight || (term && x.value.toLowerCase().includes(term)) ? 0 : 1);
+  const shown = [...fields].sort((a, b) => rank(a) - rank(b)).slice(0, 3);
+  return (
+    <p className="max-w-md text-xs text-muted-foreground" data-testid="extras">
+      {shown.map((x) => `${x.label}: ${x.value.length > 40 ? `${x.value.slice(0, 40)}…` : x.value}`).join(" · ")}
+      {fields.length > shown.length && ` · mais ${fields.length - shown.length}`}
+    </p>
+  );
+}
+
 export default function CRMProspects() {
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
@@ -163,18 +180,24 @@ export default function CRMProspects() {
   const [cadenceFilter, setCadenceFilter] = useState<"" | "ativa" | "fora">("");
   // Filtros detalhados: nome, empresa, CNPJ, segmento e região
   const [showMore, setShowMore] = useState(false);
-  const [fInput, setFInput] = useState({ name: "", company: "", cnpj: "", city: "" });
-  const [f, setF] = useState({ name: "", company: "", cnpj: "", city: "" });
+  const [fInput, setFInput] = useState({ name: "", company: "", cnpj: "", code: "", city: "", field_value: "" });
+  const [f, setF] = useState({ name: "", company: "", cnpj: "", code: "", city: "", field_value: "" });
   const [segment, setSegment] = useState("");
   const [uf, setUf] = useState("");
+  // Campo importado escolhido para filtrar
+  const [field, setField] = useState("");
+  const { data: importedFields = [] } = useCarteiraFields();
+  const extraFields = useExtraFields();
   const { data: segments = [] } = useCRMSegments();
   useEffect(() => {
     const t = setTimeout(() => setF(fInput), 400);
     return () => clearTimeout(t);
   }, [fInput]);
-  const extraCount = [f.name, f.company, f.cnpj, f.city, segment, uf].filter(Boolean).length;
-  const clearExtra = () => { setFInput({ name: "", company: "", cnpj: "", city: "" }); setSegment(""); setUf(""); };
-  const [limit, setLimit] = useState(100);
+  const extraCount = [f.name, f.company, f.cnpj, f.code, f.city, segment, uf, field && f.field_value].filter(Boolean).length;
+  const clearExtra = () => { setFInput({ name: "", company: "", cnpj: "", code: "", city: "", field_value: "" }); setSegment(""); setUf(""); setField(""); };
+  const [pageSize, setPageSize] = useState(100);
+  const [page, setPage] = useState(1);
+  const [dayPage, setDayPage] = useState(1);
   const source = params.get("source") || "";
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
 
@@ -183,12 +206,25 @@ export default function CRMProspects() {
     return () => clearTimeout(t);
   }, [searchInput]);
   useEffect(() => {
-    setLimit(100);
+    setPage(1);
+  }, [search, status, owner, source, cadenceFilter, carteira, f, segment, uf, field, pageSize]);
+  // A seleção vale só para a página que está na tela
+  useEffect(() => {
     setSelectedIds([]);
-  }, [search, status, owner, source, cadenceFilter, carteira, f, segment, uf]);
+  }, [search, status, owner, source, cadenceFilter, carteira, f, segment, uf, field, pageSize, page]);
+  useEffect(() => {
+    setDayPage(1);
+  }, [carteira, dayOwner, bucket, pageSize]);
 
-  const day = useCarteira({ carteira, owner: dayOwner, bucket, limit: 200 });
-  const list = useCarteira({ carteira, owner, status, search, source, cadence: cadenceFilter, ...f, segment, state: uf, limit });
+  const day = useCarteira({ carteira, owner: dayOwner, bucket, limit: pageSize, offset: (dayPage - 1) * pageSize });
+  const list = useCarteira({ carteira, owner, status, search, source, cadence: cadenceFilter, ...f, field, segment, state: uf, limit: pageSize, offset: (page - 1) * pageSize });
+  // Excluiu ou converteu os últimos: volta para a última página que existe
+  useEffect(() => {
+    if (list.data && !list.isPlaceholderData) setPage((p) => Math.min(p, Math.max(1, Math.ceil(list.data.total / pageSize))));
+  }, [list.data, list.isPlaceholderData, pageSize]);
+  useEffect(() => {
+    if (day.data && !day.isPlaceholderData) setDayPage((p) => Math.min(p, Math.max(1, Math.ceil(day.data.total / pageSize))));
+  }, [day.data, day.isPlaceholderData, pageSize]);
   const { stopCadence } = useCarteiraMutations();
   const unassigned = useCarteira({ carteira, owner: "none", status: "ativos", limit: 1 });
   const { data: users = [] } = useOrgUsers();
@@ -218,7 +254,7 @@ export default function CRMProspects() {
   const { createProspect, deleteProspect, convertToDeal, bulkDelete, bulkConvert } = useProspects();
   const { data: funnels } = useCRMFunnels();
 
-  const emptyProspect = { name: "", phone: "", source: "", city: "", state: "", address: "", zip_code: "", is_company: false, carteira_id: "" };
+  const emptyProspect = { name: "", phone: "", source: "", city: "", state: "", address: "", zip_code: "", is_company: false, carteira_id: "", cnpj: "", company_name: "", internal_code: "" };
   const [newProspect, setNewProspect] = useState(emptyProspect);
   const [convertForm, setConvertForm] = useState({ funnel_id: "", title: "", create_company: false, company_name: "", owner_id: "" });
   const [bulkConvertFunnelId, setBulkConvertFunnelId] = useState("");
@@ -466,7 +502,7 @@ export default function CRMProspects() {
                 >
                   <p className="text-sm text-muted-foreground">{BUCKET_INFO[b].label}</p>
                   <p className={cn("text-2xl font-bold", (day.data?.buckets[b] || 0) > 0 && BUCKET_STYLE[b])}>
-                    {day.data?.buckets[b] ?? "–"}
+                    {day.data?.buckets[b]?.toLocaleString("pt-BR") ?? "–"}
                   </p>
                 </button>
               ))}
@@ -525,6 +561,7 @@ export default function CRMProspects() {
                 )}
               </CardContent>
             </Card>
+            <CarteiraPager page={dayPage} pageSize={pageSize} total={day.data?.total || 0} loading={day.isPlaceholderData} onPage={setDayPage} onPageSize={setPageSize} />
           </div>
         ) : (
           <div className="space-y-4">
@@ -532,7 +569,7 @@ export default function CRMProspects() {
               <div className="relative flex-1 max-w-md">
                 <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
                 <Input
-                  placeholder="Buscar por nome, telefone, empresa, CNPJ ou origem..."
+                  placeholder="Nome, telefone, empresa, CNPJ, código ou campo importado"
                   value={searchInput}
                   onChange={(e) => setSearchInput(e.target.value)}
                   className="pl-10"
@@ -568,6 +605,7 @@ export default function CRMProspects() {
                 <Input placeholder="Nome do contato" value={fInput.name} onChange={(e) => setFInput((x) => ({ ...x, name: e.target.value }))} />
                 <Input placeholder="Empresa" value={fInput.company} onChange={(e) => setFInput((x) => ({ ...x, company: e.target.value }))} />
                 <Input placeholder="CNPJ" inputMode="numeric" value={fInput.cnpj} onChange={(e) => setFInput((x) => ({ ...x, cnpj: e.target.value }))} />
+                <Input placeholder="Código interno" value={fInput.code} onChange={(e) => setFInput((x) => ({ ...x, code: e.target.value }))} />
                 <Select value={segment || "all"} onValueChange={(v) => setSegment(v === "all" ? "" : v)}>
                   <SelectTrigger><SelectValue placeholder="Segmento" /></SelectTrigger>
                   <SelectContent>
@@ -584,7 +622,22 @@ export default function CRMProspects() {
                   </SelectContent>
                 </Select>
                 <Input placeholder="Cidade" value={fInput.city} onChange={(e) => setFInput((x) => ({ ...x, city: e.target.value }))} />
-                <p className="self-center text-xs text-muted-foreground lg:col-span-1">O segmento vem da empresa cadastrada com o mesmo CNPJ.</p>
+                {importedFields.length > 0 && (
+                  <div className="grid gap-2 sm:col-span-2 sm:grid-cols-2">
+                    <Select value={field || "none"} onValueChange={(v) => setField(v === "none" ? "" : v)}>
+                      <SelectTrigger aria-label="Campo importado"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="none">Escolher campo adicional</SelectItem>
+                        {importedFields.map((x) => <SelectItem key={x.key} value={x.key}>{x.label}</SelectItem>)}
+                      </SelectContent>
+                    </Select>
+                    <Input
+                      placeholder={field ? `Texto em ${importedFields.find((x) => x.key === field)?.label || field}` : "Escolha o campo ao lado"}
+                      disabled={!field} value={fInput.field_value} onChange={(e) => setFInput((x) => ({ ...x, field_value: e.target.value }))}
+                    />
+                  </div>
+                )}
+                <p className="self-center text-xs text-muted-foreground lg:col-span-1">O segmento vem da empresa cadastrada ou da importação.</p>
                 {extraCount > 0 && <Button variant="ghost" onClick={clearExtra}><X className="mr-1 h-4 w-4" />Limpar filtros</Button>}
               </div>
             )}
@@ -610,7 +663,7 @@ export default function CRMProspects() {
                           : "bg-background text-muted-foreground hover:bg-muted"
                     )}
                   >
-                    {s.label}{n !== null ? ` (${n})` : ""}
+                    {s.label}{n !== null ? ` (${n.toLocaleString("pt-BR")})` : ""}
                   </button>
                 );
               })}
@@ -704,12 +757,13 @@ export default function CRMProspects() {
                             <p className="text-xs text-muted-foreground">
                               {formatPhone(p.phone)}{p.source ? ` · ${p.source}` : ""}
                             </p>
-                            {(p.cnpj || p.company_name || p.linked_company_name || p.segment_name || p.city) && (
+                            {(p.cnpj || p.internal_code || p.company_internal_code || p.company_name || p.linked_company_name || p.segment_name || p.city) && (
                               <p className="text-xs text-muted-foreground">
-                                {[p.linked_company_name || p.company_name, p.cnpj ? `CNPJ ${formatCnpj(p.cnpj)}` : null, [p.city, p.state].filter(Boolean).join("/") || null].filter(Boolean).join(" · ")}
+                                {[p.linked_company_name || p.company_name, p.cnpj ? `CNPJ ${formatCnpj(p.cnpj)}` : null, p.internal_code || p.company_internal_code ? `Cód. ${p.internal_code || p.company_internal_code}` : null, [p.city, p.state].filter(Boolean).join("/") || null].filter(Boolean).join(" · ")}
                                 {p.segment_name && <span className="ml-1.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-white" style={{ background: p.segment_color || "#6366f1" }}>{p.segment_name}</span>}
                               </p>
                             )}
+                            <ExtraSummary fields={extraFields(p)} highlight={field} search={search} />
                           </TableCell>
                           <TableCell>
                             <div className="flex flex-col items-start gap-1">
@@ -732,13 +786,7 @@ export default function CRMProspects() {
                 </Table>
               </CardContent>
             </Card>
-            {list.data && list.data.total > items.length && (
-              <div className="flex justify-center">
-                <Button variant="outline" onClick={() => setLimit((l) => l + 100)} disabled={list.isFetching}>
-                  Mostrar mais ({items.length} de {list.data.total})
-                </Button>
-              </div>
-            )}
+            <CarteiraPager page={page} pageSize={pageSize} total={list.data?.total || 0} loading={list.isPlaceholderData} onPage={setPage} onPageSize={setPageSize} />
           </div>
         )}
       </div>
@@ -760,6 +808,19 @@ export default function CRMProspects() {
               <div className="space-y-2">
                 <Label htmlFor="source">Origem</Label>
                 <Input id="source" value={newProspect.source} onChange={(e) => setNewProspect((p) => ({ ...p, source: e.target.value }))} placeholder="Ex: Indicação" />
+              </div>
+              <div className="col-span-2 space-y-2 sm:col-span-1">
+                <Label htmlFor="cnpj">CNPJ</Label>
+                <Input id="cnpj" inputMode="numeric" value={newProspect.cnpj} onChange={(e) => setNewProspect((p) => ({ ...p, cnpj: e.target.value }))} placeholder="00.000.000/0000-00" />
+              </div>
+              <div className="col-span-2 space-y-2 sm:col-span-1">
+                <Label htmlFor="internal_code">Código interno</Label>
+                <Input id="internal_code" maxLength={60} value={newProspect.internal_code} onChange={(e) => setNewProspect((p) => ({ ...p, internal_code: e.target.value }))} placeholder="Ex.: 1052" />
+              </div>
+              {newProspect.cnpj && <div className="col-span-2 -mt-2"><CnpjCompanyHint cnpj={newProspect.cnpj} /></div>}
+              <div className="space-y-2 col-span-2">
+                <Label htmlFor="company_name">Empresa</Label>
+                <Input id="company_name" value={newProspect.company_name} onChange={(e) => setNewProspect((p) => ({ ...p, company_name: e.target.value }))} placeholder="Nome da empresa" />
               </div>
             </div>
             <div className="border-t pt-4">

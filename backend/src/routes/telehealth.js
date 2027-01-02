@@ -4,6 +4,7 @@ import { query } from '../db.js';
 import { authenticate } from '../middleware/auth.js';
 import { logInfo, logError } from '../logger.js';
 import { callAI } from '../lib/ai-caller.js';
+import { transcribeOpenAI } from '../lib/openai.js';
 import fs from 'fs';
 import path from 'path';
 import { execSync } from 'child_process';
@@ -498,21 +499,12 @@ async function transcribeAudio(audioPath, aiConfig) {
   // Path 1: OpenAI directly (org has openai key)
   if (aiConfig.provider === 'openai' && aiConfig.apiKey) {
     const audioFile = new File([audioBuffer], `recording.${ext}`, { type: mime });
-    const form = new FormData();
-    form.append('file', audioFile);
-    form.append('model', 'whisper-1');
-    form.append('language', 'pt');
-    form.append('response_format', 'verbose_json');
-    form.append('timestamp_granularities[]', 'segment');
-    form.append('prompt', 'Transcrição de reunião com múltiplos participantes. Identifique mudanças de falante.');
-
-    const resp = await fetch('https://api.openai.com/v1/audio/transcriptions', {
-      method: 'POST',
-      headers: { 'Authorization': `Bearer ${aiConfig.apiKey}` },
-      body: form,
+    const data = await transcribeOpenAI({
+      file: audioFile,
+      apiKey: aiConfig.apiKey,
+      segments: true,
+      prompt: 'Transcrição de reunião com múltiplos participantes. Identifique mudanças de falante.',
     });
-    if (!resp.ok) throw new Error(`Whisper (OpenAI) ${resp.status}: ${await resp.text()}`);
-    const data = await resp.json();
     if (data.segments && data.segments.length > 0) {
       return data.segments.map(s => {
         const min = Math.floor(s.start / 60);

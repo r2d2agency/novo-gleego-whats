@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
 import { Textarea } from "@/components/ui/textarea";
 import { Check, ChevronLeft, ChevronRight, MapPin, Trash2 } from "lucide-react";
-import { SocialMedia, isVideo, mediaUrl } from "./InstagramPreview";
+import { CoverSwitch, MediaThumb, SocialMedia, VideoView, isVideo, mediaUrl } from "./InstagramPreview";
 
 /** Nota marcada num ponto da arte (x e y de 0 a 1 sobre a imagem) */
 export type ImageMark = {
@@ -12,6 +12,8 @@ export type ImageMark = {
 
 const newId = () => Math.random().toString(36).slice(2, 10);
 export const openMarks = (marks?: ImageMark[] | null) => (marks || []).filter((m) => !m.done).length;
+/** Dá para marcar em foto e na capa do vídeo */
+export const canMarkMedia = (m: SocialMedia) => !isVideo(m) || !!m.cover_url;
 /** Só as notas com texto vão para o servidor */
 export const filledMarks = (marks: ImageMark[]) => marks.filter((m) => m.text.trim());
 
@@ -31,7 +33,10 @@ export function ImageMarks({ media, marks, onChange, canAdd = false, newBy = "cl
   useEffect(() => { if (cur >= media.length) setCur(0); }, [media.length, cur]);
 
   const item = media[cur];
-  const video = item ? isVideo(item) : false;
+  // Vídeo com capa: a nota vai na capa
+  const [view, setView] = useState<VideoView>("cover");
+  const hasCover = !!item && isVideo(item) && !!item.cover_url;
+  const video = !!item && isVideo(item) && !(hasCover && view === "cover");
   const editable = (m: ImageMark) => !!onChange && isEditable(m);
   const update = (id: string, patch: Partial<ImageMark>) => onChange?.(marks.map((m) => (m.id === id ? { ...m, ...patch } : m)));
   const remove = (id: string) => onChange?.(marks.filter((m) => m.id !== id));
@@ -57,21 +62,22 @@ export function ImageMarks({ media, marks, onChange, canAdd = false, newBy = "cl
     if (el && !el.value) el.focus();
   }, [active, marks.length]);
 
-  const select = (m: ImageMark) => { setCur(m.media); setActive(m.id); };
+  const select = (m: ImageMark) => { setCur(m.media); setView("cover"); setActive(m.id); };
   if (!media.length) return null;
 
   return (
     <div className="space-y-3">
       {hint && canAdd && !video && <p className="flex items-center gap-1.5 text-xs text-muted-foreground"><MapPin className="h-3.5 w-3.5" />{hint}</p>}
+      {hasCover && <CoverSwitch value={view} onChange={setView} />}
       <div className="relative flex justify-center rounded-lg bg-black/90 p-1">
         {video ? (
           <div className="w-full">
             <video src={mediaUrl(item.url)} controls playsInline className="mx-auto max-h-[60vh] w-auto" />
-            {canAdd && <p className="p-2 text-center text-xs text-white/70">Em vídeo, escreva o ajuste no texto.</p>}
+            {canAdd && <p className="p-2 text-center text-xs text-white/70">{hasCover ? "Escreva o ajuste do vídeo no texto. Na capa dá para marcar o ponto." : "Em vídeo, escreva o ajuste no texto."}</p>}
           </div>
         ) : (
           <div className={cn("relative inline-block select-none", canAdd && "cursor-crosshair")} onClick={add}>
-            <img ref={imgRef} src={mediaUrl(item.url)} alt={`Imagem ${cur + 1}`} draggable={false} className="block max-h-[60vh] w-auto max-w-full" />
+            <img ref={imgRef} src={mediaUrl(hasCover ? item.cover_url! : item.url)} alt={hasCover ? "Capa do vídeo" : `Imagem ${cur + 1}`} draggable={false} className="block max-h-[60vh] w-auto max-w-full" />
             {marks.map((m, i) => m.media === cur && (
               <button
                 key={m.id} type="button" aria-label={`Nota ${i + 1}`}
@@ -112,7 +118,7 @@ export function ImageMarks({ media, marks, onChange, canAdd = false, newBy = "cl
             return (
               <button key={i} type="button" onClick={() => setCur(i)} aria-label={`Imagem ${i + 1}`}
                 className={cn("relative h-14 w-12 shrink-0 overflow-hidden rounded border-2", i === cur ? "border-primary" : "border-transparent opacity-70")}>
-                {isVideo(m) ? <video src={`${mediaUrl(m.url)}#t=0.1`} muted preload="metadata" className="h-full w-full object-cover" /> : <img src={mediaUrl(m.url)} alt="" className="h-full w-full object-cover" />}
+                <MediaThumb media={m} />
                 {n > 0 && <span className="absolute right-0.5 top-0.5 rounded-full bg-orange-500 px-1 text-[9px] font-bold text-white">{n}</span>}
               </button>
             );
@@ -140,7 +146,7 @@ export function ImageMarks({ media, marks, onChange, canAdd = false, newBy = "cl
                   <p className={cn("whitespace-pre-wrap break-words", m.done && "line-through")}>{m.text}</p>
                 )}
                 <p className="text-[11px] text-muted-foreground">
-                  {[media.length > 1 ? `Imagem ${m.media + 1}` : null, m.by === "team" ? `Equipe${m.author ? ` · ${m.author}` : ""}` : m.author ? `Cliente · ${m.author}` : "Cliente"]
+                  {[media.length > 1 ? `Imagem ${m.media + 1}` : null, media[m.media] && isVideo(media[m.media]) ? "Capa do vídeo" : null, m.by === "team" ? `Equipe${m.author ? ` · ${m.author}` : ""}` : m.author ? `Cliente · ${m.author}` : "Cliente"]
                     .filter(Boolean).join(" · ")}
                 </p>
               </div>

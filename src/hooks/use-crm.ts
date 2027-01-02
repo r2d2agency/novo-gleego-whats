@@ -49,6 +49,7 @@ export interface CRMCompany {
   razao_social?: string;
   nome_fantasia?: string;
   cnpj?: string;
+  internal_code?: string;
   inscricao_estadual?: string;
   inscricao_municipal?: string;
   porte?: string;
@@ -101,6 +102,9 @@ export interface CRMDeal {
   stage_id: string;
   company_id: string;
   company_name: string;
+  internal_code?: string | null;
+  /** CNPJ, código interno e campos adicionais, só para a busca do Kanban */
+  search_extra?: string | null;
   owner_id?: string;
   owner_name?: string;
   group_id?: string;
@@ -299,6 +303,34 @@ export function useCRMFunnels(all: boolean = false) {
       return api<CRMFunnel[]>(`/api/crm/funnels${all ? '?all=true' : ''}`);
     },
   });
+}
+
+// Funil que o usuário logado fixou para abrir primeiro
+export function useCRMDefaultFunnel(userId?: string) {
+  const queryClient = useQueryClient();
+  const { toast } = useToast();
+  const queryKey = ["crm-default-funnel", userId];
+
+  const { data, isLoading } = useQuery({
+    queryKey,
+    queryFn: () => api<{ funnel_id: string | null }>("/api/crm/default-funnel"),
+    enabled: !!userId,
+    retry: 1,
+  });
+
+  const setDefaultFunnel = useMutation({
+    mutationFn: (funnelId: string | null) =>
+      api<{ funnel_id: string | null }>("/api/crm/default-funnel", { method: "PUT", body: { funnel_id: funnelId } }),
+    onSuccess: (saved) => {
+      queryClient.setQueryData(queryKey, saved);
+      toast({ title: saved.funnel_id ? "Este funil vai abrir primeiro para você" : "Funil desafixado" });
+    },
+    onError: (error: Error) => {
+      toast({ title: "Não foi possível fixar o funil", description: error.message, variant: "destructive" });
+    },
+  });
+
+  return { defaultFunnelId: data?.funnel_id ?? null, isLoading, setDefaultFunnel };
 }
 
 export function useCRMFunnel(id: string | null) {

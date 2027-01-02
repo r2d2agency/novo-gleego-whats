@@ -1743,7 +1743,7 @@ function AIResponseNodeEditor({ content, onChange }: { content: Record<string, a
           <SelectContent>
             <SelectItem value="gemini-flash">Gemini Flash (Rápido)</SelectItem>
             <SelectItem value="gemini-pro">Gemini Pro (Avançado)</SelectItem>
-            <SelectItem value="gpt-4">GPT-4 (Precisão)</SelectItem>
+            <SelectItem value="gpt-4">GPT (Precisão)</SelectItem>
           </SelectContent>
         </Select>
       </div>

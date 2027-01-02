@@ -1,5 +1,7 @@
 import { query } from '../db.js';
 import { phoneKeySql } from '../lib/prospect-carteira.js';
+import { getUserConnections, getUserOrganization } from '../lib/user-connections.js';
+import { getConversationVisibility } from '../routes/chat.js';
 
 /**
  * Ferramentas do MCP do CRM. As leituras consultam o banco respeitando o que a pessoa vê na tela;
@@ -31,9 +33,9 @@ export function parseWhen(value, field = 'data') {
 
 // ---------- visibilidade e resolução de nomes ----------
 
-/** Mesma regra do Kanban: gestor vê tudo; supervisor vê o grupo; os demais, os próprios cards. */
+/** Mesma regra do Kanban: gestor e quem tem "Ver todas as negociações" veem tudo; supervisor vê o grupo; os demais, os próprios cards. */
 function dealVis(ctx, alias, params) {
-  if (ctx.isManager) return '';
+  if (ctx.isManager || ctx.viewAllDeals) return '';
   params.push(ctx.userId);
   const u = params.length;
   if (ctx.supervisedGroups.length) {
@@ -311,10 +313,14 @@ async function lastMessages(ctx, phone, n) {
     [ctx.orgId, phone]
   );
   if (!conv.rows[0]) return [];
+  return conversationMessages(conv.rows[0].id, n);
+}
+
+async function conversationMessages(conversationId, n) {
   const msgs = await query(
     `SELECT from_me, content, message_type, timestamp FROM chat_messages
       WHERE conversation_id = $1 ORDER BY timestamp DESC LIMIT $2`,
-    [conv.rows[0].id, n]
+    [conversationId, n]
   );
   return msgs.rows.reverse().map((m) => ({
     quem: m.from_me ? 'nós' : 'contato',
@@ -600,11 +606,163 @@ async function carteiraAgendarProximoPasso(ctx, args) {
   return { ok: true, contato: slimProspect(r.prospect) };
 }
 
+// ---------- conversas do WhatsApp ----------
+
+const SITUACOES = { waiting: 'aguardando', attending: 'em atendimento', finished: 'finalizada' };
+
+const slimConversation = (c) => ({
+  conversa_id: c.id,
+  contato: (c.is_group ? c.group_name : null) || c.contact_name,
+  telefone: c.is_group ? undefined : c.contact_phone,
+  grupo: c.is_group || undefined,
+  conexao: c.connection_name,
+  situacao: SITUACOES[c.attendance_status] || 'em atendimento',
+  atendente: c.assigned_name || null,
+});
+
+async function buscarConversas(ctx, args) {
+  const who = (args.atendente ?? '').toString().trim();
+  const assigned = !who ? '' : who.toLowerCase() === 'sem' ? 'unassigned' : (await resolveUser(ctx, who)).id;
+  const status = Object.keys(SITUACOES).find((k) => SITUACOES[k] === args.situacao);
+  if (args.situacao && !status) throw new ToolError(`Situação inválida. Use: ${Object.values(SITUACOES).join(', ')}`);
+  // Mesma lista da tela de conversas, com as mesmas regras de quem vê o quê
+  const rows = await ctx.api('GET', `/api/chat/conversations?${qs({
+    search: args.texto?.toString().trim(), assigned, attendance_status: status,
+    show_archived: args.arquivadas === true ? 'true' : undefined, limit: clampLimit(args.limite, 20, 50),
+  })}`);
+  return {
+    encontradas: rows.length,
+    conversas: rows.map((c) => ({
+      ...slimConversation(c),
+      ultima_mensagem: c.last_message_at ? {
+        quem: c.last_message_from_me ? 'nós' : 'contato', quando: fmt(c.last_message_at),
+        texto: (c.last_message || `(${c.last_message_type})`).slice(0, 300),
+      } : null,
+    })),
+  };
+}
+
+async function verConversa(ctx, args) {
+  if (!UUID_RE.test(args.conversa_id || '')) throw new ToolError('conversa_id inválido. Use buscar_conversas para achar o id.');
+  const visible = await getConversationVisibility(ctx.userId, await getUserOrganization(ctx.userId), 3);
+  const r = await query(
+    `SELECT conv.id, conv.contact_name, conv.contact_phone, conv.group_name, conv.attendance_status,
+            (COALESCE(conv.is_group, false) OR conv.remote_jid LIKE '%@g.us') AS is_group,
+            conn.name AS connection_name, u.name AS assigned_name
+       FROM conversations conv
+       JOIN connections conn ON conn.id = conv.connection_id
+       LEFT JOIN users u ON u.id = conv.assigned_to
+      WHERE conv.id = $1 AND conv.connection_id = ANY($2)${visible}`,
+    [args.conversa_id, await getUserConnections(ctx.userId), ...(visible ? [ctx.userId] : [])]
+  );
+  if (!r.rows[0]) throw new ToolError('Conversa não encontrada ou você não tem acesso a ela');
+  return { ...slimConversation(r.rows[0]), mensagens: await conversationMessages(r.rows[0].id, clampLimit(args.mensagens, 30, 100)) };
+}
+
+// ---------- quadros de Tarefas ----------
+
+async function listarQuadros(ctx) {
+  const boards = await ctx.api('GET', '/api/task-boards/boards');
+  return {
+    quadros: boards.map((b) => ({
+      quadro_id: b.id, nome: b.name, tipo: b.is_global ? 'da empresa' : 'pessoal', criado_por: b.creator_name, tarefas: num(b.card_count),
+    })),
+  };
+}
+
+const PRIORIDADES = { low: 'baixa', medium: 'média', high: 'alta', urgent: 'urgente' };
+
+async function verQuadro(ctx, args) {
+  const v = (args.quadro ?? '').toString().trim();
+  if (!v) throw new ToolError('Informe o quadro. Use listar_quadros.');
+  const boards = await ctx.api('GET', '/api/task-boards/boards');
+  const same = (b) => b.id === v || b.name.toLowerCase() === v.toLowerCase();
+  const found = boards.some(same) ? boards.filter(same) : boards.filter((b) => b.name.toLowerCase().includes(v.toLowerCase()));
+  if (!found.length) throw new ToolError(`Quadro "${v}" não encontrado. Use listar_quadros.`);
+  if (found.length > 1) throw new ToolError(`Mais de um quadro com "${v}": ${found.map((b) => `${b.name} (${b.id})`).join(', ')}`);
+  const board = found[0];
+  const user = args.responsavel ? await resolveUser(ctx, args.responsavel) : null;
+  const [columns, all] = await Promise.all([
+    ctx.api('GET', `/api/task-boards/boards/${board.id}/columns`),
+    ctx.api('GET', `/api/task-boards/boards/${board.id}/cards`),
+  ]);
+  const cards = user ? all.filter((c) => c.assigned_to === user.id) : all;
+  const limite = clampLimit(args.limite, 50, 200);
+  return {
+    quadro: board.name,
+    colunas: columns.filter((col) => args.incluir_concluidas === true || !col.is_done_column).map((col) => {
+      const list = cards.filter((c) => c.column_id === col.id);
+      return {
+        coluna: col.name,
+        total: list.length,
+        tarefas: list.slice(0, limite).map((c) => ({
+          titulo: c.title, responsavel: c.assigned_name || null, prioridade: PRIORIDADES[c.priority] || c.priority,
+          vencimento: fmt(c.due_date), atrasada: (!col.is_done_column && c.due_date && new Date(c.due_date) < new Date()) || undefined,
+          empresa: c.company_name || undefined, tipo: c.type_name || undefined, pedida_pelo_cliente: c.client_requested || undefined,
+          descricao: c.description?.slice(0, 300) || undefined,
+          itens: num(c.checklist_total) ? `${num(c.checklist_done)}/${num(c.checklist_total)}` : undefined,
+        })),
+      };
+    }),
+  };
+}
+
+// ---------- automações e relatório ----------
+
+async function registrosAutomacoes(ctx, args) {
+  const params = [ctx.orgId];
+  let where = dealVis(ctx, 'd', params);
+  if (args.card_id) {
+    const deal = await visibleDeal(ctx, args.card_id);
+    where += ` AND l.deal_id = $${params.push(deal.id)}`;
+  }
+  const funnel = await resolveFunnel(ctx, args.funil);
+  if (funnel) where += ` AND COALESCE(s.funnel_id, d.funnel_id) = $${params.push(funnel.id)}`;
+  const r = await query(
+    `SELECT l.action, l.details, l.created_at, d.id AS deal_id, d.title, s.name AS stage_name, f.name AS funnel_name
+       FROM crm_automation_logs l
+       JOIN crm_deals d ON d.id = l.deal_id
+       LEFT JOIN crm_deal_automations da ON da.id = l.deal_automation_id
+       LEFT JOIN crm_stages s ON s.id::text = COALESCE(l.details->>'stage_id', da.stage_id::text)
+       LEFT JOIN crm_funnels f ON f.id = COALESCE(s.funnel_id, d.funnel_id)
+      WHERE d.organization_id = $1${where}
+      ORDER BY l.created_at DESC LIMIT $${params.push(clampLimit(args.limite, 30, 100))}`,
+    params
+  );
+  return {
+    registros: r.rows.map((l) => ({
+      quando: fmt(l.created_at), card_id: l.deal_id, card: l.title, funil: l.funnel_name, etapa: l.stage_name, acao: l.action, detalhes: l.details,
+    })),
+  };
+}
+
+async function relatorioOperacional(ctx, args) {
+  const day = (v, field) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(v || '')) throw new ToolError(`${field} inválida: use AAAA-MM-DD`);
+    return v;
+  };
+  const r = await ctx.api('GET', `/api/crm/reports/operational?${qs({ start_date: day(args.inicio, 'inicio'), end_date: day(args.fim, 'fim') })}`);
+  const pessoas = r.byUser.map((u) => ({
+    id: u.user_id, pessoa: u.user_name, atendimentos: num(u.chats), ligacoes: num(u.calls), mensagens_agendadas_enviadas: num(u.scheduled_sent),
+    followups: num(u.followups), negociacoes_criadas: num(u.cards),
+  }));
+  // Quem não é gestor recebe só os próprios números
+  const visiveis = (ctx.isManager ? pessoas : pessoas.filter((p) => p.id === ctx.userId)).map(({ id, ...p }) => p);
+  return {
+    periodo: { inicio: r.period.start_date, fim: r.period.end_date },
+    por_pessoa: visiveis,
+    ...(ctx.isManager ? {
+      por_funil: r.byFunnel.map((f) => ({ funil: f.funnel_name, criadas: num(f.total), ganhas: num(f.won), abertas: num(f.open), valor: num(f.total_value) })),
+    } : {}),
+  };
+}
+
 // ---------- catálogo ----------
 
 const S = (props, required = []) => ({ type: 'object', properties: props, required, additionalProperties: false });
 const str = (description, extra = {}) => ({ type: 'string', description, ...extra });
 const int = (description) => ({ type: 'integer', description });
+const bool = (description) => ({ type: 'boolean', description });
 const RESP = str('Responsável: "eu", o nome da pessoa ou o id. Vazio = você (ou todos, para gestores, quando fizer sentido).');
 const FUNIL = str('Nome ou id do funil (opcional)');
 const READ = { readOnlyHint: true, openWorldHint: false };
@@ -638,6 +796,29 @@ export const TOOLS = [
     description: 'Por etapa: cards abertos, valor e parados. Mais ganhos e perdidos dos últimos 30 dias.',
     inputSchema: S({ funil: str('Nome ou id do funil (vazio = todos)') }),
     handler: resumoFunil },
+  { name: 'buscar_conversas', title: 'Buscar conversas do WhatsApp', annotations: READ,
+    description: 'Conversas do WhatsApp que a pessoa vê na tela, das mais recentes para as mais antigas, com a última mensagem. Busca por nome do contato, do grupo ou telefone.',
+    inputSchema: S({ texto: str('Nome ou telefone (vazio = mais recentes)'), situacao: str('aguardando, em atendimento ou finalizada (opcional)', { enum: Object.values(SITUACOES) }), atendente: str('"eu", "sem" (sem atendente) ou nome (opcional)'), arquivadas: bool('Buscar nas arquivadas'), limite: int('Máximo (padrão 20)') }),
+    handler: buscarConversas },
+  { name: 'ver_conversa', title: 'Ver conversa do WhatsApp', annotations: READ,
+    description: 'Últimas mensagens de uma conversa do WhatsApp, em ordem. Só leitura: não marca como lida nem envia nada.',
+    inputSchema: S({ conversa_id: str('Id da conversa'), mensagens: int('Quantas mensagens (padrão 30, máximo 100)') }, ['conversa_id']),
+    handler: verConversa },
+  { name: 'listar_quadros', title: 'Quadros de Tarefas', annotations: READ,
+    description: 'Lista os quadros da área Tarefas (não confundir com os funis do CRM).',
+    inputSchema: S({}), handler: listarQuadros },
+  { name: 'ver_quadro', title: 'Ver quadro de Tarefas', annotations: READ,
+    description: 'Tarefas de um quadro por coluna: responsável, prioridade, vencimento e atraso. Quem não é gestor vê só as que criou ou recebeu.',
+    inputSchema: S({ quadro: str('Nome ou id do quadro'), responsavel: str('"eu", nome ou id (opcional)'), incluir_concluidas: bool('Trazer também as colunas de concluídas'), limite: int('Máximo por coluna (padrão 50)') }, ['quadro']),
+    handler: verQuadro },
+  { name: 'registros_automacoes', title: 'Registros das automações', annotations: READ,
+    description: 'Últimas execuções das automações das etapas: o que rodou, o que foi pulado e os erros. Use para descobrir por que uma automação não funcionou.',
+    inputSchema: S({ funil: FUNIL, card_id: str('Só as de um card (opcional)'), limite: int('Máximo (padrão 30)') }),
+    handler: registrosAutomacoes },
+  { name: 'relatorio_operacional', title: 'Relatório operacional', annotations: READ,
+    description: 'Atendimentos, ligações, mensagens agendadas, follow-ups e negociações criadas por pessoa no período. Quem não é gestor vê só os próprios números.',
+    inputSchema: S({ inicio: str('Primeiro dia, AAAA-MM-DD'), fim: str('Último dia, AAAA-MM-DD') }, ['inicio', 'fim']),
+    handler: relatorioOperacional },
   { name: 'carteira_meu_dia', title: 'Carteira: Meu dia', annotations: READ,
     description: 'O dia do SDR na Carteira (contatos antes de virar negociação): quem respondeu e espera retorno, próximos passos atrasados e de hoje, contatados sem próximo passo e novos.',
     inputSchema: S({ responsavel: str('"eu" (padrão), "todos", "sem" (sem responsável) ou nome da pessoa'), carteira: str('Nome da carteira (vazio = todas)'), limite_por_grupo: int('Contatos por grupo (padrão 10)') }),

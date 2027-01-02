@@ -1,4 +1,6 @@
 import { logError, logInfo } from '../logger.js';
+import { currentGeminiModel, geminiParts, requestGemini } from './gemini.js';
+import { chatParams, currentOpenAIModel, readOpenAI, requestOpenAI } from './openai.js';
 
 /**
  * Universal AI caller supporting OpenAI and Gemini with tool calling
@@ -159,57 +161,18 @@ async function callOpenAI(config, messages, options) {
     return msg;
   });
 
-  const body = {
-    model: config.model || 'gpt-4o-mini',
-    messages: sanitizedMessages,
-    temperature: typeof options.temperature === 'number' ? options.temperature : parseFloat(options.temperature) || 0.7,
-    max_tokens: typeof options.maxTokens === 'number' ? options.maxTokens : parseInt(options.maxTokens, 10) || 1000,
-  };
-
-  if (options.tools) {
-    body.tools = options.tools;
-    body.tool_choice = options.toolChoice;
-  }
-
-  if (options.responseFormat) {
-    body.response_format = options.responseFormat;
-  }
-
-  const response = await fetch('https://api.openai.com/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${config.apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(body),
-  });
-
+  const response = await requestOpenAI(config, sanitizedMessages, options);
   if (!response.ok) {
     const errorText = await response.text();
     throw new Error(`OpenAI API error ${response.status}: ${errorText}`);
   }
-
-  const data = await response.json();
-  const choice = data.choices?.[0];
-
-  const toolCalls = choice?.message?.tool_calls?.map(tc => ({
-    id: tc.id,
-    name: tc.function.name,
-    arguments: JSON.parse(tc.function.arguments || '{}'),
-  })) || [];
-
-  return {
-    content: choice?.message?.content || '',
-    toolCalls,
-    tokensUsed: data.usage?.total_tokens || 0,
-    model: data.model,
-  };
+  return readOpenAI(await response.json());
 }
 
 // ==================== Gemini ====================
 
 async function callGemini(config, messages, options) {
-  const model = config.model || 'gemini-2.5-flash';
+  const model = currentGeminiModel(config.model);
   
   // Convert messages to Gemini format
   const contents = [];
@@ -275,20 +238,10 @@ async function callGemini(config, messages, options) {
     }
   }
 
-  const body = {
-    contents,
-    generationConfig: {
-      temperature: options.temperature,
-      maxOutputTokens: options.maxTokens,
-    },
-  };
+  const body = { contents };
 
   if (systemInstruction) {
     body.systemInstruction = { parts: [{ text: systemInstruction }] };
-  }
-
-  if (options.responseFormat?.type === 'json_object') {
-    body.generationConfig.responseMimeType = 'application/json';
   }
 
   // Gemini tool calling
@@ -302,14 +255,7 @@ async function callGemini(config, messages, options) {
     }];
   }
 
-  const response = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${config.apiKey}`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    }
-  );
+  const response = await requestGemini({ apiKey: config.apiKey, model }, body, options);
 
   if (!response.ok) {
     const errorText = await response.text();
@@ -317,8 +263,7 @@ async function callGemini(config, messages, options) {
   }
 
   const data = await response.json();
-  const candidate = data.candidates?.[0];
-  const parts = candidate?.content?.parts || [];
+  const parts = geminiParts(data);
 
   // Check for function calls
   const toolCalls = parts
@@ -361,12 +306,10 @@ async function callOpenRouter(config, messages, options) {
     return msg;
   });
 
-  const body = {
-    model: config.model || 'openai/gpt-4o-mini',
-    messages: sanitizedMessages,
-    temperature: typeof options.temperature === 'number' ? options.temperature : parseFloat(options.temperature) || 0.7,
-    max_tokens: typeof options.maxTokens === 'number' ? options.maxTokens : parseInt(options.maxTokens, 10) || 1000,
-  };
+  const model = currentGeminiModel(currentOpenAIModel(config.model, 'openai/gpt-6-luna'));
+  // O OpenRouter traduz max_tokens para cada provedor
+  const { max_completion_tokens: max_tokens, ...params } = chatParams(model, options);
+  const body = { model, messages: sanitizedMessages, max_tokens, ...params };
 
   if (options.tools) {
     body.tools = options.tools;

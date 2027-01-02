@@ -14,22 +14,32 @@ import {
 } from '../lib/agent-required-fields.js';
 import { endConnectionAgentSessions, buildTransferTool } from '../lib/ai-agent-processor.js';
 import { getAgentReport } from '../lib/ai-agent-report.js';
+import { followupToSave } from '../lib/agent-followup.js';
+import { TAG_TOOL, buildTagsPrompt, buildTagTool, parseTagRules, setConversationTag } from '../lib/agent-tags.js';
+import { buildDealTool, createDealFromAgent } from '../lib/agent-create-deal.js';
+import { buildPsicoPrompt, buildPsicoTools, executePsicoTool, getAgentContext, isPsicoTool } from '../lib/psico-gleego.js';
+import { GEMINI_MODELS, OPENROUTER_GEMINI_MODELS } from '../lib/gemini.js';
+import { OPENAI_MODELS, OPENROUTER_OPENAI_MODELS } from '../lib/openai.js';
 
 const router = Router();
 
 // Campos da aba Handoff que valem para criar e editar
-const BEHAVIOR_FIELDS = ['takeover_timeout_seconds', 'required_variables', 'required_rules', 'inactivity_timeout_minutes', 'inactivity_message'];
+const BEHAVIOR_FIELDS = ['takeover_timeout_seconds', 'required_variables', 'required_rules', 'inactivity_timeout_minutes', 'inactivity_message', 'followup_config', 'tag_rules'];
 let behaviorColumnReady = false;
 async function ensureBehaviorColumns() {
   if (behaviorColumnReady) return;
   try {
     await query(`ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS required_rules JSONB DEFAULT '{}'`);
+    await query(`ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS followup_config JSONB DEFAULT '{}'`);
+    await query(`ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS tag_rules JSONB DEFAULT '[]'`);
     behaviorColumnReady = true;
   } catch (e) {
     logError('ai_agents.ensure_behavior_columns', e);
   }
 }
-const behaviorValue = (field, value) => {
+const behaviorValue = (field, value, current = null) => {
+  if (field === 'tag_rules') return JSON.stringify(parseTagRules(value));
+  if (field === 'followup_config') return JSON.stringify(followupToSave(value, current));
   if (['required_variables', 'required_rules'].includes(field)) return JSON.stringify(value ?? (field === 'required_variables' ? [] : {}));
   if (field === 'inactivity_message') return value || null;
   return Math.max(0, parseInt(value, 10) || 0);
@@ -196,7 +206,7 @@ router.post('/', authenticate, async (req, res) => {
       description,
       avatar_url,
       ai_provider = 'openai',
-      ai_model = 'gpt-4o-mini',
+      ai_model = 'gpt-6-luna',
       ai_api_key,
       system_prompt,
       personality_traits = [],
@@ -327,7 +337,7 @@ router.patch('/:id', authenticate, async (req, res) => {
 
     // Verificar propriedade
     const check = await query(
-      'SELECT id FROM ai_agents WHERE id = $1 AND organization_id = $2',
+      'SELECT * FROM ai_agents WHERE id = $1 AND organization_id = $2',
       [req.params.id, userCtx.organization_id]
     );
 
@@ -369,7 +379,7 @@ router.patch('/:id', authenticate, async (req, res) => {
         if (['default_user_id', 'default_department_id', 'auto_create_deal_funnel_id', 'auto_create_deal_stage_id'].includes(field) && (value === '' || value === null)) {
           value = null;
         }
-        if (BEHAVIOR_FIELDS.includes(field)) value = behaviorValue(field, value);
+        if (BEHAVIOR_FIELDS.includes(field)) value = behaviorValue(field, value, check.rows[0][field]);
         if (field === 'ai_api_key') {
           value = cleanAIKey(value) || null;
         }
@@ -897,51 +907,6 @@ router.get('/stats/report', authenticate, async (req, res) => {
 });
 
 // ==================== PROCESSAR MENSAGEM (TEST & PRODUÇÃO) ====================
-
-// ==================== TOOL: CREATE DEAL ====================
-
-function buildCreateDealTool(funnels) {
-  const funnelDesc = funnels.map(f => `- Funil "${f.name}" (id: ${f.id}), etapas: ${f.stages.map(s => `"${s.name}" (id: ${s.id})`).join(', ')}`).join('\n');
-  return {
-    type: 'function',
-    function: {
-      name: 'create_deal',
-      description: `Cria um novo negócio/deal no CRM. Funis disponíveis:\n${funnelDesc}`,
-      parameters: {
-        type: 'object',
-        properties: {
-          title: { type: 'string', description: 'Título do negócio' },
-          value: { type: 'number', description: 'Valor do negócio em reais' },
-          funnel_id: { type: 'string', description: 'ID do funil' },
-          stage_id: { type: 'string', description: 'ID da etapa no funil' },
-          description: { type: 'string', description: 'Descrição do negócio' },
-          expected_close_date: { type: 'string', description: 'Data prevista de fechamento (YYYY-MM-DD)' },
-        },
-        required: ['title', 'funnel_id', 'stage_id'],
-      },
-    },
-  };
-}
-
-async function executeCreateDeal(organizationId, userId, args) {
-  try {
-    const result = await query(`
-      INSERT INTO crm_deals (organization_id, funnel_id, stage_id, title, value, description, expected_close_date, created_by, owner_id)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
-      RETURNING id, title, value, status
-    `, [
-      organizationId, args.funnel_id, args.stage_id, args.title,
-      args.value || 0, args.description || null,
-      args.expected_close_date || null, userId
-    ]);
-    const deal = result.rows[0];
-    logInfo('ai_agents.tool_create_deal', { dealId: deal.id, title: deal.title });
-    return `Negócio "${deal.title}" criado com sucesso (ID: ${deal.id}, valor: R$ ${deal.value})`;
-  } catch (error) {
-    logError('ai_agents.tool_create_deal_error', error);
-    return `Erro ao criar negócio: ${error.message}`;
-  }
-}
 
 // ==================== TOOL: MANAGE TASKS ====================
 
@@ -2112,7 +2077,10 @@ router.post('/:id/test', authenticate, async (req, res) => {
     const specialists = await getSpecialists(agent, userCtx.organization_id);
     systemPrompt += buildSpecialistsPrompt(specialists);
     systemPrompt += buildRequiredFieldsPrompt(agent, session);
+    systemPrompt += await buildTagsPrompt(agent);
     if (passed?.from) systemPrompt += buildReceivedPrompt({ from: passed.from, summary: passed.summary });
+    const psicoContext = await getAgentContext(agent);
+    systemPrompt += buildPsicoPrompt(psicoContext);
  
      // Add explicit rules for AppBarber integration to prevent hallucinations
      if (agent.capabilities.includes('appbarber')) {
@@ -2137,25 +2105,20 @@ router.post('/:id/test', authenticate, async (req, res) => {
     // Check capabilities and build tools
     let tools = [];
 
+    tools.push(...buildPsicoTools(psicoContext));
+
     // Agentes especialistas
     tools.push(...buildSpecialistTools(specialists));
     const saveDataTool = buildSaveDataTool(agent);
     if (saveDataTool) tools.push(saveDataTool);
+    const tagTool = buildTagTool(agent);
+    if (tagTool) tools.push(tagTool);
     if (capabilities.includes('respond_messages')) tools.push(buildTransferTool());
 
     // CREATE_DEALS tool
     if (capabilities.includes('create_deals')) {
-      const funnelsResult = await query(
-        `SELECT f.id, f.name, json_agg(json_build_object('id', s.id, 'name', s.name) ORDER BY s.position) as stages
-         FROM crm_funnels f
-         JOIN crm_stages s ON s.funnel_id = f.id
-         WHERE f.organization_id = $1
-         GROUP BY f.id, f.name`,
-        [userCtx.organization_id]
-      );
-      if (funnelsResult.rows.length > 0) {
-        tools.push(buildCreateDealTool(funnelsResult.rows));
-      }
+      const dealTool = await buildDealTool(agent, userCtx.organization_id);
+      if (dealTool) tools.push(dealTool);
     }
 
     // MANAGE_TASKS tool
@@ -2216,9 +2179,14 @@ router.post('/:id/test', authenticate, async (req, res) => {
       const toolExecutor = async (toolName, args) => {
         const blocked = await blockIfMissing(agent, session, toolName, args);
         if (blocked) return blocked;
+        // Sem telefone de conversa: consulta horários de verdade, mas não grava nada
+        if (isPsicoTool(toolName)) return executePsicoTool(toolName, args, { agent, contactPhone: null });
         switch (toolName) {
           case SAVE_DATA_TOOL:
             return await saveCustomerData(agent, session, args);
+          case TAG_TOOL:
+            // Teste: confere a regra, mas não grava tag nenhuma
+            return await setConversationTag({ agent, organizationId: userCtx.organization_id, args, dryRun: true });
           case PASS_TOOL:
             return await passToAgent(agent, userCtx.organization_id, session, args);
           case 'transfer_to_human':
@@ -2227,7 +2195,8 @@ router.post('/:id/test', authenticate, async (req, res) => {
           case 'consult_specialist_agent':
             return await consultSpecialist(agent, userCtx.organization_id, args);
           case 'create_deal':
-            return await executeCreateDeal(userCtx.organization_id, userCtx.id, args);
+            // Teste: confere funil e etapa, mas não cria card no CRM
+            return await createDealFromAgent({ agent, organizationId: userCtx.organization_id, userId: userCtx.id, args, dryRun: true });
           case 'manage_tasks':
             return await executeManageTasks(userCtx.organization_id, userCtx.id, args);
           case 'qualify_lead':
@@ -2346,25 +2315,13 @@ router.post('/:id/test', authenticate, async (req, res) => {
 
 router.get('/config/models', authenticate, async (req, res) => {
   res.json({
-    openai: [
-      { id: 'gpt-4o', name: 'GPT-4o', description: 'Mais capaz, multimodal' },
-      { id: 'gpt-4o-mini', name: 'GPT-4o Mini', description: 'Rápido e econômico' },
-      { id: 'gpt-4-turbo', name: 'GPT-4 Turbo', description: 'Alto desempenho' },
-      { id: 'gpt-3.5-turbo', name: 'GPT-3.5 Turbo', description: 'Econômico' }
-    ],
-    gemini: [
-      { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash', description: 'Nova geração recomendada' },
-      { id: 'gemini-2.5-flash-lite', name: 'Gemini 2.5 Flash-Lite', description: 'Econômico e de alta performance' },
-      { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', description: 'Capacidade máxima de raciocínio' },
-      { id: 'gemini-2.0-flash', name: 'Gemini 2.0 Flash', description: 'Geração anterior rápida e multimodal' },
-      { id: 'gemini-1.5-flash', name: 'Gemini 1.5 Flash', description: 'Versão estável legada' },
-    ],
+    openai: OPENAI_MODELS,
+    gemini: GEMINI_MODELS,
     openrouter: [
-      { id: 'openai/gpt-4o', name: 'OpenAI GPT-4o', description: 'Multimodal poderoso' },
-      { id: 'openai/gpt-4o-mini', name: 'OpenAI GPT-4o Mini', description: 'Econômico' },
+      ...OPENROUTER_OPENAI_MODELS,
       { id: 'anthropic/claude-3.5-sonnet', name: 'Claude 3.5 Sonnet', description: 'Excelente raciocínio' },
       { id: 'anthropic/claude-3-haiku', name: 'Claude 3 Haiku', description: 'Rápido e econômico' },
-      { id: 'google/gemini-2.5-flash', name: 'Gemini 2.5 Flash', description: 'Google via OpenRouter' },
+      ...OPENROUTER_GEMINI_MODELS,
       { id: 'meta-llama/llama-3.1-70b-instruct', name: 'Llama 3.1 70B', description: 'Open source poderoso' },
       { id: 'deepseek/deepseek-chat', name: 'DeepSeek Chat', description: 'Custo-benefício' },
     ]

@@ -51,6 +51,7 @@ interface OrganizationMember {
   assigned_connections: AssignedConnection[];
   assigned_departments: AssignedDepartment[];
   permission_template_id?: string;
+  crm_view_all_deals?: boolean;
   template_name?: string;
   template_color?: string;
   created_at: string;
@@ -175,6 +176,7 @@ export default function Organizacoes() {
 
   // Edit member template
   const [editMemberTemplateId, setEditMemberTemplateId] = useState<string>('');
+  const [editMemberViewAllDeals, setEditMemberViewAllDeals] = useState(false);
 
   // Access Groups
   const [accessGroups, setAccessGroups] = useState<any[]>([]);
@@ -612,13 +614,14 @@ export default function Organizacoes() {
     setEditMemberDepartmentIds(member.assigned_departments?.map(d => d.id) || []);
     setEditMemberDefaultConnectionId((member as any).default_connection_id || null);
     setEditMemberTemplateId(member.permission_template_id || '');
+    setEditMemberViewAllDeals(!!member.crm_view_all_deals);
     setEditMemberDialogOpen(true);
   };
 
   const handleUpdateMember = async () => {
     if (!selectedOrg || !editingMember) return;
 
-    const updateData: { role?: string; connection_ids?: string[]; department_ids?: string[]; default_connection_id?: string | null } = {
+    const updateData: { role?: string; connection_ids?: string[]; department_ids?: string[]; default_connection_id?: string | null; crm_view_all_deals?: boolean } = {
       connection_ids: editMemberConnectionIds,
       department_ids: editMemberDepartmentIds,
       default_connection_id: editMemberDefaultConnectionId,
@@ -627,6 +630,10 @@ export default function Organizacoes() {
     // Only include role if it's different and member is not owner
     if (editingMember.role !== 'owner' && editMemberRole !== editingMember.role) {
       updateData.role = editMemberRole;
+    }
+
+    if (editMemberViewAllDeals !== !!editingMember.crm_view_all_deals) {
+      updateData.crm_view_all_deals = editMemberViewAllDeals;
     }
 
     const success = await updateMember(selectedOrg.id, editingMember.user_id, updateData);
@@ -1890,6 +1897,19 @@ export default function Organizacoes() {
                       <SelectItem value="agent">Agente - Vendedor / Atendente</SelectItem>
                     </SelectContent>
                   </Select>
+                </div>
+              )}
+
+              {/* Gestores já veem tudo */}
+              {['agent', 'supervisor'].includes(editMemberRole) && (
+                <div className="flex items-center justify-between gap-3 rounded-md border p-3">
+                  <div className="space-y-1">
+                    <Label htmlFor="edit-view-all-deals">Ver todas as negociações</Label>
+                    <p className="text-xs text-muted-foreground">
+                      Abre todos os funis e os cards de todos os vendedores no CRM. Desligado, vê só os dele e os dos grupos que supervisiona.
+                    </p>
+                  </div>
+                  <Switch id="edit-view-all-deals" checked={editMemberViewAllDeals} onCheckedChange={setEditMemberViewAllDeals} />
                 </div>
               )}
 

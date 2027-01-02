@@ -65,6 +65,7 @@ interface UpdateMemberParams {
   department_ids?: string[];
   is_active?: boolean;
   default_connection_id?: string | null;
+  crm_view_all_deals?: boolean;
 }
 
 interface AddMemberResult {

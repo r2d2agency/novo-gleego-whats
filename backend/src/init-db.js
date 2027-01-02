@@ -1,4 +1,6 @@
 import { pool } from './db.js';
+import { RETIRED_TO_FLASH, RETIRED_TO_LITE } from './lib/gemini.js';
+import { RETIRED_TO_LUNA, RETIRED_TO_SOL } from './lib/openai.js';
 
 // ============================================
 // STEP 1: ENUMS (must be first)
@@ -1118,6 +1120,8 @@ ON CONFLICT (key) DO NOTHING;
 // STEP 11: INDEXES (criados em segundo plano por createIndexes, um a um)
 // ============================================
 const step11Indexes = `
+CREATE INDEX IF NOT EXISTS idx_crm_prospects_org_created ON crm_prospects(organization_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_crm_prospects_converted_deal ON crm_prospects(converted_deal_id) WHERE converted_deal_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_connections_user_id ON connections(user_id);
 CREATE INDEX IF NOT EXISTS idx_connections_org ON connections(organization_id);
 CREATE INDEX IF NOT EXISTS idx_contact_lists_user_id ON contact_lists(user_id);
@@ -1587,6 +1591,9 @@ CREATE TABLE IF NOT EXISTS flow_categories (
   created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_flow_categories_org ON flow_categories(organization_id);
+
+-- Quem criou o fluxo: pode editar o que é seu, mesmo sem ser gestor
+ALTER TABLE flows ADD COLUMN IF NOT EXISTS created_by UUID REFERENCES users(id) ON DELETE SET NULL;
 
 -- Categoria no fluxo
 ALTER TABLE flows ADD COLUMN IF NOT EXISTS category_id UUID REFERENCES flow_categories(id) ON DELETE SET NULL;
@@ -2476,7 +2483,7 @@ CREATE TABLE IF NOT EXISTS ai_agents (
   avatar_url TEXT,
   is_active BOOLEAN DEFAULT true,
   ai_provider agent_ai_provider NOT NULL DEFAULT 'openai',
-  ai_model VARCHAR(100) NOT NULL DEFAULT 'gpt-4o-mini',
+  ai_model VARCHAR(100) NOT NULL DEFAULT 'gpt-6-luna',
   ai_api_key TEXT,
   system_prompt TEXT NOT NULL DEFAULT 'Você é um assistente virtual prestativo e profissional.',
   personality_traits JSONB DEFAULT '[]',
@@ -2668,9 +2675,13 @@ CREATE INDEX IF NOT EXISTS idx_ai_agent_sessions_active ON ai_agent_sessions(is_
 ALTER TABLE ai_agent_sessions ADD COLUMN IF NOT EXISTS started_via VARCHAR(20);
 -- Agente que começou a conversa, quando ela foi passada para outro agente.
 ALTER TABLE ai_agent_sessions ADD COLUMN IF NOT EXISTS origin_agent_id UUID;
+ALTER TABLE ai_agent_sessions ADD COLUMN IF NOT EXISTS followup_step INTEGER DEFAULT 0;
+ALTER TABLE ai_agent_sessions ADD COLUMN IF NOT EXISTS followup_at TIMESTAMP WITH TIME ZONE;
 -- Conversa transferida pela IA para um humano: a IA fica em silêncio nela até o atendimento
 -- ser finalizado ou a IA ser religada à mão na conversa.
 ALTER TABLE conversations ADD COLUMN IF NOT EXISTS ai_handoff_hold BOOLEAN DEFAULT false;
+-- Última vez que alguém da equipe escreveu nesta conversa pelo WhatsApp do celular
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS phone_reply_at TIMESTAMP WITH TIME ZONE;
 -- Assinar as mensagens da IA com o nome do agente (*Nome* na primeira linha)
 ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS sign_messages BOOLEAN DEFAULT false;
 -- Dias e horários do agente em cada conexão (mode = 'scheduled'), no horário de Brasília
@@ -2724,6 +2735,12 @@ EXCEPTION WHEN duplicate_column THEN null; END $$;
 DO $$ BEGIN
   ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS inactivity_message TEXT DEFAULT 'Como não recebi sua resposta, vou encerrar nosso atendimento por aqui. Se precisar, é só me chamar novamente! 😊';
 EXCEPTION WHEN duplicate_column THEN null; END $$;
+
+-- Tentativas quando o cliente para de responder (lib/agent-followup.js)
+ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS followup_config JSONB DEFAULT '{}';
+
+-- Tags automáticas (lib/agent-tags.js): [{"tag": "Quente", "when": "..."}]
+ALTER TABLE ai_agents ADD COLUMN IF NOT EXISTS tag_rules JSONB DEFAULT '[]';
 
 -- AppBarber integration columns
 DO $$ BEGIN
@@ -3066,6 +3083,27 @@ DO $$ BEGIN
     ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS round_robin_user_flows JSONB DEFAULT '{}'::jsonb;
     ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS deal_title_template VARCHAR(255);
 EXCEPTION WHEN duplicate_column THEN null; END $$;
+
+-- Caminhos do fluxo externo (lib/form-logic.js): condições por pergunta e finais por resposta
+ALTER TABLE external_form_fields ADD COLUMN IF NOT EXISTS logic JSONB DEFAULT '{}';
+ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS endings JSONB DEFAULT '[]';
+
+-- Cadastro incompleto: salvo assim que tem nome e WhatsApp; o token liga ao envio final
+ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS save_partial BOOLEAN DEFAULT false;
+ALTER TABLE external_form_submissions ADD COLUMN IF NOT EXISTS is_partial BOOLEAN DEFAULT false;
+ALTER TABLE external_form_submissions ADD COLUMN IF NOT EXISTS partial_token VARCHAR(64);
+ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS recovery JSONB DEFAULT '{}';
+ALTER TABLE external_forms ADD COLUMN IF NOT EXISTS on_finish JSONB;
+ALTER TABLE external_form_submissions ADD COLUMN IF NOT EXISTS finish_error TEXT;
+ALTER TABLE external_form_submissions ADD COLUMN IF NOT EXISTS recovery_step INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE external_form_submissions ADD COLUMN IF NOT EXISTS recovery_at TIMESTAMPTZ;
+ALTER TABLE external_form_submissions ADD COLUMN IF NOT EXISTS recovery_status VARCHAR(20);
+ALTER TABLE external_form_submissions ADD COLUMN IF NOT EXISTS recovery_error TEXT;
+ALTER TABLE external_form_submissions ADD COLUMN IF NOT EXISTS recovery_conversation_id UUID;
+ALTER TABLE external_form_submissions ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
+CREATE UNIQUE INDEX IF NOT EXISTS idx_external_form_submissions_token ON external_form_submissions(partial_token);
+CREATE INDEX IF NOT EXISTS idx_external_form_submissions_partial ON external_form_submissions(form_id, updated_at) WHERE is_partial;
+CREATE INDEX IF NOT EXISTS idx_external_form_submissions_form_phone ON external_form_submissions(form_id, phone);
 `;
 
 // ============================================
@@ -3619,6 +3657,23 @@ CREATE TABLE IF NOT EXISTS crm_group_funnels (
 
 CREATE INDEX IF NOT EXISTS idx_crm_group_funnels_group ON crm_group_funnels(group_id);
 CREATE INDEX IF NOT EXISTS idx_crm_group_funnels_funnel ON crm_group_funnels(funnel_id);
+
+-- Etapas e campos que valem no resumo mensal por colaborador
+CREATE TABLE IF NOT EXISTS crm_monthly_report_settings (
+  organization_id UUID PRIMARY KEY REFERENCES organizations(id) ON DELETE CASCADE,
+  config JSONB NOT NULL DEFAULT '{}',
+  updated_by UUID REFERENCES users(id) ON DELETE SET NULL,
+  updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Funil que cada usuário fixou para abrir primeiro em Negociações
+CREATE TABLE IF NOT EXISTS crm_user_default_funnels (
+    user_id UUID REFERENCES users(id) ON DELETE CASCADE NOT NULL,
+    organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE NOT NULL,
+    funnel_id UUID REFERENCES crm_funnels(id) ON DELETE CASCADE NOT NULL,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    PRIMARY KEY (user_id, organization_id)
+);
 `;
 
 // Step 36: Projects Module
@@ -3745,6 +3800,8 @@ CREATE TABLE IF NOT EXISTS permission_templates (
 CREATE INDEX IF NOT EXISTS idx_permission_templates_org ON permission_templates(organization_id);
 ALTER TABLE organization_members ADD COLUMN IF NOT EXISTS permission_template_id UUID REFERENCES permission_templates(id) ON DELETE SET NULL;
 ALTER TABLE organization_members ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT true;
+-- Vê todas as negociações do CRM sem ser gestor
+ALTER TABLE organization_members ADD COLUMN IF NOT EXISTS crm_view_all_deals BOOLEAN DEFAULT false;
 `;
 
 // Step 38: Push Notifications
@@ -3789,7 +3846,7 @@ CREATE TABLE IF NOT EXISTS global_ai_agents (
   description TEXT,
   avatar_url TEXT,
   ai_provider VARCHAR(20) NOT NULL DEFAULT 'openai',
-  ai_model VARCHAR(100) NOT NULL DEFAULT 'gpt-4o-mini',
+  ai_model VARCHAR(100) NOT NULL DEFAULT 'gpt-6-luna',
   ai_api_key TEXT,
   system_prompt TEXT NOT NULL DEFAULT 'Você é um assistente virtual profissional.',
   temperature NUMERIC(3,2) DEFAULT 0.7,
@@ -4165,6 +4222,28 @@ CREATE INDEX IF NOT EXISTS idx_call_logs_prospect ON call_logs(prospect_id);
 // Ajuste de dados que roda UMA única vez (marcador em data_fixes): a conexão
 // Thi-Gleego estava em outra organização e o CRM da Geral não conseguia enviar.
 // O marcador guarda a organização anterior, caso seja preciso desfazer.
+const dataFixAIModels = `
+DO $$
+DECLARE t TEXT; r RECORD;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['organizations', 'chatbots', 'ai_agents', 'group_secretary_config', 'global_ai_agents'] LOOP
+    IF EXISTS (SELECT 1 FROM information_schema.columns
+                WHERE table_schema = current_schema() AND table_name = t AND column_name = 'ai_model') THEN
+      FOR r IN SELECT * FROM (VALUES
+        ('${RETIRED_TO_LUNA}', 'gpt-6-luna'),
+        ('${RETIRED_TO_SOL}', 'gpt-6.2-sol'),
+        ('${RETIRED_TO_LITE}', 'gemini-3.5-flash-lite'),
+        ('${RETIRED_TO_FLASH}', 'gemini-3.8-flash')) AS v(retired, current) LOOP
+        -- Mantém o prefixo de quem usa pelo OpenRouter
+        EXECUTE format('UPDATE %I SET ai_model = COALESCE(substring(ai_model FROM ''^(openai/|google/)''), '''') || %L WHERE ai_model ~ %L',
+          t, r.current, r.retired);
+      END LOOP;
+    END IF;
+  END LOOP;
+  ALTER TABLE ai_agents ALTER COLUMN ai_model SET DEFAULT 'gpt-6-luna';
+END $$;
+`;
+
 const dataFixMoveThiGleego = `
 CREATE TABLE IF NOT EXISTS data_fixes (
   name TEXT PRIMARY KEY,
@@ -4431,6 +4510,11 @@ const migrationSteps = [
     -- CNPJ do contato e a empresa cadastrada com o mesmo CNPJ (para segmento e histórico)
     ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS cnpj VARCHAR(20);
     ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS company_id UUID REFERENCES crm_companies(id) ON DELETE SET NULL;
+    -- Código do cliente no sistema da empresa (ERP, planilha)
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS internal_code VARCHAR(60);
+    ALTER TABLE crm_companies ADD COLUMN IF NOT EXISTS internal_code VARCHAR(60);
+    -- Segmento do próprio contato: vale enquanto ele não tem empresa com segmento
+    ALTER TABLE crm_prospects ADD COLUMN IF NOT EXISTS segment_id UUID REFERENCES crm_segments(id) ON DELETE SET NULL;
     CREATE INDEX IF NOT EXISTS idx_crm_prospects_company ON crm_prospects(company_id);
     CREATE INDEX IF NOT EXISTS idx_crm_prospects_cnpj ON crm_prospects(organization_id, cnpj);
 
@@ -4559,7 +4643,37 @@ const migrationSteps = [
         UNIQUE (access_group_id, connection_id)
     );
   `, critical: false },
+  { name: 'Psico Gleego', sql: `
+    ALTER TYPE agent_capability ADD VALUE IF NOT EXISTS 'psico_gleego';
+    CREATE TABLE IF NOT EXISTS psico_gleego_connections (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE NOT NULL,
+        agent_id UUID REFERENCES ai_agents(id) ON DELETE CASCADE,
+        user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+        api_url TEXT NOT NULL,
+        api_key TEXT NOT NULL,
+        access_name TEXT,
+        clinic_name TEXT,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        CHECK (num_nonnulls(agent_id, user_id) = 1)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS psico_gleego_connections_agent ON psico_gleego_connections(organization_id, agent_id) WHERE agent_id IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS psico_gleego_connections_user ON psico_gleego_connections(organization_id, user_id) WHERE user_id IS NOT NULL;
+  `, critical: false },
+  { name: 'Mensagens do Psico Gleego', sql: `
+    ALTER TABLE psico_gleego_connections ADD COLUMN IF NOT EXISTS reminder_template JSONB;
+    ALTER TABLE psico_gleego_connections ADD COLUMN IF NOT EXISTS confirm_template JSONB;
+    ALTER TABLE psico_gleego_connections ADD COLUMN IF NOT EXISTS charge_template JSONB;
+    ALTER TABLE scheduled_messages ADD COLUMN IF NOT EXISTS external_ref TEXT;
+    ALTER TABLE scheduled_messages ADD COLUMN IF NOT EXISTS external_agent_id UUID;
+    ALTER TABLE scheduled_messages ADD COLUMN IF NOT EXISTS external_reported_at TIMESTAMP WITH TIME ZONE;
+    CREATE UNIQUE INDEX IF NOT EXISTS scheduled_messages_external_ref ON scheduled_messages(external_ref) WHERE external_ref IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS scheduled_messages_external_pending ON scheduled_messages(external_agent_id) WHERE external_agent_id IS NOT NULL AND external_reported_at IS NULL;
+  `, critical: false },
   { name: 'Data fix: Thi-Gleego na Geral', sql: dataFixMoveThiGleego, critical: false },
+  // OpenAI e Google desligaram os modelos antigos: mostra nas telas o que já é usado de verdade
+  { name: 'Modelos de IA', sql: dataFixAIModels, critical: false },
 ];
 
 

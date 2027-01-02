@@ -27,6 +27,11 @@ function isAdmin(role) {
   return ['owner', 'admin', 'manager'].includes(role);
 }
 
+// Gestor mexe em todos os fluxos; os demais, só nos que criaram
+function canEditFlow(flowOrg, userId) {
+  return isAdmin(flowOrg.role) || (!!flowOrg.created_by && flowOrg.created_by === userId);
+}
+
 // Every organization the user belongs to. Used for READING flows/categories
 // so nothing a user actually owns stays hidden just because it lives in an
 // organization other than whichever one getUserOrganization's single-org
@@ -51,13 +56,18 @@ async function resolveFlowOrgRole(flowId, userId) {
   const orgIds = await getUserOrganizationIds(userId);
   if (orgIds.length === 0) return null;
   const result = await query(
-    `SELECT f.organization_id, om.role
+    `SELECT f.organization_id, om.role, to_jsonb(f)->>'created_by' AS created_by
      FROM flows f
      JOIN organization_members om ON om.organization_id = f.organization_id AND om.user_id = $2
      WHERE f.id = $1 AND f.organization_id = ANY($3)`,
     [flowId, userId, orgIds]
   );
   return result.rows[0] || null;
+}
+
+// Fluxo de quem não é gestor aparece no chat só para quem criou, até um gestor liberar em Membros
+async function keepFlowPersonal(flowId, userId) {
+  await query('INSERT INTO flow_members (flow_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [flowId, userId]);
 }
 
 // Same idea for a flow_categories row.
@@ -508,7 +518,7 @@ router.get('/:id', async (req, res) => {
 router.post('/', async (req, res) => {
   try {
     const org = await getUserOrganization(req.userId);
-    if (!org || !isAdmin(org.role)) {
+    if (!org) {
       return res.status(403).json({ error: 'Sem permissão para criar fluxos' });
     }
 
@@ -522,8 +532,8 @@ router.post('/', async (req, res) => {
       `INSERT INTO flows (
         organization_id, name, description, 
         trigger_enabled, trigger_keywords, trigger_match_mode,
-        connection_ids, category_id, last_edited_by
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        connection_ids, category_id, last_edited_by, created_by
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
       RETURNING *`,
       [
         org.organization_id,
@@ -544,6 +554,7 @@ router.post('/', async (req, res) => {
        VALUES ($1, 'start', 'start', 'Início', 250, 50, '{}')`,
       [result.rows[0].id]
     );
+    if (!isAdmin(org.role)) await keepFlowPersonal(result.rows[0].id, req.userId);
 
     res.status(201).json(result.rows[0]);
   } catch (error) {
@@ -559,7 +570,7 @@ router.patch('/:id', async (req, res) => {
     if (!flowOrg) {
       return res.status(404).json({ error: 'Fluxo não encontrado' });
     }
-    if (!isAdmin(flowOrg.role)) {
+    if (!canEditFlow(flowOrg, req.userId)) {
       return res.status(403).json({ error: 'Sem permissão' });
     }
 
@@ -617,7 +628,7 @@ router.delete('/:id', async (req, res) => {
     if (!flowOrg) {
       return res.status(404).json({ error: 'Fluxo não encontrado' });
     }
-    if (!isAdmin(flowOrg.role)) {
+    if (!canEditFlow(flowOrg, req.userId)) {
       return res.status(403).json({ error: 'Sem permissão' });
     }
 
@@ -644,7 +655,7 @@ router.post('/:id/toggle', async (req, res) => {
     if (!flowOrg) {
       return res.status(404).json({ error: 'Fluxo não encontrado' });
     }
-    if (!isAdmin(flowOrg.role)) {
+    if (!canEditFlow(flowOrg, req.userId)) {
       return res.status(403).json({ error: 'Sem permissão' });
     }
 
@@ -724,7 +735,7 @@ router.put('/:id/canvas', async (req, res) => {
     if (!flowOrg) {
       return res.status(404).json({ error: 'Fluxo não encontrado' });
     }
-    if (!isAdmin(flowOrg.role)) {
+    if (!canEditFlow(flowOrg, req.userId)) {
       return res.status(403).json({ error: 'Sem permissão' });
     }
 
@@ -816,7 +827,7 @@ router.post('/:id/duplicate', async (req, res) => {
     if (!flowOrg) {
       return res.status(404).json({ error: 'Fluxo não encontrado' });
     }
-    if (!isAdmin(flowOrg.role)) {
+    if (!canEditFlow(flowOrg, req.userId)) {
       return res.status(403).json({ error: 'Sem permissão' });
     }
 
@@ -837,8 +848,8 @@ router.post('/:id/duplicate', async (req, res) => {
       `INSERT INTO flows (
         organization_id, name, description,
         trigger_enabled, trigger_keywords, trigger_match_mode,
-        connection_ids, is_draft, last_edited_by
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, true, $8)
+        connection_ids, is_draft, last_edited_by, created_by
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, true, $8, $8)
       RETURNING *`,
       [
         flow.organization_id,
@@ -853,6 +864,7 @@ router.post('/:id/duplicate', async (req, res) => {
     );
 
     const newFlowId = copy.rows[0].id;
+    if (!isAdmin(flowOrg.role)) await keepFlowPersonal(newFlowId, req.userId);
 
     // Copy nodes
     const nodes = await query('SELECT * FROM flow_nodes WHERE flow_id = $1', [req.params.id]);
