@@ -41,9 +41,9 @@ function normalizeProvider(provider) {
 }
 
 function defaultModel(provider) {
-  if (provider === 'openai') return 'gpt-4o-mini';
-  if (provider === 'openrouter') return 'openai/gpt-4o-mini';
-  return 'gemini-2.5-flash';
+  if (provider === 'openai') return 'gpt-6-luna';
+  if (provider === 'openrouter') return 'openai/gpt-6-luna';
+  return 'gemini-3.5-flash-lite';
 }
 
 function cleanAIKey(value) {

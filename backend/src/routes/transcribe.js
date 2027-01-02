@@ -5,6 +5,7 @@ import multer from 'multer';
 import { authenticate } from '../middleware/auth.js';
 import { query } from '../db.js';
 import { callAI } from '../lib/ai-caller.js';
+import { transcribeOpenAI } from '../lib/openai.js';
 import { log, logError } from '../logger.js';
 
 const router = express.Router();
@@ -33,7 +34,7 @@ async function getAIConfig(userId) {
 
   return {
     provider: org.ai_provider,
-    model: org.ai_model || (org.ai_provider === 'openai' ? 'gpt-4o-mini' : 'gemini-1.5-flash'),
+    model: org.ai_model || (org.ai_provider === 'openai' ? 'gpt-6-luna' : 'gemini-3.5-flash-lite'),
     apiKey: org.ai_api_key,
   };
 }
@@ -82,29 +83,11 @@ router.post('/', authenticate, upload.single('audio'), async (req, res) => {
     let transcript;
 
     if (aiConfig.provider === 'openai') {
-      // OpenAI: use Whisper API with native FormData + File
+      // OpenAI: API de transcrição
       const ext = mimeType.includes('wav') ? 'wav' : mimeType.includes('webm') ? 'webm' : 'mp3';
       const audioBlob = new File([audioFile.buffer], `audio.${ext}`, { type: mimeType });
-      const formData = new FormData();
-      formData.append('file', audioBlob);
-      formData.append('model', 'whisper-1');
-      formData.append('language', 'pt');
-
-      const whisperRes = await fetch('https://api.openai.com/v1/audio/transcriptions', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${aiConfig.apiKey}`,
-        },
-        body: formData,
-      });
-
-      if (!whisperRes.ok) {
-        const errText = await whisperRes.text();
-        throw new Error(`Whisper API error ${whisperRes.status}: ${errText}`);
-      }
-
-      const whisperData = await whisperRes.json();
-      transcript = whisperData.text?.trim() || '[Áudio inaudível]';
+      const data = await transcribeOpenAI({ file: audioBlob, apiKey: aiConfig.apiKey });
+      transcript = data.text?.trim() || '[Áudio inaudível]';
     } else {
       // Gemini: use multimodal chat with inline audio
       const messages = [

@@ -11,6 +11,8 @@
 
 import { query } from '../db.js';
 import { callAI, callAIWithTools } from './ai-caller.js';
+import { geminiText, requestGemini } from './gemini.js';
+import { transcribeOpenAI } from './openai.js';
 import { logInfo, logError } from '../logger.js';
 import { buildKnowledgePrompt } from './knowledge-processor.js';
 import * as whatsappProvider from './whatsapp-provider.js';
@@ -3467,7 +3469,7 @@ async function transcribeAudio(audioUrl, mimetype, aiConfig, connection = null) 
 }
 
 /**
- * Transcribe using OpenAI Whisper API
+ * Transcribe using the OpenAI API
  */
 async function transcribeWithOpenAI(audioBuffer, mimeType, apiKey) {
   try {
@@ -3477,36 +3479,8 @@ async function transcribeWithOpenAI(audioBuffer, mimeType, apiKey) {
                 mimeType.includes('webm') ? 'webm' :
                 mimeType.includes('m4a') ? 'm4a' : 'ogg';
 
-    const boundary = '----FormBoundary' + Date.now();
-    const fileName = `audio.${ext}`;
-
-    const formParts = [];
-    formParts.push(`--${boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\nwhisper-1\r\n`);
-    formParts.push(`--${boundary}\r\nContent-Disposition: form-data; name="language"\r\n\r\npt\r\n`);
-    const fileHeader = `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${fileName}"\r\nContent-Type: ${mimeType}\r\n\r\n`;
-    const fileFooter = `\r\n--${boundary}--\r\n`;
-
-    const headerBuf = Buffer.from(formParts.join('') + fileHeader, 'utf-8');
-    const audioBuf = Buffer.from(audioBuffer);
-    const footerBuf = Buffer.from(fileFooter, 'utf-8');
-    const body = Buffer.concat([headerBuf, audioBuf, footerBuf]);
-
-    const response = await fetch('https://api.openai.com/v1/audio/transcriptions', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${apiKey}`,
-        'Content-Type': `multipart/form-data; boundary=${boundary}`,
-      },
-      body,
-    });
-
-    if (!response.ok) {
-      const errText = await response.text().catch(() => '');
-      logError('ai_agent_processor.transcribe_openai_error', new Error(`Whisper error ${response.status}`), { body: errText?.slice(0, 300) });
-      return null;
-    }
-
-    const data = await response.json();
+    const file = new File([Buffer.from(audioBuffer)], `audio.${ext}`, { type: mimeType });
+    const data = await transcribeOpenAI({ file, apiKey });
     const transcript = data.text?.trim() || null;
     logInfo('ai_agent_processor.transcribe_openai_success', { length: transcript?.length, preview: transcript?.slice(0, 80) });
     return transcript;
@@ -3522,24 +3496,15 @@ async function transcribeWithOpenAI(audioBuffer, mimeType, apiKey) {
 async function transcribeWithGemini(audioBuffer, mimeType, apiKey, model) {
   try {
     const base64Audio = Buffer.from(audioBuffer).toString('base64');
-    const geminiModel = model || 'gemini-2.5-flash';
-
-    const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${apiKey}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{
-            parts: [
-              { text: 'Transcreva o seguinte áudio em português com precisão. Retorne APENAS o texto transcrito, sem explicações. Se inaudível, retorne "[Áudio inaudível]".' },
-              { inline_data: { mime_type: mimeType, data: base64Audio } }
-            ]
-          }],
-          generationConfig: { temperature: 0.1, maxOutputTokens: 2000 }
-        }),
-      }
-    );
+    const response = await requestGemini({ apiKey, model }, {
+      contents: [{
+        role: 'user',
+        parts: [
+          { text: 'Transcreva o seguinte áudio em português com precisão. Retorne APENAS o texto transcrito, sem explicações. Se inaudível, retorne "[Áudio inaudível]".' },
+          { inline_data: { mime_type: mimeType, data: base64Audio } },
+        ],
+      }],
+    }, { temperature: 0.1, maxTokens: 2000 });
 
     if (!response.ok) {
       const errText = await response.text().catch(() => '');
@@ -3548,7 +3513,7 @@ async function transcribeWithGemini(audioBuffer, mimeType, apiKey, model) {
     }
 
     const data = await response.json();
-    const transcript = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || null;
+    const transcript = geminiText(data).trim() || null;
     logInfo('ai_agent_processor.transcribe_gemini_success', { length: transcript?.length, preview: transcript?.slice(0, 80) });
     return transcript;
   } catch (error) {

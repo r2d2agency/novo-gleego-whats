@@ -133,7 +133,7 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
     description: '',
     avatar_url: '',
     ai_provider: 'openai' as 'openai' | 'gemini' | 'openrouter',
-    ai_model: 'gpt-4o-mini',
+    ai_model: 'gpt-6-luna',
     ai_api_key: '',
     system_prompt: DEFAULT_SYSTEM_PROMPT,
     personality_traits: [] as string[],
@@ -226,7 +226,7 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
           description: '',
           avatar_url: '',
           ai_provider: 'openai',
-          ai_model: 'gpt-4o-mini',
+          ai_model: 'gpt-6-luna',
           ai_api_key: '',
           system_prompt: DEFAULT_SYSTEM_PROMPT,
           personality_traits: [],
@@ -487,7 +487,7 @@ export function AgentEditorDialog({ open, onOpenChange, agent, onSaved }: AgentE
                       <Select
                         value={formData.ai_provider}
                         onValueChange={(value: 'openai' | 'gemini' | 'openrouter') => {
-                          const defaultModel = value === 'openai' ? 'gpt-4o-mini' : value === 'gemini' ? 'gemini-2.5-flash' : 'openai/gpt-4o-mini';
+                          const defaultModel = value === 'openai' ? 'gpt-6-luna' : value === 'gemini' ? 'gemini-3.5-flash-lite' : 'openai/gpt-6-luna';
                           setFormData(prev => ({
                             ...prev,
                             ai_provider: value,

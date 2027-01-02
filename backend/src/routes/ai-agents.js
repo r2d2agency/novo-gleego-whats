@@ -18,6 +18,8 @@ import { followupToSave } from '../lib/agent-followup.js';
 import { TAG_TOOL, buildTagsPrompt, buildTagTool, parseTagRules, setConversationTag } from '../lib/agent-tags.js';
 import { buildDealTool, createDealFromAgent } from '../lib/agent-create-deal.js';
 import { buildPsicoPrompt, buildPsicoTools, executePsicoTool, getAgentContext, isPsicoTool } from '../lib/psico-gleego.js';
+import { GEMINI_MODELS, OPENROUTER_GEMINI_MODELS } from '../lib/gemini.js';
+import { OPENAI_MODELS, OPENROUTER_OPENAI_MODELS } from '../lib/openai.js';
 
 const router = Router();
 
@@ -204,7 +206,7 @@ router.post('/', authenticate, async (req, res) => {
       description,
       avatar_url,
       ai_provider = 'openai',
-      ai_model = 'gpt-4o-mini',
+      ai_model = 'gpt-6-luna',
       ai_api_key,
       system_prompt,
       personality_traits = [],
@@ -2313,25 +2315,13 @@ router.post('/:id/test', authenticate, async (req, res) => {
 
 router.get('/config/models', authenticate, async (req, res) => {
   res.json({
-    openai: [
-      { id: 'gpt-4o', name: 'GPT-4o', description: 'Mais capaz, multimodal' },
-      { id: 'gpt-4o-mini', name: 'GPT-4o Mini', description: 'Rápido e econômico' },
-      { id: 'gpt-4-turbo', name: 'GPT-4 Turbo', description: 'Alto desempenho' },
-      { id: 'gpt-3.5-turbo', name: 'GPT-3.5 Turbo', description: 'Econômico' }
-    ],
-    gemini: [
-      { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash', description: 'Nova geração recomendada' },
-      { id: 'gemini-2.5-flash-lite', name: 'Gemini 2.5 Flash-Lite', description: 'Econômico e de alta performance' },
-      { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', description: 'Capacidade máxima de raciocínio' },
-      { id: 'gemini-2.0-flash', name: 'Gemini 2.0 Flash', description: 'Geração anterior rápida e multimodal' },
-      { id: 'gemini-1.5-flash', name: 'Gemini 1.5 Flash', description: 'Versão estável legada' },
-    ],
+    openai: OPENAI_MODELS,
+    gemini: GEMINI_MODELS,
     openrouter: [
-      { id: 'openai/gpt-4o', name: 'OpenAI GPT-4o', description: 'Multimodal poderoso' },
-      { id: 'openai/gpt-4o-mini', name: 'OpenAI GPT-4o Mini', description: 'Econômico' },
+      ...OPENROUTER_OPENAI_MODELS,
       { id: 'anthropic/claude-3.5-sonnet', name: 'Claude 3.5 Sonnet', description: 'Excelente raciocínio' },
       { id: 'anthropic/claude-3-haiku', name: 'Claude 3 Haiku', description: 'Rápido e econômico' },
-      { id: 'google/gemini-2.5-flash', name: 'Gemini 2.5 Flash', description: 'Google via OpenRouter' },
+      ...OPENROUTER_GEMINI_MODELS,
       { id: 'meta-llama/llama-3.1-70b-instruct', name: 'Llama 3.1 70B', description: 'Open source poderoso' },
       { id: 'deepseek/deepseek-chat', name: 'DeepSeek Chat', description: 'Custo-benefício' },
     ]

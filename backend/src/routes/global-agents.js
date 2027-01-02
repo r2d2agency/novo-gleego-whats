@@ -13,6 +13,8 @@ import { createRequire } from 'module';
 const require = createRequire(import.meta.url);
 const pdfParse = require('pdf-parse');
 import mammoth from 'mammoth';
+import { GEMINI_MODELS, OPENROUTER_GEMINI_MODELS } from '../lib/gemini.js';
+import { OPENAI_MODELS, OPENROUTER_OPENAI_MODELS } from '../lib/openai.js';
 
 const router = Router();
 router.use(authenticate);
@@ -104,7 +106,7 @@ router.post('/admin', requireSuperadmin, async (req, res) => {
       RETURNING *
     `, [
       name, description || null, avatar_url || null,
-      ai_provider || 'openai', ai_model || 'gpt-4o-mini', ai_api_key || null,
+      ai_provider || 'openai', ai_model || 'gpt-6-luna', ai_api_key || null,
       system_prompt || 'Você é um assistente virtual profissional.',
       temperature || 0.7, max_tokens || 1000, context_window || 20,
       JSON.stringify(custom_fields || []),
@@ -744,23 +746,13 @@ router.delete('/activation/:id', async (req, res) => {
 // =============================================
 router.get('/models', async (req, res) => {
   res.json({
-    openai: [
-      { id: 'gpt-4o-mini', name: 'GPT-4o Mini', description: 'Rápido e econômico' },
-      { id: 'gpt-4o', name: 'GPT-4o', description: 'Alta qualidade, multimodal' },
-      { id: 'gpt-4-turbo', name: 'GPT-4 Turbo', description: 'Potente e rápido' },
-      { id: 'gpt-3.5-turbo', name: 'GPT-3.5 Turbo', description: 'Econômico e rápido' },
-    ],
-    gemini: [
-      { id: 'gemini-1.5-flash', name: 'Gemini 1.5 Flash (Recomendado)', description: 'Rápido e equilibrado' },
-      { id: 'gemini-1.5-pro', name: 'Gemini 1.5 Pro', description: 'Alta capacidade' },
-      { id: 'gemini-2.0-flash', name: 'Gemini 2.0 Flash', description: 'Nova geração experimental' },
-    ],
+    openai: OPENAI_MODELS,
+    gemini: GEMINI_MODELS,
     openrouter: [
-      { id: 'openai/gpt-4o', name: 'OpenAI GPT-4o', description: 'Multimodal poderoso' },
-      { id: 'openai/gpt-4o-mini', name: 'OpenAI GPT-4o Mini', description: 'Econômico' },
+      ...OPENROUTER_OPENAI_MODELS,
       { id: 'anthropic/claude-3.5-sonnet', name: 'Claude 3.5 Sonnet', description: 'Excelente raciocínio' },
       { id: 'anthropic/claude-3-haiku', name: 'Claude 3 Haiku', description: 'Rápido e econômico' },
-      { id: 'google/gemini-2.0-flash-001', name: 'Gemini 2.0 Flash', description: 'Google via OpenRouter' },
+      ...OPENROUTER_GEMINI_MODELS,
       { id: 'meta-llama/llama-3.1-70b-instruct', name: 'Llama 3.1 70B', description: 'Open source poderoso' },
       { id: 'deepseek/deepseek-chat', name: 'DeepSeek Chat', description: 'Custo-benefício' },
     ],

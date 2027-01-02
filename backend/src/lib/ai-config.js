@@ -1,5 +1,7 @@
 import { query } from '../db.js';
 import { logError } from '../logger.js';
+import { GEMINI_DEFAULT } from './gemini.js';
+import { OPENAI_DEFAULT } from './openai.js';
 
 export function normalizeProvider(value) {
   const provider = String(value || '').trim().toLowerCase();
@@ -28,9 +30,9 @@ export function inferProviderFromKey(apiKey, fallbackProvider = null) {
 }
 
 export function defaultModelForProvider(provider) {
-  if (provider === 'gemini') return 'gemini-2.5-flash';
-  if (provider === 'openrouter') return 'openai/gpt-4o-mini';
-  return 'gpt-4o-mini';
+  if (provider === 'gemini') return GEMINI_DEFAULT;
+  if (provider === 'openrouter') return 'openai/gpt-6-luna';
+  return OPENAI_DEFAULT;
 }
 
 export function getEnvKeyForProvider(provider) {

@@ -44,7 +44,7 @@ export default function AgentesModos() {
       description: form.description || undefined,
       system_prompt: form.system_prompt || defaultPrompt,
       ai_provider: 'gemini',
-      ai_model: 'gemini-1.5-flash',
+      ai_model: 'gemini-3.5-flash-lite',
       // @ts-ignore - novo campo
       agent_mode: 'autoreply',
       is_active: true,

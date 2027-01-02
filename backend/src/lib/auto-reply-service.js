@@ -432,7 +432,7 @@ async function generateAgentReply(config, organizationId, inboundMessage, conver
   const aiRes = await callAI(
     {
       provider,
-      model: model || (provider === 'gemini' ? 'gemini-1.5-flash' : provider === 'openrouter' ? 'openai/gpt-4o-mini' : 'gpt-4o-mini'),
+      model: model || (provider === 'gemini' ? 'gemini-3.5-flash-lite' : provider === 'openrouter' ? 'openai/gpt-6-luna' : 'gpt-6-luna'),
       apiKey,
     },
     messages,

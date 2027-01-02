@@ -1,4 +1,6 @@
 import { pool } from './db.js';
+import { RETIRED_TO_FLASH, RETIRED_TO_LITE } from './lib/gemini.js';
+import { RETIRED_TO_LUNA, RETIRED_TO_SOL } from './lib/openai.js';
 
 // ============================================
 // STEP 1: ENUMS (must be first)
@@ -2480,7 +2482,7 @@ CREATE TABLE IF NOT EXISTS ai_agents (
   avatar_url TEXT,
   is_active BOOLEAN DEFAULT true,
   ai_provider agent_ai_provider NOT NULL DEFAULT 'openai',
-  ai_model VARCHAR(100) NOT NULL DEFAULT 'gpt-4o-mini',
+  ai_model VARCHAR(100) NOT NULL DEFAULT 'gpt-6-luna',
   ai_api_key TEXT,
   system_prompt TEXT NOT NULL DEFAULT 'Você é um assistente virtual prestativo e profissional.',
   personality_traits JSONB DEFAULT '[]',
@@ -3843,7 +3845,7 @@ CREATE TABLE IF NOT EXISTS global_ai_agents (
   description TEXT,
   avatar_url TEXT,
   ai_provider VARCHAR(20) NOT NULL DEFAULT 'openai',
-  ai_model VARCHAR(100) NOT NULL DEFAULT 'gpt-4o-mini',
+  ai_model VARCHAR(100) NOT NULL DEFAULT 'gpt-6-luna',
   ai_api_key TEXT,
   system_prompt TEXT NOT NULL DEFAULT 'Você é um assistente virtual profissional.',
   temperature NUMERIC(3,2) DEFAULT 0.7,
@@ -4219,6 +4221,28 @@ CREATE INDEX IF NOT EXISTS idx_call_logs_prospect ON call_logs(prospect_id);
 // Ajuste de dados que roda UMA única vez (marcador em data_fixes): a conexão
 // Thi-Gleego estava em outra organização e o CRM da Geral não conseguia enviar.
 // O marcador guarda a organização anterior, caso seja preciso desfazer.
+const dataFixAIModels = `
+DO $$
+DECLARE t TEXT; r RECORD;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['organizations', 'chatbots', 'ai_agents', 'group_secretary_config', 'global_ai_agents'] LOOP
+    IF EXISTS (SELECT 1 FROM information_schema.columns
+                WHERE table_schema = current_schema() AND table_name = t AND column_name = 'ai_model') THEN
+      FOR r IN SELECT * FROM (VALUES
+        ('${RETIRED_TO_LUNA}', 'gpt-6-luna'),
+        ('${RETIRED_TO_SOL}', 'gpt-6.2-sol'),
+        ('${RETIRED_TO_LITE}', 'gemini-3.5-flash-lite'),
+        ('${RETIRED_TO_FLASH}', 'gemini-3.8-flash')) AS v(retired, current) LOOP
+        -- Mantém o prefixo de quem usa pelo OpenRouter
+        EXECUTE format('UPDATE %I SET ai_model = COALESCE(substring(ai_model FROM ''^(openai/|google/)''), '''') || %L WHERE ai_model ~ %L',
+          t, r.current, r.retired);
+      END LOOP;
+    END IF;
+  END LOOP;
+  ALTER TABLE ai_agents ALTER COLUMN ai_model SET DEFAULT 'gpt-6-luna';
+END $$;
+`;
+
 const dataFixMoveThiGleego = `
 CREATE TABLE IF NOT EXISTS data_fixes (
   name TEXT PRIMARY KEY,
@@ -4617,6 +4641,8 @@ const migrationSteps = [
     CREATE INDEX IF NOT EXISTS scheduled_messages_external_pending ON scheduled_messages(external_agent_id) WHERE external_agent_id IS NOT NULL AND external_reported_at IS NULL;
   `, critical: false },
   { name: 'Data fix: Thi-Gleego na Geral', sql: dataFixMoveThiGleego, critical: false },
+  // OpenAI e Google desligaram os modelos antigos: mostra nas telas o que já é usado de verdade
+  { name: 'Modelos de IA', sql: dataFixAIModels, critical: false },
 ];
 
 

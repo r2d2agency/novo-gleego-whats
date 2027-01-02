@@ -438,7 +438,7 @@ function inputBudgetTokens(cfg, opts) {
   if (cfg.provider === 'gemini') ctx = 900000; // Gemini 1.5/2.x flash/pro
   if (/gpt-4o-mini|gpt-4o|gpt-4\.1|gpt-4-turbo/.test(model)) ctx = 128000;
   if (/gpt-3\.5/.test(model)) ctx = 16000;
-  if (/gpt-5|o1|o3|o4/.test(model)) ctx = 200000;
+  if (/gpt-[56]|o1|o3|o4/.test(model)) ctx = 200000;
   // Reserve response + safety margin.
   return Math.max(4000, ctx - out - 2000);
 }
